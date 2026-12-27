@@ -13,7 +13,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -24,7 +26,33 @@ const (
 var (
 	ErrStateLimitExceeded = errors.New("state exceeds size limit")
 	ErrInvalidCommitFile  = errors.New("invalid commit control file")
+	// ErrInvalidState marks state that cannot be packed until the guest changes
+	// it, so callers know that retrying is pointless.
+	ErrInvalidState = errors.New("invalid state file")
 )
+
+// openNonblock opens name read-only. O_NONBLOCK keeps openat from hanging forever
+// if the guest swaps the entry for a FIFO after it was checked.
+func openNonblock(root *os.Root, name string) (*os.File, error) {
+	return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+}
+
+// walkFS lists directories with openNonblock, because root.FS() uses a blocking open.
+type walkFS struct {
+	fs.FS
+	root *os.Root
+}
+
+func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	f, err := openNonblock(w.root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, err
+}
 
 // ReadCommitFile reads dir/.commit safely using os.OpenRoot, rejecting symlinks,
 // non-regular files, and oversized payloads so a guest cannot exfiltrate host files.
@@ -42,7 +70,7 @@ func ReadCommitFile(dir string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: .commit is not a regular file", ErrInvalidCommitFile)
 	}
-	f, err := root.Open(".commit")
+	f, err := openNonblock(root, ".commit")
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +169,7 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 	tw := tar.NewWriter(gz)
 
 	var totalBytes int64
-	err = fs.WalkDir(root.FS(), ".", func(relSlash string, d fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(walkFS{root.FS(), root}, ".", func(relSlash string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -158,6 +186,11 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 		info, err := root.Lstat(relSlash)
 		if err != nil {
 			return err
+		}
+		// WalkDir descends based on d, so a directory swapped for a symlink here
+		// would otherwise be archived as a link and then walked through.
+		if d.IsDir() != info.IsDir() {
+			return fmt.Errorf("%w: entry %q changed type while packing", ErrInvalidState, relSlash)
 		}
 		mode := info.Mode()
 		switch {
@@ -176,11 +209,11 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 				return err
 			}
 			if filepath.IsAbs(target) {
-				return fmt.Errorf("symlink %q uses absolute target %q", relSlash, target)
+				return fmt.Errorf("%w: symlink %q uses absolute target %q", ErrInvalidState, relSlash, target)
 			}
 			resolved := filepath.Clean(filepath.Join(absRoot, filepath.Dir(filepath.FromSlash(relSlash)), target))
 			if !isWithin(absRoot, resolved) {
-				return fmt.Errorf("symlink %q escapes state dir", relSlash)
+				return fmt.Errorf("%w: symlink %q escapes state dir", ErrInvalidState, relSlash)
 			}
 			hdr := &tar.Header{
 				Name:     relSlash,
@@ -192,7 +225,7 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 			return tw.WriteHeader(hdr)
 
 		case mode.IsRegular():
-			f, err := root.Open(relSlash)
+			f, err := openNonblock(root, relSlash)
 			if err != nil {
 				return err
 			}
@@ -202,7 +235,7 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 				return err
 			}
 			if !st.Mode().IsRegular() {
-				return fmt.Errorf("entry %q changed to non-regular file", relSlash)
+				return fmt.Errorf("%w: entry %q changed to non-regular file", ErrInvalidState, relSlash)
 			}
 			if totalBytes+st.Size() > limit {
 				return ErrStateLimitExceeded
@@ -229,7 +262,7 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 			return nil
 
 		default:
-			return fmt.Errorf("unsupported file type at %q", relSlash)
+			return fmt.Errorf("%w: unsupported file type at %q", ErrInvalidState, relSlash)
 		}
 	})
 	if err != nil {
@@ -276,6 +309,13 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 		return err
 	}
 	defer os.RemoveAll(tmpDir)
+	// Extract through os.Root so an already extracted symlink can never redirect
+	// a later entry outside tmpDir.
+	root, err := os.OpenRoot(tmpDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	gz, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
@@ -311,12 +351,12 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 			if mode == 0 {
 				mode = 0o755
 			}
-			if err := os.MkdirAll(targetPath, mode); err != nil {
+			if err := mkdirAllNoSymlink(root, relSlash, mode); err != nil {
 				return err
 			}
 
 		case tar.TypeReg, tar.TypeRegA:
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			if err := mkdirAllNoSymlink(root, path.Dir(relSlash), 0o755); err != nil {
 				return err
 			}
 			if hdr.Size < 0 || totalBytes+hdr.Size > limit {
@@ -326,7 +366,8 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 			if mode == 0 {
 				mode = 0o644
 			}
-			f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			// O_EXCL refuses to write through a symlink extracted under the same name.
+			f, err := root.OpenFile(relSlash, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 			if err != nil {
 				return err
 			}
@@ -352,10 +393,10 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 			if !isWithin(tmpDir, resolved) {
 				return fmt.Errorf("symlink %q escapes destination", hdr.Name)
 			}
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			if err := mkdirAllNoSymlink(root, path.Dir(relSlash), 0o755); err != nil {
 				return err
 			}
-			if err := os.Symlink(hdr.Linkname, targetPath); err != nil {
+			if err := root.Symlink(hdr.Linkname, relSlash); err != nil {
 				return err
 			}
 
@@ -380,6 +421,34 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 	}
 	if hadDest {
 		_ = os.RemoveAll(oldDir)
+	}
+	return nil
+}
+
+// mkdirAllNoSymlink is MkdirAll that refuses to pass through symlinks: the lexical
+// check on link targets only holds if no parent directory is itself a link.
+func mkdirAllNoSymlink(root *os.Root, rel string, mode os.FileMode) error {
+	for i := range len(rel) {
+		if rel[i] != '/' {
+			continue
+		}
+		if err := mkdirNoSymlink(root, rel[:i], 0o755); err != nil {
+			return err
+		}
+	}
+	return mkdirNoSymlink(root, rel, mode)
+}
+
+func mkdirNoSymlink(root *os.Root, rel string, mode os.FileMode) error {
+	info, err := root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return root.Mkdir(rel, mode)
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("tar path %q is not a directory", rel)
 	}
 	return nil
 }

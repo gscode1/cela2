@@ -16,7 +16,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gscode1/cela2/internal/model"
 )
@@ -229,8 +231,8 @@ func TestS3ClientSigV4AndOperations(t *testing.T) {
 	if _, err := cli.GetObject(ctx, "state/sb/rev-1.tar.gz", 4); !errors.Is(err, ErrStateLimitExceeded) {
 		t.Fatalf("expected ErrStateLimitExceeded, got %v", err)
 	}
-	if _, err := cli.GetObject(ctx, "state/sb/missing.tar.gz", 1024); err == nil {
-		t.Fatal("expected error for missing object")
+	if _, err := cli.GetObject(ctx, "state/sb/missing.tar.gz", 1024); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("expected ErrObjectNotFound, got %v", err)
 	}
 	if len(seenAuth) < 4 {
 		t.Fatalf("expected >=4 signed requests, got %d", len(seenAuth))
@@ -442,15 +444,133 @@ func TestPackDirRejectsExternalSymlink(t *testing.T) {
 	if err := os.Symlink(secretPath, filepath.Join(dir, "escape")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(dir, 1024*1024); err == nil {
-		t.Fatal("expected PackDir to reject external symlink")
+	if _, err := PackDir(dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState for external symlink, got %v", err)
 	}
 
 	_ = os.Remove(filepath.Join(dir, "escape"))
 	if err := os.Symlink("../outside/secret.txt", filepath.Join(dir, "escape-rel")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(dir, 1024*1024); err == nil {
-		t.Fatal("expected PackDir to reject escaping relative symlink")
+	if _, err := PackDir(dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState for escaping relative symlink, got %v", err)
+	}
+}
+
+func TestUnpackDirRejectsSymlinkChainEscape(t *testing.T) {
+	outer := t.TempDir()
+	parent := filepath.Join(outer, "a", "b")
+	dst := filepath.Join(parent, "state")
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	// Each link target is lexically inside the root, but following l first makes
+	// z resolve two levels above it.
+	for _, hdr := range []*tar.Header{
+		{Name: "s/1/2/3/l", Typeflag: tar.TypeSymlink, Linkname: "../../../..", Mode: 0o777},
+		{Name: "z", Typeflag: tar.TypeSymlink, Linkname: "s/1/2/3/l/../..", Mode: 0o777},
+		{Name: "z/victim/pwned", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644},
+	} {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tw.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := UnpackDir(buf.Bytes(), dst, 1024*1024); err == nil {
+		t.Fatal("expected symlink chain escape to be rejected")
+	}
+	var got []string
+	err := filepath.WalkDir(outer, func(p string, _ os.DirEntry, err error) error {
+		got = append(got, p)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{outer, filepath.Join(outer, "a"), parent}; !slices.Equal(got, want) {
+		t.Fatalf("paths after failed unpack = %v, want %v", got, want)
+	}
+}
+
+// returnsPromptly fails the test instead of hanging it when fn blocks on a FIFO.
+func returnsPromptly(t *testing.T, fn func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked on FIFO")
+		return nil
+	}
+}
+
+func TestFIFODoesNotBlock(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, ".commit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := returnsPromptly(t, func() error { _, err := ReadCommitFile(dir); return err }); !errors.Is(err, ErrInvalidCommitFile) {
+		t.Fatalf("expected ErrInvalidCommitFile, got %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := returnsPromptly(t, func() error { _, err := PackDir(dir, 1024*1024); return err }); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState, got %v", err)
+	}
+
+	// Open the FIFO directly, as happens when it is swapped in after the type check.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := returnsPromptly(t, func() error {
+		f, err := openNonblock(root, "fifo")
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}); err != nil {
+		t.Fatalf("openNonblock: %v", err)
+	}
+	if err := returnsPromptly(t, func() error { _, err := walkFS{root.FS(), root}.ReadDir("fifo"); return err }); err == nil {
+		t.Fatal("expected ReadDir on a FIFO to fail")
+	}
+}
+
+func TestS3EndpointPathPrefixIsSigned(t *testing.T) {
+	const wantPath = "/storage/v1/s3/cela-state/state/sb/rev-1.tar.gz"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sig, _ := strings.Cut(r.Header.Get("Authorization"), "Signature=")
+		if r.URL.Path != wantPath || sig != expectedS3Signature(r, "sk") {
+			t.Errorf("path %q (want %q) or signature mismatch", r.URL.Path, wantPath)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	cli, err := NewS3Client(model.S3Config{
+		Endpoint:  srv.URL + "/storage/v1/s3/",
+		Bucket:    "cela-state",
+		AccessKey: "ak",
+		SecretKey: "sk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cli.GetObject(context.Background(), "state/sb/rev-1.tar.gz", 1024); err != nil || string(got) != "ok" {
+		t.Fatalf("GetObject: got=%q err=%v", got, err)
 	}
 }

@@ -39,3 +39,31 @@ func TestParseSandboxYAMLPort(t *testing.T) {
 		t.Fatal("expected an error for port 65536")
 	}
 }
+
+func TestParseSizeOverflow(t *testing.T) {
+	for _, s := range []string{"17179869184Gi", "8589934592Gi", "9223372036854775807Ki"} {
+		if n, err := ParseSize(s); err == nil {
+			t.Errorf("ParseSize(%q) = %d, want error", s, n)
+		}
+	}
+	if n, err := ParseSize("8589934591Gi"); err != nil || n != 8589934591<<30 {
+		t.Errorf("largest Gi size: n = %d, err = %v", n, err)
+	}
+}
+
+func TestManifestToModelDuplicateGrants(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		grants  []GrantSpec
+		wantErr bool
+	}{
+		{"case-insensitive host", []GrantSpec{{Host: "a.com"}, {Host: "A.com"}}, true},
+		{"default port", []GrantSpec{{Host: "a.com"}, {Host: "a.com", Port: 443}}, true},
+		{"different port", []GrantSpec{{Host: "a.com"}, {Host: "a.com", Port: 8443}}, false},
+	} {
+		_, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine:3.21", Grants: tc.grants}, time.Now().UTC())
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s: err = %v, wantErr %v", tc.name, err, tc.wantErr)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -267,18 +268,23 @@ func ParseSize(s string) (int64, error) {
 	if err != nil || n < 0 {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
+	var unit int64
 	switch m[2] {
 	case "", "B":
-		return n, nil
+		unit = 1
 	case "Ki", "K":
-		return n * 1024, nil
+		unit = 1024
 	case "Mi", "M":
-		return n * 1024 * 1024, nil
+		unit = 1024 * 1024
 	case "Gi", "G":
-		return n * 1024 * 1024 * 1024, nil
+		unit = 1024 * 1024 * 1024
 	default:
 		return 0, fmt.Errorf("invalid size unit in %q", s)
 	}
+	if n > math.MaxInt64/unit {
+		return 0, fmt.Errorf("size %q is too large", s)
+	}
+	return n * unit, nil
 }
 
 func ParseSandboxYAML(data []byte) (SandboxManifest, error) {
@@ -341,6 +347,7 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 		UpdatedAt:       now,
 	}
 	grants := make([]Grant, 0, len(m.Grants))
+	seen := make(map[string]bool, len(m.Grants))
 	for _, gs := range m.Grants {
 		if err := ValidateHostForGrant(gs.Host, gs.AllowPrivate); err != nil {
 			return Sandbox{}, nil, fmt.Errorf("grant: %w", err)
@@ -353,8 +360,13 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 			return Sandbox{}, nil, fmt.Errorf("grant port %d out of range", port)
 		}
 		host := NormalizeHost(gs.Host)
+		id := GrantID(host, port)
+		if seen[id] {
+			return Sandbox{}, nil, fmt.Errorf("duplicate grant %s", id)
+		}
+		seen[id] = true
 		grants = append(grants, Grant{
-			ID:            GrantID(host, port),
+			ID:            id,
 			Sandbox:       m.Sandbox,
 			Host:          host,
 			Port:          port,
