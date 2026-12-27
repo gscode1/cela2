@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -926,10 +928,47 @@ func TestBadTokenReloadIsRateLimited(t *testing.T) {
 	if err := h.srv.store.PutInboundTokenHash(ctx, "web", hex.EncodeToString(sum[:])); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.tokenMu.Lock()
+	h.srv.tokenMissMu.Lock()
 	h.srv.tokenMissReload = time.Now().Add(-time.Second)
-	h.srv.tokenMu.Unlock()
+	h.srv.tokenMissMu.Unlock()
 	if h.srv.matchInboundToken(ctx, "web", token) == nil {
 		t.Fatal("new token not found after the limit expired")
+	}
+}
+
+func TestMatchInboundTokenConcurrentNewToken(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	applySandbox(t, h.srv, "web", testPort)
+	const token = inboundTokenPrefix + "concurrent"
+	sum := sha256.Sum256([]byte(token))
+	if err := h.srv.store.PutInboundTokenHash(ctx, "web", hex.EncodeToString(sum[:])); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var ok atomic.Int32
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if h.srv.matchInboundToken(ctx, "web", token) != nil {
+				ok.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := ok.Load(); got != n {
+		t.Fatalf("%d of %d concurrent lookups accepted new token, want %d", got, n, n)
+	}
+	h.srv.tokenMu.Lock()
+	reloads := h.srv.tokenReloadSeq
+	h.srv.tokenMu.Unlock()
+	if reloads != 1 {
+		t.Fatalf("got %d reloads for concurrent new-token lookups, want 1", reloads)
 	}
 }

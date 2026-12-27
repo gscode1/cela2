@@ -105,6 +105,7 @@ type Server struct {
 	inboundTokens   map[string]*inboundTokenEntry // by sandbox name
 	tokenReloadSeq  uint64                        // last reload started
 	tokenAppliedSeq uint64                        // newest reload applied
+	tokenMissMu     sync.Mutex                    // serializes miss reloads; acquired outside tokenMu
 	tokenMissReload time.Time                     // last reload caused by an unknown token
 
 	purged bool // no orphan purge is due; used only by the reconcile goroutine
