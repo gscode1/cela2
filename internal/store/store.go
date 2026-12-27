@@ -122,7 +122,7 @@ func Open(cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse peer URLs: %w", err)
 	}
-	ec.ListenPeerUrls = parsedPeers
+	ec.ListenPeerUrls = peerListenURLs(parsedPeers)
 	ec.AdvertisePeerUrls = parsedPeers
 	if cfg.InitialCluster != "" {
 		ec.InitialCluster = cfg.InitialCluster
@@ -164,6 +164,24 @@ func Open(cfg Config) (*Store, error) {
 	}
 
 	return &Store{etcd: e, client: cli, sealer: sealer}, nil
+}
+
+// peerListenURLs derives bind addresses from the advertised peer URLs. etcd only binds
+// IP addresses, and behind NAT the advertised one is not on any local interface.
+func peerListenURLs(advertised []url.URL) []url.URL {
+	listen := slices.Clone(advertised)
+	for i := range listen {
+		u := &listen[i]
+		host := u.Hostname()
+		switch {
+		case host == "127.0.0.1" || host == "::1" || strings.HasPrefix(u.Scheme, "unix"):
+		case strings.Contains(host, ":"):
+			u.Host = net.JoinHostPort("::", u.Port())
+		default:
+			u.Host = net.JoinHostPort("0.0.0.0", u.Port())
+		}
+	}
+	return listen
 }
 
 func (s *Store) Close() error {
@@ -221,16 +239,18 @@ func (s *Store) ListSandboxes(ctx context.Context) ([]model.Sandbox, error) {
 
 // ApplySandbox saves the sandbox using ModRevision CAS so concurrent LatestStateKey
 // saves are never rolled back. It replaces only YAML-managed grants, validates every
-// secret binding, and bumps Generation only when execution spec fields change.
+// secret binding, and bumps Generation only when execution spec fields change or a
+// finished sandbox is applied again, which re-runs it.
 func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants []model.Grant) (model.Sandbox, error) {
-	for _, g := range yamlGrants {
-		if err := s.validateGrantSecret(ctx, g); err != nil {
-			return model.Sandbox{}, err
-		}
-	}
 	sbKey := prefixSandboxes + sb.Name
 	base := sb
 	for range 3 {
+		// Validate on every attempt: a secret deleted meanwhile also fails the transaction.
+		for _, g := range yamlGrants {
+			if err := s.validateGrantSecret(ctx, g); err != nil {
+				return model.Sandbox{}, err
+			}
+		}
 		sb = base
 		var expectedModRev int64
 		getResp, err := s.client.Get(ctx, sbKey)
@@ -253,15 +273,16 @@ func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants [
 			sb.Generation = existing.Generation
 			sb.CrashCount = existing.CrashCount
 			sb.RestartAfter = existing.RestartAfter
-			if sandboxSpecChanged(existing, sb) {
+			finished := existing.DesiredState == model.DesiredFinished
+			if finished || sandboxSpecChanged(existing, sb) {
 				sb.Generation++
 				sb.CrashCount = 0
 				sb.RestartAfter = time.Time{}
-				if existing.DesiredState == model.DesiredFinished {
-					sb.Status = model.StatusPending
-					sb.ExitCode = nil
-					sb.Error = ""
-				}
+			}
+			if finished {
+				sb.Status = model.StatusPending
+				sb.ExitCode = nil
+				sb.Error = ""
 			}
 		} else if sb.Generation == 0 {
 			sb.Generation = 1
@@ -277,6 +298,7 @@ func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants [
 		if err != nil {
 			return model.Sandbox{}, err
 		}
+		conds := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(sbKey), "=", expectedModRev)}
 		ops := []clientv3.Op{clientv3.OpPut(sbKey, string(sbRaw))}
 
 		desiredIDs := make(map[string]struct{}, len(yamlGrants))
@@ -287,6 +309,9 @@ func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants [
 				return model.Sandbox{}, err
 			}
 			ops = append(ops, clientv3.OpPut(grantKey(sb.Name, g.ID), string(raw)))
+			if g.Secret != "" {
+				conds = append(conds, clientv3.Compare(clientv3.CreateRevision(prefixSecrets+g.Secret), ">", 0))
+			}
 		}
 		for _, eg := range existingGrants {
 			if eg.ManagedByYAML {
@@ -296,7 +321,7 @@ func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants [
 			}
 		}
 		txnResp, err := s.client.Txn(ctx).
-			If(clientv3.Compare(clientv3.ModRevision(sbKey), "=", expectedModRev)).
+			If(conds...).
 			Then(ops...).
 			Commit()
 		if err != nil {
@@ -379,22 +404,27 @@ func (s *Store) PutGrant(ctx context.Context, g model.Grant) error {
 	if err != nil {
 		return err
 	}
+	// Guard against concurrent deletion of the sandbox or the secret.
+	sbKey := prefixSandboxes + g.Sandbox
+	conds := []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(sbKey), ">", 0)}
 	if g.Secret != "" {
-		// Guard against concurrent deletion of the secret.
-		resp, err := s.client.Txn(ctx).
-			If(clientv3.Compare(clientv3.CreateRevision(prefixSecrets+g.Secret), ">", 0)).
-			Then(clientv3.OpPut(grantKey(g.Sandbox, g.ID), string(raw))).
-			Commit()
-		if err != nil {
-			return err
-		}
-		if !resp.Succeeded {
-			return fmt.Errorf("%w: %s", model.ErrSecretNotFound, g.Secret)
-		}
+		conds = append(conds, clientv3.Compare(clientv3.CreateRevision(prefixSecrets+g.Secret), ">", 0))
+	}
+	resp, err := s.client.Txn(ctx).
+		If(conds...).
+		Then(clientv3.OpPut(grantKey(g.Sandbox, g.ID), string(raw))).
+		Else(clientv3.OpGet(sbKey, clientv3.WithCountOnly())).
+		Commit()
+	if err != nil {
+		return err
+	}
+	if resp.Succeeded {
 		return nil
 	}
-	_, err = s.client.Put(ctx, grantKey(g.Sandbox, g.ID), string(raw))
-	return err
+	if resp.Responses[0].GetResponseRange().Count == 0 {
+		return model.ErrNotFound
+	}
+	return fmt.Errorf("%w: %s", model.ErrSecretNotFound, g.Secret)
 }
 
 func (s *Store) DeleteGrant(ctx context.Context, sandbox, host string, port int) (bool, error) {
@@ -418,19 +448,25 @@ func (s *Store) ListGrants(ctx context.Context) ([]model.Grant, error) {
 }
 
 func (s *Store) listGrantsPrefix(ctx context.Context, prefix string) ([]model.Grant, error) {
+	grants, _, err := s.listGrantsRev(ctx, prefix)
+	return grants, err
+}
+
+// listGrantsRev also returns the store revision the list was read at.
+func (s *Store) listGrantsRev(ctx context.Context, prefix string) ([]model.Grant, int64, error) {
 	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([]model.Grant, 0, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
 		var g model.Grant
 		if err := json.Unmarshal(kv.Value, &g); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, g)
 	}
-	return out, nil
+	return out, resp.Header.Revision, nil
 }
 
 func (s *Store) PutSecret(ctx context.Context, sec model.Secret) error {
@@ -515,26 +551,45 @@ func (s *Store) DeleteSecret(ctx context.Context, name string) (bool, error) {
 	if err := model.ValidateName(name); err != nil {
 		return false, fmt.Errorf("secret name: %w", err)
 	}
-	grants, err := s.ListGrants(ctx)
-	if err != nil {
-		return false, err
-	}
-	var usedBy []string
-	for _, g := range grants {
-		if g.Secret == name {
-			usedBy = append(usedBy, g.Sandbox)
+	for range 3 {
+		grants, listRev, err := s.listGrantsRev(ctx, prefixGrants)
+		if err != nil {
+			return false, err
+		}
+		var usedBy []string
+		for _, g := range grants {
+			if g.Secret == name {
+				usedBy = append(usedBy, g.Sandbox)
+			}
+		}
+		if len(usedBy) > 0 {
+			slices.Sort(usedBy)
+			usedBy = slices.Compact(usedBy)
+			return false, fmt.Errorf("%w (used by %s)", model.ErrSecretInUse, strings.Join(usedBy, ", "))
+		}
+		deleted, unchanged, err := s.deleteSecretIfGrantsUnchanged(ctx, name, listRev)
+		if err != nil {
+			return false, err
+		}
+		if unchanged {
+			return deleted, nil
 		}
 	}
-	if len(usedBy) > 0 {
-		slices.Sort(usedBy)
-		usedBy = slices.Compact(usedBy)
-		return false, fmt.Errorf("%w (used by %s)", model.ErrSecretInUse, strings.Join(usedBy, ", "))
+	return false, errors.New("concurrent grant update conflict")
+}
+
+// deleteSecretIfGrantsUnchanged deletes the secret unless a grant was written after
+// listRev, since that grant may reference it.
+func (s *Store) deleteSecretIfGrantsUnchanged(ctx context.Context, name string, listRev int64) (deleted, unchanged bool, err error) {
+	resp, err := s.client.Txn(ctx).
+		// clientv3.Compare has no "<=".
+		If(clientv3.Compare(clientv3.ModRevision(prefixGrants), "<", listRev+1).WithPrefix()).
+		Then(clientv3.OpDelete(prefixSecrets + name)).
+		Commit()
+	if err != nil || !resp.Succeeded {
+		return false, false, err
 	}
-	resp, err := s.client.Delete(ctx, prefixSecrets+name)
-	if err != nil {
-		return false, err
-	}
-	return resp.Deleted > 0, nil
+	return resp.Responses[0].GetResponseDeleteRange().Deleted > 0, true, nil
 }
 
 // PutInboundTokenHash stores the hex SHA-256 of a sandbox's inbound token,

@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -450,6 +451,71 @@ func TestHTTPProxyLocation(t *testing.T) {
 			t.Errorf("rewriteLocation(%q, %q, port %d, %q) = %q, want %q", tc.loc, tc.apiHost, tc.port, tc.reqPath, got, tc.want)
 		}
 	}
+}
+
+func TestScopeSetCookie(t *testing.T) {
+	const prefix = "/v1/sandboxes/web/http"
+	for raw, want := range map[string]string{
+		"a=1":                              "a=1; Path=" + prefix + "/",
+		"a=1; Path=/":                      "a=1; Path=" + prefix + "/",
+		"a=1; path=/app; Secure; HttpOnly": "a=1; Secure; HttpOnly; Path=" + prefix + "/app",
+		"a=1; Domain=cela.example; Max-Age=5; DOMAIN = x":   "a=1; Max-Age=5; Path=" + prefix + "/",
+		"a=1; Path=" + prefix:                               "a=1; Path=" + prefix + "/",
+		"a=1; Path=" + prefix + "/app":                      "a=1; Path=" + prefix + "/app",
+		"a=1; Path=/v1/sandboxes/victim/http/":              "a=1; Path=" + prefix + "/v1/sandboxes/victim/http/",
+		"a=1; Path=" + prefix + "x":                         "a=1; Path=" + prefix + prefix + "x",
+		"a=1; Path=relative":                                "a=1; Path=" + prefix + "/",
+		"a=1; Path=" + prefix + "/x; Path=/; SameSite=Lax;": "a=1; SameSite=Lax; Path=" + prefix + "/",
+	} {
+		if got := scopeSetCookie(raw, prefix); got != want {
+			t.Errorf("scopeSetCookie(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	h := newTestServer(t, true)
+	ts := serveNode(t, h.srv)
+	runSandbox(t, h.srv, "web", testPort)
+	startApp(t, h.fake, "web", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Set-Cookie", "a=1; Domain=localhost")
+		w.Header().Add("Set-Cookie", "b=2; Path=/app")
+	}))
+	resp := do(t, ts, newRequest(t, h.srv, http.MethodGet, ts.URL+prefix+"/", nil))
+	want := []string{"a=1; Path=" + prefix + "/", "b=2; Path=" + prefix + "/app"}
+	if got := resp.Header.Values("Set-Cookie"); !slices.Equal(got, want) {
+		t.Errorf("Set-Cookie = %q, want %q", got, want)
+	}
+}
+
+func TestLogsRouting(t *testing.T) {
+	h := newTestServer(t, true)
+	edge := serveNode(t, h.srv)
+	owner, ownerFake := addPeer(t, h, "node-2")
+	ownerTS := serveNode(t, owner)
+	if err := h.srv.store.PutNode(context.Background(), model.NodeRecord{Name: "node-2", APIURL: ownerTS.URL}); err != nil {
+		t.Fatal(err)
+	}
+	runSandbox(t, owner, "web", 0)
+	h.fake.setLogs("web", "stale")
+	ownerFake.setLogs("web", "current")
+
+	get := func(name, forwarded string, status int, want string) {
+		t.Helper()
+		req := newRequest(t, h.srv, http.MethodGet, edge.URL+"/v1/sandboxes/"+name+"/logs", nil)
+		if forwarded != "" {
+			req.Header.Set("X-Cela-Forwarded", forwarded)
+		}
+		resp := do(t, edge, req)
+		wantStatus(t, resp, status)
+		if body, _ := io.ReadAll(resp.Body); want != "" && string(body) != want {
+			t.Errorf("%s logs = %q, want %q", name, body, want)
+		}
+	}
+	get("web", "", http.StatusOK, "current")
+	get("web", "1", http.StatusOK, "stale") // loop guard: a forwarded request is served locally
+
+	// Owned here, but sandboxd does not know the box.
+	runSandbox(t, h.srv, "gone", 0)
+	get("gone", "", http.StatusNotFound, "")
 }
 
 func TestHTTPProxyStreaming(t *testing.T) {

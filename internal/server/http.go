@@ -289,6 +289,10 @@ func (s *Server) proxyToSandbox(w http.ResponseWriter, r *http.Request, name str
 					resp.Header.Add("Location", loc)
 				}
 			}
+			cookies := resp.Header["Set-Cookie"]
+			for i, raw := range cookies {
+				cookies[i] = scopeSetCookie(raw, prefix)
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -381,6 +385,34 @@ func rewriteLocation(loc, apiHost, prefix string, port int, reqPath string) stri
 		path += "#" + u.EscapedFragment()
 	}
 	return path
+}
+
+// scopeSetCookie limits a guest cookie to paths under prefix. All sandboxes share the API
+// host, so any wider cookie would also be sent to other sandboxes.
+func scopeSetCookie(raw, prefix string) string {
+	pair, attrs, _ := strings.Cut(raw, ";")
+	out := []string{strings.TrimSpace(pair)}
+	path := "/"
+	for attr := range strings.SplitSeq(attrs, ";") {
+		attr = strings.TrimSpace(attr)
+		key, val, _ := strings.Cut(attr, "=")
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "", "domain":
+		case "path":
+			path = strings.TrimSpace(val)
+		default:
+			out = append(out, attr)
+		}
+	}
+	switch {
+	case strings.HasPrefix(path, prefix+"/"):
+	case path == prefix || !strings.HasPrefix(path, "/"):
+		// Browsers ignore a path without a leading slash.
+		path = prefix + "/"
+	default:
+		path = prefix + path
+	}
+	return strings.Join(append(out, "Path="+path), "; ")
 }
 
 // pathURL avoids url.Parse, which would read a path like "//x/y" as host x.

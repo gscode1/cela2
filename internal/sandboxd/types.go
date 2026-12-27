@@ -74,27 +74,41 @@ func (c *Client) Purge(ctx context.Context, keep []string) error {
 	return c.doJSON(ctx, http.MethodPost, "http://sandboxd/v1/purge", PurgeRequest{Keep: keep}, nil)
 }
 
-func (c *Client) Logs(ctx context.Context, name string, follow bool, w io.Writer) error {
+// OpenLogs returns the log stream, which the caller must close. A box unknown to
+// sandboxd yields runtime.ErrBoxNotFound.
+func (c *Client) OpenLogs(ctx context.Context, name string, follow bool) (io.ReadCloser, error) {
 	u := "http://sandboxd/v1/logs/" + name
 	if follow {
 		u += "?follow=1"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if resp.StatusCode < 300 {
+		return resp.Body, nil
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("sandboxd logs: HTTP %d: %s", resp.StatusCode, string(bytes.TrimSpace(body)))
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: %s", runtime.ErrBoxNotFound, name)
 	}
+	body, _ := io.ReadAll(resp.Body)
+	return nil, fmt.Errorf("sandboxd logs: HTTP %d: %s", resp.StatusCode, string(bytes.TrimSpace(body)))
+}
+
+func (c *Client) Logs(ctx context.Context, name string, follow bool, w io.Writer) error {
+	logs, err := c.OpenLogs(ctx, name, follow)
+	if err != nil {
+		return err
+	}
+	defer logs.Close()
 	buf := make([]byte, 4096)
 	for {
-		n, err := resp.Body.Read(buf)
+		n, err := logs.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return werr

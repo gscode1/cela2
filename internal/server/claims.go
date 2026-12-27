@@ -74,6 +74,15 @@ func (s *Server) isLocallyOwned(name string) bool {
 	return ok
 }
 
+// isOwnedOrClaiming takes one lock because a claim in progress turns into ownership,
+// and two separate checks could miss both.
+func (s *Server) isOwnedOrClaiming(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, owned := s.owned[name]
+	return owned || s.claiming[name]
+}
+
 func (s *Server) setOwnedStarting(name string, claim model.Claim, sentAt time.Duration, generation int64, port int, runCtx context.Context, runCancel context.CancelFunc) {
 	s.mu.Lock()
 	s.owned[name] = &ownedSandbox{
@@ -163,12 +172,18 @@ func (s *Server) deleteOwnedIfRev(name string, rev int64) {
 	s.mu.Unlock()
 }
 
-func (s *Server) ownedNames() []string {
+// purgeKeepNames includes sandboxes being claimed: one may start while a purge runs.
+func (s *Server) purgeKeepNames() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	names := make([]string, 0, len(s.owned))
+	names := make([]string, 0, len(s.owned)+len(s.claiming))
 	for name := range s.owned {
 		names = append(names, name)
+	}
+	for name := range s.claiming {
+		if _, owned := s.owned[name]; !owned {
+			names = append(names, name)
+		}
 	}
 	return names
 }
@@ -302,6 +317,8 @@ func (s *Server) fenceSandbox(name string, rev int64, reason string) {
 	s.mu.Unlock()
 }
 
+// stopAndRelease releases the claim only once the box is gone. Otherwise the box may still
+// run, so the lease is left to expire while the stop is retried, as in fenceSandbox.
 func (s *Server) stopAndRelease(ctx context.Context, name string, claim model.Claim) {
 	s.mu.Lock()
 	o, ok := s.owned[name]
@@ -331,16 +348,32 @@ func (s *Server) stopAndRelease(ctx context.Context, name string, claim model.Cl
 			time.Now().UTC().Format(time.RFC3339Nano), name, claim.Revision, stopErr)
 	} else {
 		s.markPendingStop(name, false)
+		relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = s.store.ReleaseClaim(relCtx, name, claim)
+		cancel()
 	}
-	relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_ = s.store.ReleaseClaim(relCtx, name, claim)
-	cancel()
 
 	s.mu.Lock()
 	if cur, ok := s.owned[name]; ok && cur.claim.Revision == claim.Revision {
 		delete(s.owned, name)
 	}
 	s.mu.Unlock()
+}
+
+// dropRejected gives up a sandbox whose record refused an update: either a newer spec
+// was applied, which must now start, or the claim was lost.
+func (s *Server) dropRejected(ctx context.Context, name string, claim model.Claim, reason string) {
+	vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	held, err := s.store.VerifyClaim(vctx, name, claim.Revision)
+	cancel()
+	switch {
+	case err != nil:
+		// Unknown: the next reconcile or the lease watchdog decides.
+	case held:
+		s.stopAndRelease(ctx, name, claim)
+	default:
+		s.fenceSandbox(name, claim.Revision, "claim lost "+reason)
+	}
 }
 
 func (s *Server) releaseFinished(ctx context.Context, name string, claim model.Claim) {
