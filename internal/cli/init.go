@@ -322,8 +322,8 @@ func readNodeKeys(n initNode, read func(n initNode, path string) (string, bool, 
 	if !k.caKey.PublicKey.Equal(k.caCert.PublicKey) {
 		return nil, errors.New("ca.key does not belong to ca.crt")
 	}
-	if k.adminKey == "" {
-		return nil, errors.New("admin.key is empty")
+	if raw, err := hex.DecodeString(k.adminKey); err != nil || len(raw) != 32 {
+		return nil, errors.New("admin.key must hold 64 hex characters")
 	}
 	if _, err := pki.ParseSecretsKey(k.secretsKey); err != nil {
 		return nil, err

@@ -80,7 +80,7 @@ cela demo
 
 - `cela init` downloads the node binary from the release. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64` for a local build. `--binary` is required until releases are published.
 - It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs and starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`).
-- The etcd peer port `:2380` listens on all interfaces, because the advertised address may not exist on the node (NAT). Only a peer URL of `127.0.0.1` or `::1` keeps it on loopback. Peers need a certificate from the cluster CA.
+- The etcd peer port `:2380` listens on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback peer URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps it on loopback. Peers need a certificate from the cluster CA.
 - Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's.
 - Each node renews its own certificate on startup when it has 30 days or less left, so restart `cela.service` at least once in that window.
 - `secret set` and `s3 set` prompt without echoing so credentials stay out of shell history.

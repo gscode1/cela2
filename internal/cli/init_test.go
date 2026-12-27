@@ -277,7 +277,8 @@ func TestLoadExistingClusterKeys(t *testing.T) {
 		{name: "unreadable", files: []map[string]string{a, nil, a}, unreadable: 2, err: "n2: read /var/lib/cela/pki/ca.crt: ssh failed"},
 		{name: "corrupt CA key", files: []map[string]string{withFile(a, caKey, "junk")}, err: "not valid PEM"},
 		{name: "CA key of another CA", files: []map[string]string{withFile(a, caKey, b[caKey])}, err: "does not belong"},
-		{name: "empty admin key", files: []map[string]string{withFile(a, adminKey, "\n")}, err: "admin.key is empty"},
+		{name: "empty admin key", files: []map[string]string{withFile(a, adminKey, "\n")}, err: "admin.key must hold 64 hex characters"},
+		{name: "malformed admin key", files: []map[string]string{withFile(a, adminKey, "not-hex\n")}, err: "admin.key must hold 64 hex characters"},
 		{name: "truncated secrets key", files: []map[string]string{withFile(a, secretsKey, "abcd")}, err: "secrets key must be"},
 	}
 	for _, tt := range tests {
