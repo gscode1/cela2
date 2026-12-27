@@ -75,10 +75,7 @@ func Run(args []string) error {
 	case "run":
 		return cmdRun(client, rest)
 	case "delete":
-		if len(rest) != 1 {
-			return errors.New("usage: cela delete <sandbox>")
-		}
-		return client.doJSON(context.Background(), http.MethodDelete, "/v1/sandboxes/"+rest[0], nil, nil)
+		return cmdDelete(client, rest)
 	case "grant":
 		return cmdGrant(client, rest)
 	case "secret":
@@ -125,9 +122,20 @@ func cmdApply(c *apiClient, file string) error {
 	return nil
 }
 
+func cmdDelete(c *apiClient, args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: cela delete <sandbox>")
+	}
+	if err := model.ValidateName(args[0]); err != nil {
+		return err
+	}
+	return c.doJSON(context.Background(), http.MethodDelete, "/v1/sandboxes/"+url.PathEscape(args[0]), nil, nil)
+}
+
 func cmdGrant(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela grant <add|remove> <sandbox> <host> [--port 443] [--secret name] [--allow-private]")
 	if len(args) < 3 {
-		return errors.New("usage: cela grant <add|remove> <sandbox> <host> [--port 443] [--secret name]")
+		return usage
 	}
 	action, sandbox, host := args[0], args[1], args[2]
 	fs := flag.NewFlagSet("grant", flag.ContinueOnError)
@@ -137,10 +145,19 @@ func cmdGrant(c *apiClient, args []string) error {
 	if err := fs.Parse(args[3:]); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return usage
+	}
+	if err := model.ValidateName(sandbox); err != nil {
+		return err
+	}
+	if strings.TrimSpace(host) == "" {
+		return errors.New("host cannot be empty")
+	}
 	switch action {
 	case "add":
 		var g model.Grant
-		err := c.doJSON(context.Background(), http.MethodPost, "/v1/sandboxes/"+sandbox+"/grants", model.GrantSpec{
+		err := c.doJSON(context.Background(), http.MethodPost, "/v1/sandboxes/"+url.PathEscape(sandbox)+"/grants", model.GrantSpec{
 			Host:         host,
 			Port:         *port,
 			Secret:       *secret,
@@ -166,7 +183,7 @@ func cmdGrant(c *apiClient, args []string) error {
 		fmt.Printf("grant removed: %s -> %s:%d\n", sandbox, host, *port)
 		return nil
 	default:
-		return errors.New("usage: cela grant <add|remove> <sandbox> <host>")
+		return usage
 	}
 }
 
@@ -211,8 +228,9 @@ func cmdSecret(c *apiClient, args []string) error {
 }
 
 func cmdSecretSet(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela secret set <name> --host <host> --header <header>")
 	if len(args) == 0 {
-		return errors.New("usage: cela secret set <name> --host <host> --header <header>")
+		return usage
 	}
 	name := args[0]
 	fs := flag.NewFlagSet("secret set", flag.ContinueOnError)
@@ -220,6 +238,9 @@ func cmdSecretSet(c *apiClient, args []string) error {
 	header := fs.String("header", "", "HTTP header name")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return usage
 	}
 	if *host == "" || *header == "" {
 		return errors.New("--host and --header are required")
@@ -286,11 +307,15 @@ func cmdToken(c *apiClient, args []string) error {
 }
 
 func cmdS3(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela s3 <set|show>")
 	if len(args) == 0 {
-		return errors.New("usage: cela s3 <set|show>")
+		return usage
 	}
 	switch args[0] {
 	case "show":
+		if len(args) != 1 {
+			return usage
+		}
 		var meta model.S3ConfigMeta
 		if err := c.doJSON(context.Background(), http.MethodGet, "/v1/s3", nil, &meta); err != nil {
 			return err
@@ -304,6 +329,9 @@ func cmdS3(c *apiClient, args []string) error {
 		region := fs.String("region", "us-east-1", "S3 region")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: cela s3 set --endpoint <url> --bucket <name> [--region us-east-1]")
 		}
 		if *endpoint == "" || *bucket == "" {
 			return errors.New("--endpoint and --bucket are required")
@@ -326,7 +354,7 @@ func cmdS3(c *apiClient, args []string) error {
 		fmt.Printf("s3 configured: endpoint=%s bucket=%s region=%s\n", meta.Endpoint, meta.Bucket, meta.Region)
 		return nil
 	default:
-		return errors.New("usage: cela s3 <set|show>")
+		return usage
 	}
 }
 
@@ -390,6 +418,9 @@ func cmdEvents(c *apiClient, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: cela events [-f] [--limit 100]")
+	}
 	path := fmt.Sprintf("/v1/events?limit=%d", *limit)
 	if !*follow {
 		var events []model.Event
@@ -426,6 +457,7 @@ func printEvent(ev model.Event) {
 }
 
 func cmdLogs(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela logs <sandbox> [-f]")
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
 	follow := fs.Bool("f", false, "follow logs")
 	var name string
@@ -435,13 +467,15 @@ func cmdLogs(c *apiClient, args []string) error {
 			flagArgs = append(flagArgs, a)
 		} else if name == "" {
 			name = a
+		} else {
+			return usage
 		}
 	}
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
 	if name == "" {
-		return errors.New("usage: cela logs <sandbox> [-f]")
+		return usage
 	}
 	path := "/v1/sandboxes/" + url.PathEscape(name) + "/logs"
 	if *follow {
@@ -532,6 +566,15 @@ func newClient(cfg Config) (*apiClient, error) {
 	}, nil
 }
 
+type apiError struct {
+	status  int
+	message string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.status, e.message)
+}
+
 func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any) error {
 	var body []byte
 	var err error
@@ -557,13 +600,18 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
+			// The server may have acted on a request whose response was lost, so repeating
+			// it could, for example, run an exec twice.
+			if method != http.MethodGet && method != http.MethodHead && !isDialError(err) {
+				return err
+			}
 			lastErr = err
 			continue
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {
 			msg, _ := io.ReadAll(resp.Body)
-			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(bytes.TrimSpace(msg)))
+			return &apiError{status: resp.StatusCode, message: string(bytes.TrimSpace(msg))}
 		}
 		if out != nil {
 			return json.NewDecoder(resp.Body).Decode(out)
@@ -589,7 +637,7 @@ func (c *apiClient) doStream(ctx context.Context, path string) (*http.Response, 
 		if resp.StatusCode >= 300 {
 			msg, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(bytes.TrimSpace(msg)))
+			return nil, &apiError{status: resp.StatusCode, message: string(bytes.TrimSpace(msg))}
 		}
 		return resp, nil
 	}

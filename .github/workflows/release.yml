@@ -12,8 +12,32 @@ on:
 permissions:
   contents: read
 
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that install.sh defaults to this release
+        run: |
+          if ! grep -qxF "VERSION=\"\${CELA_VERSION:-${TAG}}\"" install.sh; then
+            echo "install.sh does not default to ${TAG}: $(grep '^VERSION=' install.sh)" >&2
+            exit 1
+          fi
+      - name: Check that an existing tag points to this commit
+        run: |
+          # An annotated tag is followed by a peeled "^{}" line, which holds the commit.
+          refs="$(git ls-remote origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          commit="$(tail -n 1 <<<"$refs" | cut -f 1)"
+          if [ -n "$commit" ] && [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "tag ${TAG} points to ${commit}, but this run builds ${GITHUB_SHA}" >&2
+            exit 1
+          fi
+
   darwin:
+    needs: check
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -23,7 +47,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
-      - run: go build -ldflags="-s -w" -o cela-darwin-${{ matrix.arch }} ./cmd/cela
+      - run: go build -ldflags="-s -w -X github.com/gscode1/cela2/internal/cli.defaultVersion=${TAG}" -o cela-darwin-${{ matrix.arch }} ./cmd/cela
         env:
           CGO_ENABLED: '0'
           GOOS: darwin
@@ -35,6 +59,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    needs: check
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -79,7 +104,7 @@ jobs:
           # Embedded LLVM bitcode is only needed for LTO and bloats the binary.
           objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
             "$RUNNER_TEMP/boxlite/lib/libboxlite.a" "$dir/libboxlite.a"
-      - run: go build -ldflags="-s -w" -o cela-linux-${{ matrix.arch }} ./cmd/cela
+      - run: go build -ldflags="-s -w -X github.com/gscode1/cela2/internal/cli.defaultVersion=${TAG}" -o cela-linux-${{ matrix.arch }} ./cmd/cela
         env:
           CGO_ENABLED: '1'
       - uses: actions/upload-artifact@v4
@@ -105,7 +130,7 @@ jobs:
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
           files: dist/*
           fail_on_unmatched_files: true

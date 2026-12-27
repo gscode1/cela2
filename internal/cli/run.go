@@ -5,8 +5,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,9 +31,48 @@ func cmdRun(c *apiClient, args []string) error {
 	}
 	fmt.Printf("%s  %s  node=%s  box=%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID)
 	if follow {
-		return cmdLogs(c, []string{sb.Name, "-f"})
+		return followNewSandbox(c, sb, os.Stdout)
 	}
 	return nil
+}
+
+// followNewSandbox streams logs of a sandbox that may still be starting, for example
+// while its image is pulled.
+func followNewSandbox(c *apiClient, sb model.Sandbox, w io.Writer) error {
+	ctx := context.Background()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		ended := sb.Status == model.StatusFinished || sb.Status == model.StatusError
+		if sb.BoxID != "" || ended {
+			resp, err := c.doStream(ctx, "/v1/sandboxes/"+url.PathEscape(sb.Name)+"/logs?follow=1")
+			if err == nil {
+				defer resp.Body.Close()
+				_, err = io.Copy(w, resp.Body)
+				return err
+			}
+			var apiErr *apiError
+			if !errors.As(err, &apiErr) || apiErr.status != http.StatusNotFound {
+				return err
+			}
+			if ended {
+				return fmt.Errorf("sandbox %s is %s and has no logs: %s", sb.Name, sb.Status, sb.Error)
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("sandbox %s has not started yet; follow it later with: cela logs %s -f", sb.Name, sb.Name)
+		}
+		time.Sleep(200 * time.Millisecond)
+
+		var list []model.Sandbox
+		if err := c.doJSON(ctx, http.MethodGet, "/v1/sandboxes", nil, &list); err != nil {
+			return err
+		}
+		i := slices.IndexFunc(list, func(s model.Sandbox) bool { return s.Name == sb.Name })
+		if i < 0 {
+			return fmt.Errorf("sandbox %s was deleted", sb.Name)
+		}
+		sb = list[i]
+	}
 }
 
 func parseRunArgs(args []string) (model.SandboxManifest, bool, error) {

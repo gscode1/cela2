@@ -280,17 +280,35 @@ func TestPortForwardRejectsForeignHostAndOrigin(t *testing.T) {
 	}
 }
 
-func TestPortForwardFailover(t *testing.T) {
-	// A closed listener's port refuses connections.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func TestPortForwardRejectsCrossSiteSubresources(t *testing.T) {
+	local, _ := startForward(t, func(http.ResponseWriter, *http.Request) {})
+	for _, tc := range []struct {
+		site, mode, dest string
+		want             int
+	}{
+		{"cross-site", "no-cors", "image", 403},
+		{"cross-site", "no-cors", "script", 403},
+		{"Cross-Site", "cors", "empty", 403},
+		{"cross-site", "", "", 403},
+		{"cross-site", "navigate", "document", 200},
+		{"same-origin", "cors", "empty", 200},
+		{"same-origin", "no-cors", "image", 200},
+		{"none", "navigate", "document", 200},
+	} {
+		req := newRequest(t, "GET", local, "")
+		req.Header.Set("Sec-Fetch-Site", tc.site)
+		req.Header.Set("Sec-Fetch-Mode", tc.mode)
+		req.Header.Set("Sec-Fetch-Dest", tc.dest)
+		if got := do(t, req).StatusCode; got != tc.want {
+			t.Errorf("site %q, mode %q, dest %q: status %d, want %d", tc.site, tc.mode, tc.dest, got, tc.want)
+		}
 	}
-	ln.Close()
+}
 
+func TestPortForwardFailover(t *testing.T) {
 	local, _ := startForward(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(w, r.Body)
-	}, "https://"+ln.Addr().String())
+	}, deadEndpoint(t))
 	for range 2 {
 		resp := do(t, newRequest(t, "POST", local, "payload"))
 		if got := readBody(t, resp); resp.StatusCode != 200 || got != "payload" {

@@ -187,50 +187,86 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 	return box.ID(), nil
 }
 
+// attachMain streams the main execution's output into mb.logs and records its exit.
+// It returns only once the box has exited or is no longer tracked: a box left marked
+// as running would never be restarted, and its followers would never be released.
 func (r *BoxLiteRuntime) attachMain(mb *managedBox) {
 	defer close(mb.done)
-	var mainID string
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		list, err := mb.box.Executions().List(ctx)
-		cancel()
+	start := time.Now()
+	attached, warned := false, false
+	for {
+		ex, err := attachMainExecution(mb)
 		if err == nil {
-			for _, ex := range list {
-				if ex.IsMainSession {
-					mainID = ex.ExecutionID
-					break
-				}
-			}
-			if mainID != "" {
-				break
+			attached = true
+			var code int
+			code, err = ex.Wait(context.Background())
+			_ = ex.Close()
+			if err == nil {
+				mb.markExited(&code)
+				return
 			}
 		}
-		time.Sleep(50 * time.Millisecond)
+		if ended, code := r.boxEnded(mb); ended {
+			if !attached {
+				fmt.Fprintf(mb.logs, "[cela] sandbox ended before its output could be read: %v\n", err)
+			}
+			mb.markExited(code)
+			return
+		}
+		// The main execution normally shows up within milliseconds of the start.
+		if time.Since(start) < 3*time.Second {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if !warned {
+			warned = true
+			fmt.Fprintf(mb.logs, "[cela] log attach failed, retrying: %v\n", err)
+		}
+		time.Sleep(time.Second)
 	}
-	if mainID == "" {
-		mb.logs.Write([]byte("[cela] could not locate main execution for log attach\n"))
-		return
-	}
+}
 
-	ex, err := mb.box.Executions().Attach(context.Background(), mainID, &boxlite.ExecutionOptions{
-		Stdout: mb.logs,
-		Stderr: mb.logs,
-	})
+func attachMainExecution(mb *managedBox) (*boxlite.Execution, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	list, err := mb.box.Executions().List(ctx)
 	if err != nil {
-		mb.logs.Write([]byte(fmt.Sprintf("[cela] log attach failed: %v\n", err)))
-		return
+		return nil, err
 	}
-	defer ex.Close()
+	for _, ex := range list {
+		if ex.IsMainSession {
+			return mb.box.Executions().Attach(context.Background(), ex.ExecutionID, &boxlite.ExecutionOptions{
+				Stdout: mb.logs,
+				Stderr: mb.logs,
+			})
+		}
+	}
+	return nil, errors.New("main execution not found")
+}
 
-	code, err := ex.Wait(context.Background())
+// boxEnded reports whether mb stopped or was removed, with its exit code if BoxLite recorded one.
+func (r *BoxLiteRuntime) boxEnded(mb *managedBox) (bool, *int) {
+	r.mu.Lock()
+	tracked := r.boxes[mb.name] == mb
+	r.mu.Unlock()
+	if !tracked {
+		return true, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	info, err := mb.box.Info(ctx)
+	if err != nil {
+		// Any other error says nothing about the box, so the caller checks again.
+		return boxlite.IsNotFound(err), nil
+	}
+	return info.State == boxlite.StateStopped || info.State == boxlite.StateFailed, info.ExitCode
+}
+
+func (mb *managedBox) markExited(code *int) {
 	mb.mu.Lock()
 	mb.running = false
 	mb.exited = true
-	if err == nil {
-		c := code
-		mb.exitCode = &c
-	}
+	mb.exitCode = code
 	mb.mu.Unlock()
 	mb.logs.closeSubscribers()
 }
@@ -242,7 +278,6 @@ func (r *BoxLiteRuntime) Stop(ctx context.Context, name string) error {
 	if !ok {
 		return nil
 	}
-	mb.logs.closeSubscribers()
 	// Keep the handle tracked until ForceRemove succeeds so failed stops can be retried.
 	err := r.rt.ForceRemove(ctx, mb.id)
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
@@ -253,6 +288,8 @@ func (r *BoxLiteRuntime) Stop(ctx context.Context, name string) error {
 		delete(r.boxes, name)
 	}
 	r.mu.Unlock()
+	// Only now: after a failed stop the box may still run, and `logs -f` must keep working.
+	mb.logs.closeSubscribers()
 	_ = mb.box.Close()
 	return nil
 }
@@ -264,7 +301,8 @@ func (r *BoxLiteRuntime) Exec(ctx context.Context, name string, cmd string, args
 	if !ok {
 		return ExecResult{}, fmt.Errorf("sandbox %q not running", name)
 	}
-	res, err := mb.box.Exec(ctx, cmd, args...)
+	// Unlike Box.Exec, Cmd.Exec closes stdin, so commands like `cat` see EOF instead of hanging.
+	res, err := mb.box.Command(cmd, args...).Exec(ctx)
 	if err != nil {
 		return ExecResult{}, err
 	}

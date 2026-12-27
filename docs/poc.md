@@ -52,7 +52,7 @@ cela s3 set --endpoint https://s3.example.com --bucket cela-state
 
 - `install.sh` installs a fixed version and verifies its checksum. The repository name is a placeholder.
 - The laptop CLI is pure Go (built without BoxLite/CGO or etcd), so it runs cleanly on macOS and Linux.
-- `init` uses the laptop's normal `ssh`. It checks each machine, installs the Linux x86-64 binary (from releases, or via `--binary` during local development), creates the keys and certificates, and starts both systemd units (`cela.service` and `cela-sandbox.service`).
+- `init` uses the laptop's normal `ssh`. It checks each machine, installs the Linux x86-64 binary (from releases, or via `--binary` during local development), creates the keys and certificates (or reuses the existing keys, stopping if they are unreadable or differ between machines), and starts both systemd units (`cela.service` and `cela-sandbox.service`).
 - `secret set` and `s3 set` ask for the secret values (including S3 access key and secret key), so they never appear in shell history.
 - The laptop keeps one config file with the three addresses, the CA certificate and the admin key. If one machine is down, the CLI tries the next.
 
@@ -84,7 +84,9 @@ machine 1          machine 2          machine 3
 
 **Saves.** `/state` is bind-mounted into the sandbox. While running, the agent saves by writing a new value to `/state/.commit` and waiting for the same value in `/state/.committed` (matching `docs/requriments.md`); exit code 0 also saves automatically. S3 cannot refuse an old save, so it never decides anything. Every save uploads one `.tar.gz` archive (checked against the `state:` limit) under a new name. Cela then records it in etcd as the latest, in one compare-and-swap step that fails if the machine no longer owns the sandbox. A restart reads the latest name from etcd, never from a list of files in S3. Cela keeps the 5 newest snapshots per sandbox and removes older ones; `cela delete` removes them all.
 
-**Keys.** The proxy decrypts HTTPS only for hosts whose grant has a secret, overwrites (`Header.Set`) the secret header (so SDKs like Anthropic work with a dummy placeholder key), and strips `Proxy-Authorization`. Removing a grant closes both pass-through `CONNECT` tunnels and active MITM streams and upstream connections. All other traffic passes through unopened (HTTPS `CONNECT`).
+**Keys.** The proxy decrypts HTTPS only for hosts whose grant has a secret, overwrites (`Header.Set`) the secret header (so SDKs like Anthropic work with a dummy placeholder key), and strips `Proxy-Authorization`. Removing a grant that does not exist returns `404`; removing an existing one closes both pass-through `CONNECT` tunnels and active MITM streams and upstream connections. All other traffic passes through unopened (HTTPS `CONNECT`).
+
+**Node certificates.** Each node renews its server certificate on startup when it is within 30 days of expiry.
 
 **Certificate.** To add a key, the proxy shows the sandbox its own certificate, made by `init`. Cela builds a merged CA bundle (system root CAs plus Cela's CA), mounts it into the sandbox at start, and sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` to the merged bundle, plus `NODE_EXTRA_CA_CERTS` to Cela's CA (and `NODE_USE_ENV_PROXY=1` so Node's `fetch` uses `HTTPS_PROXY`), so both secret-injected hosts and public HTTPS sites (`example.com`) verify.
 

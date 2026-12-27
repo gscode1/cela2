@@ -1,7 +1,12 @@
 package cli
 
 import (
+	"crypto/tls"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gscode1/cela2/internal/model"
@@ -136,6 +141,62 @@ func TestParseRunArgs(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if m, _, err := parseRunArgs(args); err == nil {
 				t.Errorf("parseRunArgs(%q) = %+v, want error", args, m)
+			}
+		})
+	}
+}
+
+func TestRunFollowWaitsForStart(t *testing.T) {
+	tests := []struct {
+		name       string
+		list       string // sandbox state once polled
+		logs404    int    // how often /logs returns 404 before streaming
+		logsStatus int
+		out        string
+		err        string
+		wantLogs   int
+	}{
+		{name: "starts late", list: `"status":"running","box_id":"b1"`, logs404: 2, logsStatus: 200, out: "hello\n", wantLogs: 3},
+		{name: "already finished", list: `"status":"finished","box_id":"b1"`, logsStatus: 200, out: "hello\n", wantLogs: 1},
+		{name: "finished without logs", list: `"status":"finished","box_id":"b1"`, logs404: 99, err: "is finished and has no logs", wantLogs: 1},
+		{name: "start failed", list: `"status":"error","error":"pull failed"`, logs404: 99, err: "pull failed", wantLogs: 1},
+		{name: "server error", list: `"status":"running","box_id":"b1"`, logsStatus: 500, err: "HTTP 500", wantLogs: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logs := 0
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.RequestURI() {
+				case "GET /v1/sandboxes":
+					fmt.Fprintf(w, `[{"name":"other"},{"name":"box",%s}]`, tt.list)
+				case "GET /v1/sandboxes/box/logs?follow=1":
+					logs++
+					if logs <= tt.logs404 {
+						http.Error(w, "not found", http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(tt.logsStatus)
+					fmt.Fprintln(w, "hello")
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+			}))
+			defer srv.Close()
+			c := &apiClient{
+				endpoints: []string{srv.URL},
+				http:      &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}},
+			}
+			var out strings.Builder
+			err := followNewSandbox(c, model.Sandbox{Name: "box", Status: model.StatusPending}, &out)
+			if tt.err == "" && err != nil || tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)) {
+				t.Errorf("err = %v, want %q", err, tt.err)
+			}
+			if out.String() != tt.out {
+				t.Errorf("output = %q, want %q", out.String(), tt.out)
+			}
+			if logs != tt.wantLogs {
+				t.Errorf("logs requested %d times, want %d", logs, tt.wantLogs)
 			}
 		})
 	}

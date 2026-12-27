@@ -91,7 +91,7 @@ func isLocalAuthority(authority, port string) bool {
 }
 
 // newPortForwardHandler proxies to a sandbox with the admin key added. Any web page can
-// send requests to a loopback port, so Host and Origin are checked on every request.
+// send requests to a loopback port, so Host, Origin and Sec-Fetch-Site are checked on every request.
 func newPortForwardHandler(c *apiClient, name string, addr net.Addr) (http.Handler, error) {
 	_, port, err := net.SplitHostPort(addr.String())
 	if err != nil {
@@ -146,6 +146,12 @@ func newPortForwardHandler(c *apiClient, name string, addr net.Addr) (http.Handl
 				return
 			}
 		}
+		// Browsers send no Origin on cross-site <img> or <script> GETs. Following a link is fine.
+		if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") &&
+			!strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate") {
+			http.Error(w, "forbidden cross-site request", http.StatusForbidden)
+			return
+		}
 		proxy.ServeHTTP(w, r)
 	}), nil
 }
@@ -198,12 +204,16 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			t.last.Store(int64(n))
 			return resp, nil
 		}
-		// Only a dial error proves the request was never sent and is safe to repeat.
-		var opErr *net.OpError
-		if !errors.As(err, &opErr) || opErr.Op != "dial" {
+		if !isDialError(err) {
 			return nil, err
 		}
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+// isDialError reports whether err proves the request was never sent, so repeating it is safe.
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
