@@ -9,13 +9,48 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      BOXLITE_REPO: boxlite-ai/boxlite
+      BOXLITE_VERSION: v0.18.0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
+          # The Linux BoxLite steps modify the module cache, so skip caching there.
+          cache: ${{ runner.os != 'Linux' }}
+      - name: Download and verify BoxLite
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: boxlite-c-${{ env.BOXLITE_VERSION }}-linux-x64-gnu
+        run: |
+          asset="$NAME.tar.gz"
+          digest="$(gh api "repos/$BOXLITE_REPO/releases/tags/$BOXLITE_VERSION" \
+            --jq ".assets[] | select(.name == \"$asset\") | .digest")"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "no sha256 digest for $asset" >&2; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/$BOXLITE_REPO/releases/download/$BOXLITE_VERSION/$asset"
+          echo "${digest#sha256:}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/boxlite"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/boxlite" --strip-components=1
+      - name: Install BoxLite into the Go module cache
+        if: runner.os == 'Linux'
+        run: |
+          go mod download
+          dir="$(go env GOMODCACHE)/github.com/boxlite-ai/boxlite/sdks/go@$BOXLITE_VERSION"
+          chmod u+w "$dir"
+          mkdir -p "$dir/include"
+          cp "$RUNNER_TEMP/boxlite/include/boxlite.h" "$dir/include/"
+          objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
+            "$RUNNER_TEMP/boxlite/lib/libboxlite.a" "$dir/libboxlite.a"
       - run: go test -race ./internal/... ./cmd/cela
       - run: go vet ./internal/... ./cmd/cela
       - run: CGO_ENABLED=0 go build -o cela ./cmd/cela
+      - name: Ensure pure-Go CLI has no etcd dependencies
+        run: test "$(CGO_ENABLED=0 go list -deps ./cmd/cela | grep -c etcd || true)" -eq 0
