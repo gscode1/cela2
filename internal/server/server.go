@@ -1,0 +1,1035 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gscode1/cela2/internal/model"
+	"github.com/gscode1/cela2/internal/pki"
+	"github.com/gscode1/cela2/internal/proxy"
+	"github.com/gscode1/cela2/internal/runtime"
+	"github.com/gscode1/cela2/internal/sandboxd"
+	"github.com/gscode1/cela2/internal/state"
+	"github.com/gscode1/cela2/internal/store"
+)
+
+type Config struct {
+	Name             string
+	ListenAddr       string // e.g. 0.0.0.0:8443
+	AdvertiseURL     string // e.g. https://192.168.7.69:8443
+	PeerURL          string // e.g. https://192.168.7.69:2380
+	InitialCluster   string // e.g. cela-1=https://...,cela-2=https://...,cela-3=https://...
+	PeerTLS          bool
+	SecretsKeyFile   string
+	AllowLocalState  bool
+	DataDir          string // e.g. /var/lib/cela
+	RunDir           string // e.g. /run/cela
+	ProxyBridgePort  int    // e.g. 3128
+	RenewInterval    time.Duration
+	SelfFenceTimeout time.Duration
+	ClaimTTLSeconds  int64
+	HostSANs         []string
+	TestUpstreams    map[string]string
+	TestUpstreamCA   string
+}
+
+const maxAggBuckets = 256
+
+const inboundTokenPrefix = "cela_sb_"
+
+// inboundTokenEntry is one sandbox's scoped token. ctx is canceled when the token
+// is rotated or revoked, which cuts every stream opened with it.
+type inboundTokenEntry struct {
+	hash   [32]byte
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+type aggKey struct {
+	typ     string
+	sandbox string
+	host    string
+	port    int
+	detail  string
+}
+
+type Server struct {
+	cfg            Config
+	pki            *pki.Bundle
+	store          *store.Store
+	proxy          *proxy.Proxy
+	sandboxd       *sandboxd.Client
+	nodeHTTPClient *http.Client
+	certDir        string
+
+	transportOnce      sync.Once
+	nodeProxyTransport *http.Transport
+	guestTransport     *http.Transport
+
+	eventCh     chan model.Event
+	reconcileCh chan struct{}
+
+	aggMu     sync.Mutex
+	aggSeen   map[aggKey]struct{}
+	aggCounts map[aggKey]int
+
+	tokenMu         sync.Mutex
+	inboundTokens   map[string]*inboundTokenEntry // by sandbox name
+	tokenReloadSeq  uint64                        // last reload started
+	tokenAppliedSeq uint64                        // newest reload applied
+
+	mu           sync.Mutex
+	owned        map[string]*ownedSandbox
+	pendingStop  map[string]bool
+	claiming     map[string]bool
+	backoffUntil map[string]time.Time
+	imageState   map[string]string // image -> "" | "pulling" | "ready"
+	imageRetry   map[string]time.Time
+}
+
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Name == "" {
+		h, _ := os.Hostname()
+		if h == "" {
+			h = "cela-1"
+		}
+		cfg.Name = h
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "0.0.0.0:8443"
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = "/var/lib/cela"
+	}
+	if cfg.RunDir == "" {
+		cfg.RunDir = "/run/cela"
+	}
+	if cfg.ProxyBridgePort == 0 {
+		cfg.ProxyBridgePort = 3128
+	}
+	if cfg.RenewInterval == 0 {
+		cfg.RenewInterval = 3 * time.Second
+	}
+	if cfg.SelfFenceTimeout == 0 {
+		cfg.SelfFenceTimeout = 15 * time.Second
+	}
+	if cfg.ClaimTTLSeconds == 0 {
+		cfg.ClaimTTLSeconds = 25
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.RunDir, 0o755); err != nil {
+		return err
+	}
+
+	sans := append([]string(nil), cfg.HostSANs...)
+	if ip, err := detectLANIP(); err == nil {
+		sans = append(sans, ip)
+		if cfg.AdvertiseURL == "" {
+			_, port, perr := net.SplitHostPort(cfg.ListenAddr)
+			if perr == nil {
+				cfg.AdvertiseURL = fmt.Sprintf("https://%s:%s", ip, port)
+			}
+		}
+	}
+	pkiDir := filepath.Join(cfg.DataDir, "pki")
+	bundle, err := pki.EnsurePKI(pkiDir, sans)
+	if err != nil {
+		return err
+	}
+
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(bundle.CACertPEM)
+
+	var extraCAPEM []byte
+	var testUpstreamPool *x509.CertPool
+	if cfg.TestUpstreamCA != "" {
+		extraCAPEM, err = os.ReadFile(cfg.TestUpstreamCA)
+		if err != nil {
+			return fmt.Errorf("read test-upstream-ca: %w", err)
+		}
+		testUpstreamPool = x509.NewCertPool()
+		if !testUpstreamPool.AppendCertsFromPEM(extraCAPEM) {
+			return fmt.Errorf("invalid PEM in test-upstream-ca %s", cfg.TestUpstreamCA)
+		}
+	}
+
+	certDir := filepath.Join(cfg.DataDir, "certs")
+	if _, _, err := pki.BuildSandboxCertDir(bundle.CACertPEM, extraCAPEM, certDir); err != nil {
+		return fmt.Errorf("build sandbox cert dir: %w", err)
+	}
+
+	kernelPath := filepath.Join(cfg.DataDir, "krunfw-Image-arm64")
+	if err := runtime.EnsureKernelImage(ctx, kernelPath); err != nil {
+		return fmt.Errorf("ensure kernel image: %w", err)
+	}
+
+	stCfg := store.Config{
+		Name:             cfg.Name,
+		DataDir:          cfg.DataDir,
+		ClientSocketPath: filepath.Join(cfg.RunDir, "etcd.sock"),
+		InitialCluster:   cfg.InitialCluster,
+		SecretsKeyFile:   cfg.SecretsKeyFile,
+	}
+	if cfg.PeerURL != "" {
+		stCfg.PeerURLs = []string{cfg.PeerURL}
+	}
+	if cfg.PeerTLS {
+		stCfg.PeerCAFile = filepath.Join(pkiDir, "ca.crt")
+		stCfg.PeerCertFile = filepath.Join(pkiDir, "server.crt")
+		stCfg.PeerKeyFile = filepath.Join(pkiDir, "server.key")
+	}
+	st, err := store.Open(stCfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	s := &Server{
+		cfg:            cfg,
+		pki:            bundle,
+		store:          st,
+		sandboxd:       sandboxd.NewClient(filepath.Join(cfg.RunDir, "sandboxd.sock")),
+		nodeHTTPClient: &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
+		certDir:        certDir,
+		eventCh:        make(chan model.Event, 512),
+		reconcileCh:    make(chan struct{}, 1),
+		aggSeen:        make(map[aggKey]struct{}),
+		aggCounts:      make(map[aggKey]int),
+		inboundTokens:  make(map[string]*inboundTokenEntry),
+		owned:          make(map[string]*ownedSandbox),
+		pendingStop:    make(map[string]bool),
+		claiming:       make(map[string]bool),
+		backoffUntil:   make(map[string]time.Time),
+		imageState:     make(map[string]string),
+		imageRetry:     make(map[string]time.Time),
+	}
+
+	px, err := proxy.New(proxy.Options{
+		Minter:          pki.NewCertMinter(bundle.CACert, bundle.CAKey),
+		OnEvent:         s.enqueueEvent,
+		OwnerCheck:      s.isOwnedValid,
+		TestUpstreams:   cfg.TestUpstreams,
+		TestUpstreamCAs: testUpstreamPool,
+	})
+	if err != nil {
+		return err
+	}
+	s.proxy = px
+
+	if err := s.reloadPolicy(ctx); err != nil {
+		return err
+	}
+	if err := s.reloadInboundTokens(ctx); err != nil {
+		return err
+	}
+
+	go s.runEventWriter(ctx)
+	go s.runEventAggregator(ctx)
+	go s.watchPolicy(ctx)
+	go s.runNodeHeartbeat(ctx)
+	go s.runRenewalLoop(ctx)
+	go s.runWatchdog(ctx)
+	go s.watchCluster(ctx)
+	go s.runReconcile(ctx)
+
+	proxySock := filepath.Join(cfg.RunDir, "proxy.sock")
+	_ = os.Remove(proxySock)
+	proxyLn, err := net.Listen("unix", proxySock)
+	if err != nil {
+		return fmt.Errorf("listen proxy socket: %w", err)
+	}
+	if err := os.Chmod(proxySock, 0o600); err != nil {
+		proxyLn.Close()
+		return err
+	}
+	proxySrv := &http.Server{Handler: px, ReadHeaderTimeout: 15 * time.Second}
+	errCh := make(chan error, 2)
+	go func() {
+		if err := proxySrv.Serve(proxyLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("proxy server: %w", err)
+		}
+	}()
+
+	apiLn, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen API %s: %w", cfg.ListenAddr, err)
+	}
+	tlsLn := tls.NewListener(apiLn, &tls.Config{
+		Certificates: []tls.Certificate{bundle.ServerCert},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		MinVersion:   tls.VersionTLS12,
+	})
+	apiSrv := &http.Server{Handler: s.routes(), ReadHeaderTimeout: 15 * time.Second}
+	go func() {
+		if err := apiSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("api server: %w", err)
+		}
+	}()
+
+	fmt.Fprintf(os.Stderr, "cela server %q listening on https://%s (proxy=%s, etcd=unix://%s)\n",
+		cfg.Name, cfg.ListenAddr, proxySock, filepath.Join(cfg.RunDir, "etcd.sock"))
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+	}
+
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = apiSrv.Shutdown(sctx)
+	_ = proxySrv.Shutdown(sctx)
+	return nil
+}
+
+// newNodeTransport builds the mTLS transport for inter-node calls. It stays on
+// HTTP/1.1 because WebSocket upgrades do not work over HTTP/2.
+func newNodeTransport(caPool *x509.CertPool, cert tls.Certificate) *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 3 * time.Second,
+			// Long-lived streams send nothing when a peer node dies, so probe for it.
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     5 * time.Second,
+				Interval: 5 * time.Second,
+				Count:    3,
+			},
+		}).DialContext,
+		TLSClientConfig: &tls.Config{
+			RootCAs:      caPool,
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		},
+		ForceAttemptHTTP2: false,
+	}
+}
+
+func (s *Server) enqueueEvent(ev model.Event) {
+	ev.Node = s.cfg.Name
+	if ev.Time.IsZero() {
+		ev.Time = time.Now().UTC()
+	}
+	if ev.Type == model.EventEgressBlocked || ev.Type == model.EventEgressAllowed {
+		key := aggKey{typ: ev.Type, sandbox: ev.Sandbox, host: ev.Host, port: ev.Port, detail: ev.Detail}
+		s.aggMu.Lock()
+		if _, seen := s.aggSeen[key]; !seen {
+			if len(s.aggSeen) >= maxAggBuckets {
+				key = aggKey{typ: ev.Type, sandbox: ev.Sandbox, detail: "<rate-limited>"}
+				ev.Host = ""
+				ev.Port = 0
+				ev.Detail = "<rate-limited>"
+			}
+		}
+		if _, seen := s.aggSeen[key]; !seen {
+			s.aggSeen[key] = struct{}{}
+			s.aggMu.Unlock()
+			s.pushEvent(ev)
+			return
+		}
+		s.aggCounts[key]++
+		s.aggMu.Unlock()
+		return
+	}
+	s.pushEvent(ev)
+}
+
+func (s *Server) pushEvent(ev model.Event) {
+	select {
+	case s.eventCh <- ev:
+	default:
+	}
+}
+
+func (s *Server) flushAggregatedEvents() {
+	s.aggMu.Lock()
+	if len(s.aggCounts) == 0 {
+		if len(s.aggSeen) > 0 {
+			clear(s.aggSeen)
+		}
+		s.aggMu.Unlock()
+		return
+	}
+	counts := s.aggCounts
+	s.aggCounts = make(map[aggKey]int)
+	clear(s.aggSeen)
+	s.aggMu.Unlock()
+
+	now := time.Now().UTC()
+	for k, n := range counts {
+		detail := fmt.Sprintf("(x%d)", n)
+		if k.detail != "" {
+			detail = fmt.Sprintf("%s (x%d)", k.detail, n)
+		}
+		s.pushEvent(model.Event{
+			Time:    now,
+			Node:    s.cfg.Name,
+			Type:    k.typ,
+			Sandbox: k.sandbox,
+			Host:    k.host,
+			Port:    k.port,
+			Detail:  detail,
+		})
+	}
+}
+
+func (s *Server) runEventAggregator(ctx context.Context) {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.flushAggregatedEvents()
+		}
+	}
+}
+
+func (s *Server) runEventWriter(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-s.eventCh:
+			wctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.store.AppendEvent(wctx, ev)
+			cancel()
+		}
+	}
+}
+
+func (s *Server) reloadPolicy(ctx context.Context) error {
+	grants, err := s.store.ListGrants(ctx)
+	if err != nil {
+		return err
+	}
+	secrets, err := s.store.ListSecrets(ctx)
+	if err != nil {
+		return err
+	}
+	s.proxy.UpdatePolicy(grants, secrets)
+	return nil
+}
+
+func (s *Server) reloadInboundTokens(ctx context.Context) error {
+	s.tokenMu.Lock()
+	s.tokenReloadSeq++
+	seq := s.tokenReloadSeq
+	s.tokenMu.Unlock()
+
+	hashes, err := s.store.ListInboundTokenHashes(ctx)
+	if err != nil {
+		return err
+	}
+
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+	// A slow reload must not bring back a token that a later one already dropped.
+	if seq < s.tokenAppliedSeq {
+		return nil
+	}
+	s.tokenAppliedSeq = seq
+	if s.inboundTokens == nil {
+		s.inboundTokens = make(map[string]*inboundTokenEntry)
+	}
+	for name, entry := range s.inboundTokens {
+		if h, ok := hashes[name]; !ok || h != entry.hash {
+			entry.cancel()
+			delete(s.inboundTokens, name)
+		}
+	}
+	for name, h := range hashes {
+		if _, ok := s.inboundTokens[name]; !ok {
+			tokenCtx, cancel := context.WithCancel(context.Background())
+			s.inboundTokens[name] = &inboundTokenEntry{hash: h, ctx: tokenCtx, cancel: cancel}
+		}
+	}
+	return nil
+}
+
+func (s *Server) watchPolicy(ctx context.Context) {
+	gch := s.store.WatchPrefix(ctx, "/grants/")
+	sch := s.store.WatchPrefix(ctx, "/secrets/")
+	tch := s.store.WatchPrefix(ctx, "/inbound-tokens/")
+	// Catch a revoke that landed between the startup load and the watch.
+	_ = s.reloadInboundTokens(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-gch:
+			if !ok {
+				return
+			}
+			_ = s.reloadPolicy(ctx)
+		case _, ok := <-sch:
+			if !ok {
+				return
+			}
+			_ = s.reloadPolicy(ctx)
+		case _, ok := <-tch:
+			if !ok {
+				return
+			}
+			_ = s.reloadInboundTokens(ctx)
+		}
+	}
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /v1/sandboxes", s.auth(s.handleApplySandbox))
+	mux.HandleFunc("GET /v1/sandboxes", s.auth(s.handleListSandboxes))
+	mux.HandleFunc("DELETE /v1/sandboxes/{name}", s.auth(s.handleDeleteSandbox))
+	mux.HandleFunc("GET /v1/sandboxes/{name}/logs", s.auth(s.handleLogs))
+	mux.HandleFunc("POST /v1/sandboxes/{name}/exec", s.auth(s.handleExec))
+	mux.HandleFunc("/v1/sandboxes/{name}/http", s.authInbound(s.handleHTTPRootRedirect))
+	mux.HandleFunc("/v1/sandboxes/{name}/http/{path...}", s.authInbound(s.handleHTTP))
+	mux.HandleFunc("POST /v1/sandboxes/{name}/token", s.auth(s.handleCreateInboundToken))
+	mux.HandleFunc("DELETE /v1/sandboxes/{name}/token", s.auth(s.handleRevokeInboundToken))
+	mux.HandleFunc("POST /v1/sandboxes/{name}/grants", s.auth(s.handleAddGrant))
+	mux.HandleFunc("DELETE /v1/sandboxes/{name}/grants/{host}", s.auth(s.handleRemoveGrant))
+	mux.HandleFunc("POST /v1/secrets", s.auth(s.handleSetSecret))
+	mux.HandleFunc("GET /v1/secrets", s.auth(s.handleListSecrets))
+	mux.HandleFunc("DELETE /v1/secrets/{name}", s.auth(s.handleDeleteSecret))
+	mux.HandleFunc("POST /v1/s3", s.auth(s.handleSetS3))
+	mux.HandleFunc("GET /v1/s3", s.auth(s.handleGetS3))
+	mux.HandleFunc("GET /v1/events", s.auth(s.handleEvents))
+	return mux
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.pki.AdminKey)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
+	var m model.SandboxManifest
+	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	sb, yamlGrants, err := model.ManifestToModel(m, time.Now().UTC())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	prev, prevErr := s.store.GetSandbox(r.Context(), sb.Name)
+	sb, err = s.store.ApplySandbox(r.Context(), sb, yamlGrants)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	// Push policy synchronously so grants exist before the microVM boots.
+	_ = s.reloadPolicy(r.Context())
+	s.wakeReconcile()
+
+	// Grant-only updates on an already running sandbox return immediately without restarting.
+	specChanged := prevErr == nil && prev.Generation != sb.Generation
+	if !specChanged && sb.Status == model.StatusRunning && sb.BoxID != "" {
+		if _, err := s.store.GetClaim(r.Context(), sb.Name); err == nil {
+			writeJSON(w, http.StatusOK, sb)
+			return
+		}
+	}
+	oldBoxID := ""
+	if prevErr == nil && specChanged {
+		oldBoxID = prev.BoxID
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, err := s.store.GetSandbox(r.Context(), sb.Name)
+		if err == nil {
+			ready := cur.Status == model.StatusRunning && cur.BoxID != "" && cur.BoxID != oldBoxID
+			if ready || cur.DesiredState == model.DesiredFinished {
+				writeJSON(w, http.StatusOK, cur)
+				return
+			}
+		}
+		select {
+		case <-r.Context().Done():
+			writeJSON(w, http.StatusOK, sb)
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	cur, err := s.store.GetSandbox(r.Context(), sb.Name)
+	if err == nil {
+		sb = cur
+	}
+	writeJSON(w, http.StatusOK, sb)
+}
+
+func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListSandboxes(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	claims, _ := s.store.ListClaims(r.Context())
+	claimByName := make(map[string]model.Claim, len(claims))
+	for _, c := range claims {
+		claimByName[c.Sandbox] = c
+	}
+	statuses, _ := s.sandboxd.Status(r.Context())
+	byName := make(map[string]runtime.BoxStatus, len(statuses))
+	for _, st := range statuses {
+		byName[st.Name] = st
+	}
+	for i := range list {
+		sb := &list[i]
+		if c, ok := claimByName[sb.Name]; ok {
+			sb.Node = c.Node
+		} else if sb.DesiredState == model.DesiredRunning {
+			sb.Status = model.StatusPending
+		}
+		if s.isLocallyOwned(sb.Name) {
+			if st, ok := byName[sb.Name]; ok {
+				sb.BoxID = st.BoxID
+				sb.ExitCode = st.ExitCode
+				if st.Running {
+					sb.Status = model.StatusRunning
+				} else if st.Exited {
+					sb.Status = model.StatusFinished
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	// The name ends up in RemoveAll paths and an S3 prefix below.
+	if err := model.ValidateName(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.store.DeleteSandbox(r.Context(), name); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	_ = s.reloadInboundTokens(r.Context())
+	s.proxy.UnregisterSandbox(name)
+	s.mu.Lock()
+	if o, ok := s.owned[name]; ok {
+		if o.stateStop != nil && !o.stopClosed {
+			close(o.stateStop)
+			o.stopClosed = true
+		}
+		if o.runCancel != nil {
+			o.runCancel()
+		}
+		delete(s.owned, name)
+	}
+	s.mu.Unlock()
+	_ = s.sandboxd.Stop(r.Context(), name)
+	_ = os.RemoveAll(s.stateDir(name))
+	s.deleteSandboxStateArchives(name)
+	s.wakeReconcile()
+	s.enqueueEvent(model.Event{Type: model.EventSandboxDeleted, Sandbox: name})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !s.isLocallyOwned(name) && !s.localBoxExists(r.Context(), name) {
+		if r.Header.Get("X-Cela-Forwarded") == "" {
+			if target := s.resolveOwnerNode(r.Context(), name); target != "" && target != s.cfg.Name {
+				s.forwardToNode(w, r, target)
+				return
+			}
+		}
+		http.Error(w, fmt.Sprintf("sandbox %q not found on this node", name), http.StatusNotFound)
+		return
+	}
+	follow := r.URL.Query().Get("follow") == "1"
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	fw := &flushWriter{w: w}
+	if err := s.sandboxd.Logs(r.Context(), name, follow, fw); err != nil {
+		fmt.Fprintf(fw, "[cela] logs error: %v\n", err)
+	}
+}
+
+func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !s.isOwnedValid(name) {
+		if r.Header.Get("X-Cela-Forwarded") == "" {
+			if target := s.resolveOwnerNode(r.Context(), name); target != "" && target != s.cfg.Name {
+				s.forwardToNode(w, r, target)
+				return
+			}
+		}
+		http.Error(w, fmt.Sprintf("sandbox %q not owned by this node", name), http.StatusNotFound)
+		return
+	}
+	var req sandboxd.ExecRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	res, err := s.sandboxd.Exec(r.Context(), name, req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) localBoxExists(ctx context.Context, name string) bool {
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	statuses, err := s.sandboxd.Status(sctx)
+	if err != nil {
+		return false
+	}
+	for _, st := range statuses {
+		if st.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) resolveOwnerNode(ctx context.Context, name string) string {
+	if c, err := s.store.GetClaim(ctx, name); err == nil && c.Node != "" {
+		return c.Node
+	}
+	if sb, err := s.store.GetSandbox(ctx, name); err == nil && sb.Node != "" {
+		return sb.Node
+	}
+	return ""
+}
+
+func (s *Server) forwardToNode(w http.ResponseWriter, r *http.Request, targetName string) {
+	nodeRec, err := s.store.GetNode(r.Context(), targetName)
+	if err != nil || nodeRec.APIURL == "" {
+		http.Error(w, fmt.Sprintf("owner node %q unreachable", targetName), http.StatusBadGateway)
+		return
+	}
+	targetURL := strings.TrimRight(nodeRec.APIURL, "/") + r.URL.RequestURI()
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+s.pki.AdminKey)
+	req.Header.Set("X-Cela-Forwarded", "1")
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		req.Header.Set("Content-Type", ct)
+	}
+	resp, err := s.nodeHTTPClient.Do(req)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("forward to %s failed: %v", targetName, err), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.WriteHeader(resp.StatusCode)
+	fw := &flushWriter{w: w}
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := fw.Write(buf[:n]); werr != nil {
+				return
+			}
+			fw.Flush()
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return
+			}
+			return
+		}
+	}
+}
+
+func (s *Server) handleAddGrant(w http.ResponseWriter, r *http.Request) {
+	sandbox := r.PathValue("name")
+	if _, err := s.store.GetSandbox(r.Context(), sandbox); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var spec model.GrantSpec
+	if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if spec.Port == 0 {
+		spec.Port = 443
+	}
+	g := model.Grant{
+		Sandbox:      sandbox,
+		Host:         model.NormalizeHost(spec.Host),
+		Port:         spec.Port,
+		Secret:       strings.TrimSpace(spec.Secret),
+		AllowPrivate: spec.AllowPrivate,
+		CreatedAt:    time.Now().UTC(),
+	}
+	g.ID = model.GrantID(g.Host, g.Port)
+	if err := s.store.PutGrant(r.Context(), g); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	_ = s.reloadPolicy(r.Context())
+	s.enqueueEvent(model.Event{Type: model.EventGrantAdded, Sandbox: sandbox, Host: g.Host, Port: g.Port, Detail: secretDetail(g.Secret)})
+	writeJSON(w, http.StatusOK, g)
+}
+
+func (s *Server) handleRemoveGrant(w http.ResponseWriter, r *http.Request) {
+	sandbox := r.PathValue("name")
+	host := model.NormalizeHost(r.PathValue("host"))
+	port := 443
+	if ps := r.URL.Query().Get("port"); ps != "" {
+		if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 65535 {
+			port = n
+		}
+	}
+	deleted, err := s.store.DeleteGrant(r.Context(), sandbox, host, port)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	_ = s.reloadPolicy(r.Context())
+	if deleted {
+		s.enqueueEvent(model.Event{Type: model.EventGrantRemoved, Sandbox: sandbox, Host: host, Port: port})
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSetSecret(w http.ResponseWriter, r *http.Request) {
+	var sec model.Secret
+	if err := json.NewDecoder(r.Body).Decode(&sec); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.store.PutSecret(r.Context(), sec); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	_ = s.reloadPolicy(r.Context())
+	saved, err := s.store.GetSecret(r.Context(), sec.Name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved.Meta())
+}
+
+func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
+	secs, err := s.store.ListSecrets(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]model.SecretMeta, 0, len(secs))
+	for _, sec := range secs {
+		out = append(out, sec.Meta())
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := model.ValidateName(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	deleted, err := s.store.DeleteSecret(r.Context(), name)
+	switch {
+	case errors.Is(err, model.ErrSecretInUse):
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	case !deleted:
+		http.Error(w, "secret not found", http.StatusNotFound)
+		return
+	}
+	_ = s.reloadPolicy(r.Context())
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSetS3(w http.ResponseWriter, r *http.Request) {
+	var cfg model.S3Config
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(cfg.Region) == "" {
+		cfg.Region = "us-east-1"
+	}
+	cli, err := state.NewS3Client(cfg)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	hctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	err = cli.HeadBucket(hctx)
+	cancel()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("S3 bucket check failed: %v", err), http.StatusBadGateway)
+		return
+	}
+	if err := s.store.PutS3Config(r.Context(), cfg); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	saved, err := s.store.GetS3Config(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved.Meta())
+}
+
+func (s *Server) handleGetS3(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.store.GetS3Config(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg.Meta())
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if ls := r.URL.Query().Get("limit"); ls != "" {
+		if n, err := strconv.Atoi(ls); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	events, err := s.store.ListEvents(r.Context(), limit)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if r.URL.Query().Get("follow") != "1" {
+		writeJSON(w, http.StatusOK, events)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(http.StatusOK)
+	enc := json.NewEncoder(w)
+	fl, _ := w.(http.Flusher)
+	for _, ev := range events {
+		_ = enc.Encode(ev)
+	}
+	if fl != nil {
+		fl.Flush()
+	}
+	wch := s.store.WatchPrefix(r.Context(), "/events/")
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case resp, ok := <-wch:
+			if !ok {
+				return
+			}
+			for _, e := range resp.Events {
+				if len(e.Kv.Value) == 0 {
+					continue
+				}
+				var ev model.Event
+				if err := json.Unmarshal(e.Kv.Value, &ev); err == nil {
+					_ = enc.Encode(ev)
+				}
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, model.ErrSecretNotFound), errors.Is(err, model.ErrSecretHostMismatch):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func secretDetail(name string) string {
+	if name == "" {
+		return ""
+	}
+	return "secret=" + name
+}
+
+func randomToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func detectLANIP() (string, error) {
+	c, err := net.Dial("udp", "1.1.1.1:80")
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	a, ok := c.LocalAddr().(*net.UDPAddr)
+	if !ok || a.IP == nil || a.IP.IsLoopback() {
+		return "", errors.New("no LAN IP")
+	}
+	return a.IP.String(), nil
+}
+
+type flushWriter struct {
+	w http.ResponseWriter
+}
+
+func (f *flushWriter) Write(p []byte) (int, error) { return f.w.Write(p) }
+func (f *flushWriter) Flush() {
+	if fl, ok := f.w.(http.Flusher); ok {
+		fl.Flush()
+	}
+}

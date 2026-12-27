@@ -1,0 +1,154 @@
+# Cela 2.0: proof of concept
+
+Status: PoC complete, 27 December 2026 (verified end-to-end on 3 ARM64 CentOS Stream 10 UTM VMs with Docker MinIO; see `README.md` for measured numbers). An experiment, not ready for real secrets or production.
+
+## The question
+
+> I built agent sandboxes on Kubernetes ([Cela](https://github.com/gscode1/cela)). How much of it did I really need?
+
+Cela 2.0 runs agents in microVMs across three equal machines. If one machine dies, its agents continue on another. There is no Kubernetes and no separate database to run.
+
+## The demo
+
+This is all the PoC has to do:
+
+1. **Start** an agent from a short YAML file. It works through a list of 20 items, calls an LLM for each one, and saves after each.
+2. **Block:** it tries a site it has no grant for. The attempt fails and appears in the events.
+3. **Hide the key:** search the sandbox for the API key. It is not there, but the LLM calls work.
+4. **Change access live:** add a grant, and the site works. Remove it, and the open connection closes. The agent never restarts.
+5. **Pull the plug** on the agent's machine. It starts on another one and continues with the next item.
+
+```yaml
+sandbox: researcher
+image: ghcr.io/me/researcher:1.0
+cpu: 1
+memory: 1Gi
+state: 10Mi
+grants:
+  - host: api.anthropic.com
+    secret: anthropic-key
+```
+
+```bash
+cela apply researcher.yaml
+cela grant add researcher example.com
+cela grant remove researcher example.com
+cela list
+cela events
+cela logs researcher
+cela delete researcher
+```
+
+## Setup
+
+On the laptop:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gscode1/cela2/main/install.sh | sh
+cela init root@machine1 root@machine2 root@machine3
+cela secret set anthropic-key --host api.anthropic.com --header x-api-key
+cela s3 set --endpoint https://s3.example.com --bucket cela-state
+```
+
+- `install.sh` installs a fixed version and verifies its checksum. The repository name is a placeholder.
+- The laptop CLI is pure Go (built without BoxLite/CGO or etcd), so it runs cleanly on macOS and Linux.
+- `init` uses the laptop's normal `ssh`. It checks each machine, installs the Linux x86-64 binary (from releases, or via `--binary` during local development), creates the keys and certificates, and starts both systemd units (`cela.service` and `cela-sandbox.service`).
+- `secret set` and `s3 set` ask for the secret values (including S3 access key and secret key), so they never appear in shell history.
+- The laptop keeps one config file with the three addresses, the CA certificate and the admin key. If one machine is down, the CLI tries the next.
+
+## How it works
+
+```
+machine 1          machine 2          machine 3
+┌──────────┐       ┌──────────┐       ┌──────────┐
+│   cela   │◄─────►│   cela   │◄─────►│   cela   │   API, etcd (unix sock), proxy
+│ proxy.sk │       │ proxy.sk │       │ proxy.sk │
+│cela-sand.│       │cela-sand.│       │cela-sand.│   PrivateNetwork=yes, BoxLite
+│ microVMs │       │ microVMs │       │ microVMs │
+└──────────┘       └──────────┘       └──────────┘
+                         │
+                    S3 (/state)
+```
+
+| Part | Choice |
+|---|---|
+| Program | One Go binary on every machine, run as two systemd units: `cela` (API, embedded etcd, egress proxy, image puller) and `cela-sandbox` (BoxLite microVMs in `PrivateNetwork=yes`, bridged to the proxy over a Unix socket) |
+| Records | etcd, built into `cela`. Client API binds to a `0600` Unix domain socket (never TCP); only mTLS peer traffic and the Cela API listen on the LAN |
+| MicroVMs | BoxLite `v0.18.0` (`BOXLITE_TELEMETRY=off`). `cela` pulls OCI images on the host network (pre-pulled on all three machines on `apply`) and passes local OCI bundles to `cela-sandbox` via `WithRootfsPath`. On CentOS Stream 10 aarch64, `cela-sandbox` boots the raw ARM64 `KERNEL_BUNDLE` extracted from `libkrunfw.so.5` via `custom-kernel` / `SetKernelPath` (avoiding BoxLite's static glibc-2.28 `dlopen` bug) |
+| Network | Kernel-enforced isolation via systemd `PrivateNetwork=yes` on `cela-sandbox`: private `lo` only (no default route, no DNS, no host `127.0.0.1` or LAN, no `nftables`). A small TCP-to-Unix-socket bridge on `cela-sandbox`'s `lo` forwards to `cela`'s egress proxy. The proxy reuses Cela's rule-evaluation and tunnel-tracking design (reading grants from etcd instead of Postgres) plus selective TLS MITM for secret-bearing hosts. Sandboxes receive `HTTP_PROXY`/`HTTPS_PROXY` with a per-sandbox random token |
+| State | One `.tar.gz` copy of `/state` per save in any S3-compatible bucket. etcd records which object name is the latest |
+| Access | One admin key for the CLI, plus an optional token per sandbox that opens only its `/v1/sandboxes/<name>/http/...` route. Machine-to-machine mTLS certificates made by `init` also forward `cela logs` to whichever machine currently owns the sandbox |
+| Secrets | Stored in etcd, sent only over TLS, added to requests by the proxy |
+
+**Failover.** Each machine renews its claims every 3 s. The 15 s self-fence deadline is measured from *before* the last successful renewal RPC was sent, using `CLOCK_BOOTTIME` (so VM pause/suspend still counts, not just `CLOCK_MONOTONIC`). At 15 s without renewal, it hard-kills its sandboxes (`ForceRemove`, no grace wait, no exit save) and closes their proxy connections; every proxy dial and request also checks the local lease deadline fail-closed. At 25 s, another machine may claim them with a higher claim revision. Exit code 0 marks the sandbox finished (not restarted); crashes and machine loss restart it. On boot or reconnect, a node purges orphaned local BoxLite boxes it no longer owns in etcd before reclaiming.
+
+**Saves.** `/state` is bind-mounted into the sandbox. While running, the agent saves by writing a new value to `/state/.commit` and waiting for the same value in `/state/.committed` (matching `docs/requriments.md`); exit code 0 also saves automatically. S3 cannot refuse an old save, so it never decides anything. Every save uploads one `.tar.gz` archive (checked against the `state:` limit) under a new name. Cela then records it in etcd as the latest, in one compare-and-swap step that fails if the machine no longer owns the sandbox. A restart reads the latest name from etcd, never from a list of files in S3. Cela keeps the 5 newest snapshots per sandbox and removes older ones; `cela delete` removes them all.
+
+**Keys.** The proxy decrypts HTTPS only for hosts whose grant has a secret, overwrites (`Header.Set`) the secret header (so SDKs like Anthropic work with a dummy placeholder key), and strips `Proxy-Authorization`. Removing a grant closes both pass-through `CONNECT` tunnels and active MITM streams and upstream connections. All other traffic passes through unopened (HTTPS `CONNECT`).
+
+**Certificate.** To add a key, the proxy shows the sandbox its own certificate, made by `init`. Cela builds a merged CA bundle (system root CAs plus Cela's CA), mounts it into the sandbox at start, and sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` to the merged bundle, plus `NODE_EXTRA_CA_CERTS` to Cela's CA (and `NODE_USE_ENV_PROXY=1` so Node's `fetch` uses `HTTPS_PROXY`), so both secret-injected hosts and public HTTPS sites (`example.com`) verify.
+
+**Secrets.** Each secret is tied to one host when it is set. The proxy checks this, so a grant cannot send `anthropic-key` anywhere except `api.anthropic.com`. No command shows a value: `cela secret list` prints only name, host, header and update time. `cela secret delete` is refused with `409` while an active grant references the secret. Whole `/secrets/*` and `/config/s3` records are sealed at rest in etcd with AES-256-GCM (`/etc/cela/secrets.key`, etcd key as AAD) to protect snapshots/WAL/backups; because every node must decrypt values in RAM to inject headers, live node root still exposes them. Use test keys with a low spending limit until the PoC is security-reviewed. The `secret set` command stays the same.
+
+**Inbound tokens.** `cela token create <sandbox>` prints a random token once; etcd stores only its SHA-256 hash. Creating a new token or running `cela token revoke` immediately closes live streams opened with the old one. The token is stripped before the request reaches the sandbox, and is deleted with the sandbox.
+
+**Memory.** BoxLite's `WithMemory` caps KVM guest RAM only; `cela-sandbox` writes host cgroup v2 `memory.max` on `/sys/fs/cgroup/boxlite/<id>` (and an aggregate cap on `/sys/fs/cgroup/boxlite/memory.max`), separate from `cela.service`. `cela.service` sets `OOMScoreAdjust=-500`, so a sandbox that uses too much memory cannot take etcd down with it.
+
+**Logs.** `cela logs` attaches to the sandbox's main execution output (via BoxLite's execution attach API) and forwards over mTLS if the CLI connects to a machine that does not currently own the sandbox.
+
+## Scope
+
+**In:** the four primitives (Sandbox, Grant, Claim, Event), one admin key, and three x86-64 Linux machines with KVM on one network. Authenticated HTTP and WebSocket connections to a sandbox's declared `port`, brokered through the Cela API on `:8443` with the admin key or a per-sandbox inbound token, are now also in scope.
+
+**Out:** users and logins, IdP/SSO, RBAC, sandbox-to-sandbox (A2A) grants, passing on grants, pools, containers, subagents, extensions, sleep and wake, drain, public ingress, TLS/DNS management and per-user auth for sandbox connections, more than three machines, credential gateways such as OneCLI, scraping raw kernel-dropped bypass attempts into events (only proxy-denied attempts appear in `events`), OpenTelemetry, RPM and bootc packages, NAT, and any web interface.
+
+**The rule:** if the demo works without it, it is out. New ideas go into `docs/requriments.md`, which is the long-term vision.
+
+## Steps
+
+Each step must work before the next one starts.
+
+The step 1 test is `cmd/step1/main.go`.
+
+| Step | Done when |
+|---|---|
+| **1. One microVM behind the proxy** | A BoxLite microVM inside an empty network namespace (`PrivateNetwork=yes` / `unshare --net`) boots offline from a local OCI bundle (`WithRootfsPath`, `BOXLITE_TELEMETRY=off`). It reaches an allowed host only through the Unix-socket proxy bridge, fails closed on direct IP, IPv6, hostname, UDP DNS, BoxLite's built-in DNS, host `127.0.0.1` and host LAN IP, and confirms cgroup v2 memory limits are active |
+| **2. Grants and keys** | Demo steps 2 to 4 work on one machine, including closing an active streaming or keep-alive connection on `grant remove` and an Anthropic-style SDK call using a dummy placeholder key. `curl`, Python and Node trust both the proxy's certificate and public certificates (`example.com`). A grant that pairs a secret with the wrong host is refused |
+| **3. Claims** | `cela init` sets up three machines and pre-pulls the image on all three. A killed agent starts again elsewhere from the beginning, and `cela logs` works regardless of which machine the CLI hits |
+| **4. State** | It continues from its last `.commit` save, and exit code 0 finishes without restarting |
+| **5. Publish** | The demo works 10 times in a row (using `cela delete` between runs), `install.sh` works on a clean machine, and the README lets someone else repeat it |
+
+## If something fails
+
+- **BoxLite's minimal guest rootfs needs network on first boot, or `gvproxy` misbehaves in `PrivateNetwork=yes`:** try `VmmNative` (built-in initramfs) or pre-warm the guest rootfs once on the host before starting `cela-sandbox`. If `gvproxy` requires a non-loopback interface, add an unrouted dummy interface or veth; otherwise fall back to UID-based `nftables` with explicit cgroup v2 delegation.
+- **BoxLite itself is unusable:** try microsandbox, behind the same small interface.
+- **Failover starts two copies in normal tests:** fix it or do not publish. It is the main claim.
+
+## Tests for the main claim
+
+1. Pull the power: the agent continues on another machine.
+2. Cut the machine off from the other two, but not from the internet: the old copy stops before the new one starts.
+3. Reconnect it: its old claim is refused.
+4. Crash it during a save: the previous save is used.
+5. Freeze it (VM pause or `SIGSTOP`), let another machine take over, then unfreeze it: its late save is refused and its proxy stops forwarding immediately.
+
+## What to measure
+
+Measure Cela and Cela 2.0 on the same hardware, or do not compare them:
+
+- Time from `apply` to the agent's first output
+- Time from pulling the plug to the agent's next output (with the agent image already cached on all three machines; measure cold pull separately if shown)
+- Memory used by the platform itself, with no agents running
+- Number of separate components to install
+
+## What to say honestly
+
+- It is an experiment and has had no security review.
+- Secrets are sealed at rest in etcd with `/etc/cela/secrets.key`, which protects snapshots/WAL/backups — not live root compromise of a node.
+- Sandboxes on the same machine share `cela-sandbox`'s loopback and rely on per-sandbox proxy tokens for identity.
+- In the PoC, the `state:` limit is checked on save rather than enforced as a live disk quota.
+- Two copies can overlap briefly in rare cases, such as a frozen machine waking up.
+- Work since the last save is repeated.
+- All three machines share one site, and S3 must stay available.
+- If the video uses shorter timeouts, say so.
+- Similar projects exist: CubeSandbox, OpenShell, Agent Substrate and Kubernetes Agent Sandbox.

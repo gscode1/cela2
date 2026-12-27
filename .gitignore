@@ -1,0 +1,18 @@
+# Build outputs
+/cela
+*.test
+*.out
+
+# Local runtime and state data
+.boxlite/
+data/
+*.sock
+
+# Secrets and keys
+.env
+.env.*
+*.key
+*.pem
+
+# macOS
+.DS_Store

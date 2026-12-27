@@ -1,0 +1,71 @@
+sandbox: researcher
+image: python:3.13-alpine
+cpu: 1
+memory: 512Mi
+state: 10Mi
+grants:
+  - host: api.anthropic.com
+    secret: anthropic-key
+cmd:
+  - python3
+  - -u
+  - -c
+  - |
+    import json, os, time, urllib.request
+
+    prog_path = "/state/progress.json"
+    done = []
+    if os.path.exists(prog_path):
+        with open(prog_path) as f:
+            done = json.load(f).get("done", [])
+    start = max(done) + 1 if done else 1
+    if start == 1:
+        print("starting from item 1", flush=True)
+        try:
+            urllib.request.urlopen("https://example.org", timeout=5)
+            print("UNEXPECTED: https://example.org succeeded", flush=True)
+        except Exception as e:
+            print(f"blocked https://example.org: {e}", flush=True)
+    else:
+        print(f"resuming from item {start}", flush=True)
+
+    for i in range(start, 21):
+        req = urllib.request.Request(
+            "https://api.anthropic.com/v1/messages",
+            data=json.dumps({"item": i}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": "dummy-placeholder-key",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            reply = json.loads(resp.read()).get("reply", "ok")
+
+        done.append(i)
+        with open(prog_path, "w") as f:
+            json.dump({"done": done}, f)
+
+        # Unlink .committed before writing .commit to avoid stale guest dentry cache.
+        try:
+            os.unlink("/state/.committed")
+        except FileNotFoundError:
+            pass
+        val = f"item-{i}"
+        with open("/state/.commit.tmp", "w") as f:
+            f.write(val + "\n")
+        os.replace("/state/.commit.tmp", "/state/.commit")
+
+        while True:
+            try:
+                with open("/state/.committed") as f:
+                    if f.read().strip() == val:
+                        break
+            except FileNotFoundError:
+                pass
+            time.sleep(0.1)
+
+        print(f"item {i}/20 saved (llm={reply})", flush=True)
+        time.sleep(0.4)
+
+    print("completed all 20 items", flush=True)

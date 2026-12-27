@@ -1,0 +1,222 @@
+# Cela 2.0 (`v0.1.0-alpha`)
+
+A Kubernetes-free microVM agent sandbox platform running on one Linux KVM machine, or across three equal ones, with embedded etcd, a live egress grant and secret-injection proxy, monotonic claim failover, and S3-backed `/state` saves.
+
+> **Experimental alpha.** Not security-reviewed and not ready for production or real secrets. See [Honest limitations](#honest-limitations) and [docs/poc.md](docs/poc.md).
+
+## Quickstart
+
+You need one Linux VM with `/dev/kvm` and SSH access:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gscode1/cela2/main/install.sh | sh
+cela init root@<vm-ip>     # or: cela init ubuntu@<vm-ip>  (auto-installs bwrap, uses sudo -n)
+cela demo
+```
+
+`install.sh` downloads `v0.1.0-alpha` (override with `CELA_VERSION`), verifies `SHA256SUMS`, and installs to `~/.local/bin`, which must be on your `PATH`. Until releases are published, [build from source](#build-from-source) and pass `--binary` to `cela init`.
+
+To run your own agent without writing YAML:
+
+```bash
+cela run my-agent --image python:3.13-alpine --grant api.anthropic.com=anthropic-key -- python3 -u /app/agent.py
+```
+
+### No VM? Try locally
+
+From a clone of this repo, with [Lima](https://lima-vm.io) (`brew install lima`) on macOS 15+ and an Apple M3 or newer (older chips have no nested virtualization):
+
+```bash
+./demo/try-local.sh             # 1 node
+./demo/try-local.sh 3           # 3 nodes with failover, plus MinIO in Docker
+cela demo
+./demo/try-local.sh --destroy   # delete the VMs and the cela-minio container
+```
+
+- Set `CELA_LINUX_BIN` to use a node binary you built, or `CELA_BASE_URL` to download from another location.
+- Like any `cela init`, it overwrites `~/.config/cela/config.yaml`. Set `CELA_CONFIG` to keep an existing cluster's config.
+- Run `--destroy` before switching between 1 and 3 nodes.
+- 3-node mode publishes MinIO on port 9000 of all host interfaces with fixed demo credentials. Use it only on a trusted network.
+- On Linux, run `cela init` against any VM with `/dev/kvm`. The Lima template uses Apple's `vz` driver.
+
+## Architecture
+
+One Go binary (`cela`) runs on each machine as two systemd units:
+
+- **`cela.service`** (host network, `OOMScoreAdjust=-500`): HTTPS API (`:8443`), embedded etcd (client API on `0600` Unix socket `/run/cela/etcd.sock`, never TCP; mTLS Raft peer traffic on `:2380`), egress proxy (`/run/cela/proxy.sock`), OCI image puller, and claim/state reconciler.
+- **`cela-sandbox.service`** (`PrivateNetwork=yes`, `Delegate=yes`): BoxLite `v0.18.0` microVMs (`BOXLITE_TELEMETRY=off`) with a private loopback-only network namespace and a TCP-to-Unix-socket bridge (`127.0.0.1:3128` → `/run/cela/proxy.sock`).
+
+No `nftables` rules, no per-sandbox network namespaces, no Kubernetes, and no separate database.
+
+## Prerequisites
+
+- **1 or 3 Linux machines** with `/dev/kvm`, cgroup v2, systemd, and SSH access as root or as a user with passwordless `sudo`. `cela init` installs `bubblewrap` (`bwrap`) if it is missing.
+  - PoC tested on 3 ARM64 CentOS Stream 10 VMs (SELinux Enforcing, glibc 2.39) in UTM on Apple Silicon.
+  - On ARM64 CentOS Stream 10, `cela` automatically extracts the raw `KERNEL_BUNDLE` ARM64 `Image` from `libkrunfw.so.5.4.0` and boots BoxLite via `custom-kernel`.
+- **3 nodes only: 1 S3-compatible bucket** (MinIO, R2, S3, etc.) reachable from all 3 machines. A single node keeps state locally.
+- **Laptop CLI:** pure Go (`CGO_ENABLED=0`), no BoxLite or etcd linked.
+
+## Build from source
+
+```bash
+# Laptop CLI (macOS or Linux, pure Go)
+CGO_ENABLED=0 go build -o ./cela ./cmd/cela
+
+# Node binary (build on Linux with CGO and BoxLite libboxlite.a)
+CGO_ENABLED=1 go build -o ./cela-linux-arm64 ./cmd/cela
+```
+
+## 3-node cluster setup
+
+Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover.
+
+```bash
+cela init root@machine1 root@machine2 root@machine3
+cela s3 set --endpoint http://<minio-host>:9000 --bucket cela-state
+cela demo
+```
+
+- `cela init` downloads the node binary from the release. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64` for a local build. `--binary` is required until releases are published.
+- It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs and starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`).
+- `secret set` and `s3 set` prompt without echoing so credentials stay out of shell history.
+- `cela secret list` shows each secret's name, host, header, and update time, never its value. `cela secret delete <name>` is refused with `409` while an active grant references the secret.
+- Cela keeps the 5 newest `/state` snapshots per sandbox, in S3 or in local state on a single node. `cela delete` also removes the sandbox's stored snapshots.
+- Whole-record AES-256-GCM sealing encrypts `/secrets/*` and `/config/s3` JSON in etcd using `/etc/cela/secrets.key` (with the etcd key as AAD, so `Host`, `Header`, `Endpoint`, and credentials are all authenticated).
+- Private LAN destinations (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) are blocked by default; opt in per host with `allow_private: true` in YAML or `cela grant add <sb> <host> --allow-private`. Loopback (`127.0.0.0/8`, `::1`) and link-local/IMDS (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) remain always blocked.
+- Pass `--config <path>` (or `CELA_CONFIG`) to target a different config file, and `--reset` on `cela init` to wipe `/var/lib/cela`, `/run/cela`, and `/etc/cela/secrets.key`.
+
+## Inbound HTTP & WebSockets
+
+Declare one HTTP port per sandbox, with `port: 8080` in YAML or `--port`:
+
+```bash
+cela run my-agent --image python:3.13-alpine --port 8080 -- python3 -m http.server 8080 --bind 0.0.0.0
+```
+
+**The app must bind `0.0.0.0:8080`, not `127.0.0.1:8080`.** BoxLite's `gvproxy` dials the guest NIC (`192.168.127.2:<port>`), so a server on guest loopback is unreachable.
+
+Call it through any node with the CA from `~/.config/cela/config.yaml` (saved here as `ca.pem`) and a token for that sandbox:
+
+```bash
+TOK=$(cela token create my-agent)
+curl --cacert ca.pem -H "Authorization: Bearer $TOK" https://<node>:8443/v1/sandboxes/my-agent/http/
+
+# The admin key works too, but it controls the whole cluster:
+curl --cacert ca.pem -H "Authorization: Bearer <admin_key>" https://<node>:8443/v1/sandboxes/my-agent/http/
+```
+
+Keep the trailing slash to avoid a `307`. The `Authorization` header is required, and is stripped before the request reaches the sandbox, whichever credential you use.
+
+A sandbox token opens only `/v1/sandboxes/<name>/http/...` for its own sandbox, and no other API route. Each sandbox has at most one:
+
+- `cela token create <sandbox>` prints the token once. etcd stores only its SHA-256 hash, so a lost token cannot be recovered, only replaced.
+- Running `create` again rotates the token, and `cela token revoke <sandbox>` removes it. Both immediately cut live streams opened with the old token.
+- `cela delete` removes the sandbox's token too.
+
+For local browsers, chat UIs, and MCP clients, forward a loopback port. The CLI adds the admin key and fails over between nodes:
+
+```bash
+cela port-forward my-agent --listen 127.0.0.1:8080
+```
+
+`--listen` accepts only loopback addresses and defaults to a random port. Any process on your machine can use the forwarded port while it runs.
+
+Limits in this version:
+
+- `Authorization` and `X-Cela-*` request headers never reach the sandbox, so apps cannot use them for their own auth.
+- The API accepts only the `Authorization` header: no cookies and no `?token=`.
+- HTTP/1.1, SSE, and WebSockets work. gRPC does not.
+- No sandbox-to-sandbox (A2A) calls: sandbox tokens are for callers outside the cluster, and there are no grants between sandboxes.
+- No public ingress.
+
+## Advanced demo
+
+`cela demo` runs the same script as [demo/hello.yaml](demo/hello.yaml) and checks each step. It calls `postman-echo.com` and needs no API keys. The full 5-step demo uses [demo/researcher.yaml](demo/researcher.yaml) with an injected API key, on a 3-node cluster.
+
+### Option A: real Anthropic key
+
+```bash
+cela secret set anthropic-key --host api.anthropic.com --header x-api-key
+cela apply demo/researcher.yaml
+```
+
+### Option B: local mock LLM (`demo/mock_llm.py`)
+
+1. Generate a temporary CA + leaf cert for `api.anthropic.com` using `openssl`.
+2. Start `python3 demo/mock_llm.py --port 18443 --cert srv.pem --key srv.key --expected-key sk-ant-demo-secret-99999`.
+3. Copy `ca.pem` to `/var/lib/cela/demo-ca.pem` on all 3 nodes and add a systemd drop-in `/etc/systemd/system/cela.service.d/demo-mock.conf` appending `--test-upstream api.anthropic.com:443=<host-ip>:18443 --test-upstream-ca /var/lib/cela/demo-ca.pem` to `ExecStart`, then `systemctl daemon-reload && systemctl restart cela.service cela-sandbox.service`.
+4. Set the secret and apply [demo/researcher.yaml](demo/researcher.yaml):
+
+```bash
+printf 'sk-ant-demo-secret-99999\n' | cela secret set anthropic-key --host api.anthropic.com --header x-api-key
+cela apply demo/researcher.yaml
+```
+
+### Observing all 5 demo behaviors
+
+```bash
+cela list                                   # owner node and box ID
+cela logs -f researcher                     # works from any node via mTLS forwarding
+cela events                                 # blocked example.org, state saves, failover
+cela exec researcher env                    # secret value is absent
+cela grant add researcher example.com       # live allow without restart
+cela grant remove researcher example.com    # live revoke without restart
+# Kill owner node:
+systemctl kill -s SIGKILL cela.service cela-sandbox.service
+# Sandbox resumes from the last .commit save on another node, finishes exit 0
+cela delete researcher
+```
+
+## Measured results (ARM64 CentOS Stream 10 PoC)
+
+Recorded across 10 consecutive full demo runs (steps 1–5 with `cela delete` between runs) on 3 UTM VMs (`cela-1`, `cela-2`, `cela-3`) bridged on LAN with Docker MinIO on `192.168.7.100:9000`. Note: no Cela v1 comparison is shown here because Cela v1 was not measured on this hardware.
+
+| Metric | Value |
+|---|---|
+| `apply` → first output (cold image pull, run 1) | `3.92 s` |
+| `apply` → first output (cached image, runs 2–10) | `0.69–1.53 s` (median `0.91 s`, mean `0.95 s`) |
+| `SIGKILL` owner → next saved item on new owner (10 runs) | `24.05–29.79 s` (median `28.77 s`, mean `27.41 s`) |
+| Idle platform RSS per node (`0` sandboxes) | `120.4–120.5 MiB` (`cela server` ~75.4 MiB + `cela sandbox` ~45.0 MiB) |
+| Separate components installed per node | `2` (`cela` binary + `bubblewrap`) |
+| Consecutive full demo passes | `10 / 10` (`0` duplicate shims, `0` stale state dirs, `0` SELinux AVCs) |
+
+Additional failover checks from Steps 3–4:
+
+- **Partition (`nftables`, internet kept):** old node (`cela-3`) self-fenced at `18:59:18.521Z` (`rev=25`); peer (`cela-2`) started at `18:59:29.704Z` (`rev=40`) — **11.18 s strictly after** old copy stopped.
+- **Crash during save (`docker pause cela-minio`):** stalled `.commit=item-3` / `.committed=item-2` recovered cleanly from save 2 on failover (`resuming from item 3`).
+- **Freeze/unfreeze (`cgroup.freeze=1`) + late save:** stale owner immediately self-fenced on unfreeze via `CLOCK_BOOTTIME`, `0` shims remained, and `latest_state_key` was never overwritten.
+- **`state:` limit:** `state: 1Mi` sandbox writing 2 MiB of zeros failed with `state.save_failed` (`state exceeds size limit`); `.committed` was not written.
+- **Exit 0:** marks `desired_state=finished` / `exit_code=0`, auto-saves `/state` (excluding `.commit`/`.committed`), and does not restart.
+
+## Honest limitations
+
+- This is an experiment with no security review.
+- Secrets and S3 credentials are sealed at rest in etcd with whole-record AES-256-GCM (`/etc/cela/secrets.key`), which protects etcd snapshots/WAL/backups if the key is stored separately. It does **not** protect against live root compromise of a node (the proxy must decrypt values in RAM to inject headers).
+- Inbound access is one admin key plus at most one token per sandbox. Tokens do not expire and do not identify who is calling.
+- Sandboxes on the same machine share `cela-sandbox`'s loopback and rely on per-sandbox random proxy tokens for identity.
+- The `state:` limit is checked at save time, not enforced as a live guest disk quota.
+- Two copies can overlap briefly in rare cases (such as a frozen VM waking up before its next check).
+- Work completed since the last `.commit` save is repeated on failover.
+- All three nodes share one site, and the S3 endpoint must stay available (3-node mode).
+- Tested on ARM64 CentOS Stream 10 VMs; x86-64 and the local Lima setup (`demo/try-local.sh`) have not been tested yet.
+- `demo/researcher.yaml` unlinks `/state/.committed` before writing `.commit` to avoid stale guest virtio-fs dentry caching.
+- Similar projects exist: CubeSandbox, OpenShell, Agent Substrate, microsandbox, Matchlock, agentkernel, and Kubernetes Agent Sandbox.
+
+## Non-Goals
+
+To keep the platform small and focused on long-running, unattended agents on 1–3 machines you own:
+
+- No Kubernetes compatibility, CRD system, or >3-node cluster scaling
+- No multi-user accounts, IdP/SSO, RBAC, or multi-tenant isolation (inbound tokens are scoped per sandbox, not per user)
+- No sandbox-to-sandbox (A2A) grants
+- No pools, warm VM caches, subagent trees, GPU scheduling, or web UI
+- No public ingress, TLS/DNS management, or per-user auth
+- No TPM2/KMS sealing or automated multi-key rotation machinery in core
+- No runtime plugin framework (any future backend replaces BoxLite behind `internal/runtime.Runtime`)
+
+## Tests
+
+```bash
+go test -v ./internal/... ./cmd/cela
+go vet ./internal/... ./cmd/cela
+```

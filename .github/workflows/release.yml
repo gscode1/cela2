@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (created at the selected commit if missing)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  darwin:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - run: go build -ldflags="-s -w" -o cela-darwin-${{ matrix.arch }} ./cmd/cela
+        env:
+          CGO_ENABLED: '0'
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cela-darwin-${{ matrix.arch }}
+          path: cela-darwin-${{ matrix.arch }}
+          if-no-files-found: error
+
+  linux:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          # BoxLite names its amd64 asset "x64".
+          - { arch: amd64, boxlite_arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, boxlite_arch: arm64, runner: ubuntu-24.04-arm }
+    env:
+      BOXLITE_REPO: boxlite-ai/boxlite
+      BOXLITE_VERSION: v0.18.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          # The steps below modify the module cache, so it must not be saved for other runs.
+          cache: false
+      - name: Download and verify BoxLite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: boxlite-c-${{ env.BOXLITE_VERSION }}-linux-${{ matrix.boxlite_arch }}-gnu
+        run: |
+          asset="$NAME.tar.gz"
+          digest="$(gh api "repos/$BOXLITE_REPO/releases/tags/$BOXLITE_VERSION" \
+            --jq ".assets[] | select(.name == \"$asset\") | .digest")"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "no sha256 digest for $asset" >&2; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/$BOXLITE_REPO/releases/download/$BOXLITE_VERSION/$asset"
+          echo "${digest#sha256:}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/boxlite"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/boxlite" --strip-components=1
+      - name: Install BoxLite into the Go module cache
+        run: |
+          go mod download
+          dir="$(go env GOMODCACHE)/github.com/boxlite-ai/boxlite/sdks/go@$BOXLITE_VERSION"
+          chmod u+w "$dir"
+          mkdir -p "$dir/include"
+          cp "$RUNNER_TEMP/boxlite/include/boxlite.h" "$dir/include/"
+          # Embedded LLVM bitcode is only needed for LTO and bloats the binary.
+          objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
+            "$RUNNER_TEMP/boxlite/lib/libboxlite.a" "$dir/libboxlite.a"
+      - run: go build -ldflags="-s -w" -o cela-linux-${{ matrix.arch }} ./cmd/cela
+        env:
+          CGO_ENABLED: '1'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cela-linux-${{ matrix.arch }}
+          path: cela-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    needs: [darwin, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum cela-darwin-arm64 cela-darwin-amd64 cela-linux-amd64 cela-linux-arm64 > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*
+          fail_on_unmatched_files: true

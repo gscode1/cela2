@@ -1,0 +1,255 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/gscode1/cela2/internal/model"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+var (
+	ErrClaimHeld     = errors.New("claim already held")
+	ErrClaimLost     = errors.New("claim lost or revision mismatch")
+	ErrLeaseNotFound = errors.New("lease not found")
+)
+
+// AcquireClaim creates an etcd lease and atomically claims sandbox if unclaimed.
+// Claim.Revision is set to the transaction header revision (matching CreateRevision).
+func (s *Store) AcquireClaim(ctx context.Context, sandbox, node string, ttlSeconds int64) (model.Claim, error) {
+	if ttlSeconds < 1 {
+		ttlSeconds = 25
+	}
+	leaseResp, err := s.client.Grant(ctx, ttlSeconds)
+	if err != nil {
+		return model.Claim{}, err
+	}
+	claim := model.Claim{
+		Sandbox:   sandbox,
+		Node:      node,
+		LeaseID:   int64(leaseResp.ID),
+		UpdatedAt: time.Now().UTC(),
+	}
+	raw, err := json.Marshal(claim)
+	if err != nil {
+		s.revokeBestEffort(leaseResp.ID)
+		return model.Claim{}, err
+	}
+	key := prefixClaims + sandbox
+	txnResp, err := s.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
+		Then(clientv3.OpPut(key, string(raw), clientv3.WithLease(leaseResp.ID))).
+		Commit()
+	if err != nil {
+		s.revokeBestEffort(leaseResp.ID)
+		return model.Claim{}, err
+	}
+	if !txnResp.Succeeded {
+		s.revokeBestEffort(leaseResp.ID)
+		return model.Claim{}, ErrClaimHeld
+	}
+	claim.Revision = txnResp.Header.Revision
+	return claim, nil
+}
+
+// RenewClaim refreshes the lease TTL and confirms the claim key still carries claim.Revision.
+// Returning ErrClaimLost ensures a deleted/re-created sandbox can never keep renewing a stale lease.
+func (s *Store) RenewClaim(ctx context.Context, sandbox string, claim model.Claim) error {
+	if _, err := s.client.KeepAliveOnce(ctx, clientv3.LeaseID(claim.LeaseID)); err != nil {
+		if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+			return ErrLeaseNotFound
+		}
+		return err
+	}
+	ok, err := s.VerifyClaim(ctx, sandbox, claim.Revision)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrClaimLost
+	}
+	return nil
+}
+
+// RenewLease refreshes the TTL of an existing claim lease.
+func (s *Store) RenewLease(ctx context.Context, leaseID int64) error {
+	_, err := s.client.KeepAliveOnce(ctx, clientv3.LeaseID(leaseID))
+	if err != nil {
+		if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+			return ErrLeaseNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+// ReleaseClaim deletes the claim only if its CreateRevision still matches and revokes its lease.
+func (s *Store) ReleaseClaim(ctx context.Context, sandbox string, claim model.Claim) error {
+	key := prefixClaims + sandbox
+	_, err := s.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(key), "=", claim.Revision)).
+		Then(clientv3.OpDelete(key)).
+		Commit()
+	if claim.LeaseID != 0 {
+		s.revokeBestEffort(clientv3.LeaseID(claim.LeaseID))
+	}
+	return err
+}
+
+func (s *Store) GetClaim(ctx context.Context, sandbox string) (model.Claim, error) {
+	resp, err := s.client.Get(ctx, prefixClaims+sandbox)
+	if err != nil {
+		return model.Claim{}, err
+	}
+	if len(resp.Kvs) == 0 {
+		return model.Claim{}, model.ErrNotFound
+	}
+	var c model.Claim
+	if err := json.Unmarshal(resp.Kvs[0].Value, &c); err != nil {
+		return model.Claim{}, err
+	}
+	c.Revision = resp.Kvs[0].CreateRevision
+	return c, nil
+}
+
+func (s *Store) ListClaims(ctx context.Context) ([]model.Claim, error) {
+	resp, err := s.client.Get(ctx, prefixClaims, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Claim, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		var c model.Claim
+		if err := json.Unmarshal(kv.Value, &c); err != nil {
+			return nil, err
+		}
+		c.Revision = kv.CreateRevision
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func (s *Store) VerifyClaim(ctx context.Context, sandbox string, rev int64) (bool, error) {
+	resp, err := s.client.Get(ctx, prefixClaims+sandbox)
+	if err != nil {
+		return false, err
+	}
+	return len(resp.Kvs) > 0 && resp.Kvs[0].CreateRevision == rev, nil
+}
+
+// UpdateSandboxIfClaimed writes sb only if claimRev still owns the claim key
+// and the sandbox record has not been deleted.
+func (s *Store) UpdateSandboxIfClaimed(ctx context.Context, sb model.Sandbox, claimRev int64) (bool, error) {
+	raw, err := json.Marshal(sb)
+	if err != nil {
+		return false, err
+	}
+	resp, err := s.client.Txn(ctx).
+		If(
+			clientv3.Compare(clientv3.CreateRevision(prefixClaims+sb.Name), "=", claimRev),
+			clientv3.Compare(clientv3.CreateRevision(prefixSandboxes+sb.Name), ">", 0),
+		).
+		Then(clientv3.OpPut(prefixSandboxes+sb.Name, string(raw))).
+		Commit()
+	if err != nil {
+		return false, err
+	}
+	return resp.Succeeded, nil
+}
+
+// UpdateSandboxStateIfClaimed updates only LatestStateKey and UpdatedAt while
+// guarding against both concurrent sandbox edits (ModRevision) and lost claims (CreateRevision).
+func (s *Store) UpdateSandboxStateIfClaimed(ctx context.Context, name, stateKey string, claimRev int64) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+		sb.LatestStateKey = stateKey
+		sb.UpdatedAt = time.Now().UTC()
+	})
+}
+
+// FinishSandboxIfClaimed marks a sandbox finished while preserving LatestStateKey.
+func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID string, exitCode int, claimRev int64) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+		code := exitCode
+		sb.DesiredState = model.DesiredFinished
+		sb.Status = model.StatusFinished
+		sb.ExitCode = &code
+		sb.Node = node
+		sb.BoxID = boxID
+		sb.Error = ""
+		sb.UpdatedAt = time.Now().UTC()
+	})
+}
+
+// RecordCrashIfClaimed increments CrashCount and sets a cluster-wide exponential backoff (max 60s).
+func (s *Store) RecordCrashIfClaimed(ctx context.Context, name string, claimRev int64, now time.Time) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+		sb.CrashCount++
+		shift := min(sb.CrashCount-1, 5)
+		backoff := min(2*time.Second<<shift, 60*time.Second)
+		sb.RestartAfter = now.UTC().Add(backoff)
+		sb.UpdatedAt = now.UTC()
+	})
+}
+
+// ResetCrashCountIfClaimed clears crash backoff after sustained healthy uptime.
+func (s *Store) ResetCrashCountIfClaimed(ctx context.Context, name string, claimRev int64) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+		sb.CrashCount = 0
+		sb.RestartAfter = time.Time{}
+		sb.UpdatedAt = time.Now().UTC()
+	})
+}
+
+func (s *Store) mutateSandboxIfClaimed(ctx context.Context, name string, claimRev int64, mutate func(*model.Sandbox)) (bool, error) {
+	sbKey := prefixSandboxes + name
+	claimKey := prefixClaims + name
+	for range 3 {
+		getResp, err := s.client.Get(ctx, sbKey)
+		if err != nil {
+			return false, err
+		}
+		if len(getResp.Kvs) == 0 {
+			return false, nil
+		}
+		kv := getResp.Kvs[0]
+		var sb model.Sandbox
+		if err := json.Unmarshal(kv.Value, &sb); err != nil {
+			return false, err
+		}
+		mutate(&sb)
+		raw, err := json.Marshal(sb)
+		if err != nil {
+			return false, err
+		}
+		txnResp, err := s.client.Txn(ctx).
+			If(
+				clientv3.Compare(clientv3.CreateRevision(claimKey), "=", claimRev),
+				clientv3.Compare(clientv3.ModRevision(sbKey), "=", kv.ModRevision),
+			).
+			Then(clientv3.OpPut(sbKey, string(raw))).
+			Commit()
+		if err != nil {
+			return false, err
+		}
+		if txnResp.Succeeded {
+			return true, nil
+		}
+		stillOwned, err := s.VerifyClaim(ctx, name, claimRev)
+		if err != nil {
+			return false, err
+		}
+		if !stillOwned {
+			return false, nil
+		}
+	}
+	return false, errors.New("concurrent sandbox update conflict")
+}
+
+func (s *Store) revokeBestEffort(id clientv3.LeaseID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = s.client.Revoke(ctx, id)
+}

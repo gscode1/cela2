@@ -1,0 +1,377 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/gscode1/cela2/internal/clock"
+	"github.com/gscode1/cela2/internal/model"
+	"github.com/gscode1/cela2/internal/store"
+)
+
+type ownedSandbox struct {
+	name       string
+	claim      model.Claim
+	generation int64
+	boxID      string
+	fenceAt    time.Duration // CLOCK_BOOTTIME deadline
+	startedAt  time.Time
+	starting   bool
+	fencing    bool
+	stateStop  chan struct{}
+	stateDone  chan struct{}
+	stopClosed bool
+	port       int
+	runCtx     context.Context // canceled when ownership ends: aborts state saves and inbound streams
+	runCancel  context.CancelFunc
+}
+
+func (s *Server) isOwnedValid(name string) bool {
+	s.mu.Lock()
+	o, ok := s.owned[name]
+	if !ok || o.fencing {
+		s.mu.Unlock()
+		return false
+	}
+	fenceAt := o.fenceAt
+	s.mu.Unlock()
+	return clock.BootNow() < fenceAt
+}
+
+type inboundState int
+
+const (
+	inboundNotOwned inboundState = iota
+	inboundStarting
+	inboundNoPort
+	inboundReady
+)
+
+// inboundTarget reads everything a proxied request needs under one lock, so the
+// returned context always belongs to the claim that was checked.
+func (s *Server) inboundTarget(name string) (context.Context, int, inboundState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.owned[name]
+	switch {
+	case !ok || o.fencing || clock.BootNow() >= o.fenceAt:
+		return nil, 0, inboundNotOwned
+	case o.starting:
+		return nil, 0, inboundStarting
+	case o.port <= 0:
+		return nil, 0, inboundNoPort
+	}
+	return o.runCtx, o.port, inboundReady
+}
+
+func (s *Server) isLocallyOwned(name string) bool {
+	s.mu.Lock()
+	_, ok := s.owned[name]
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *Server) setOwnedStarting(name string, claim model.Claim, sentAt time.Duration, generation int64, port int, runCtx context.Context, runCancel context.CancelFunc) {
+	s.mu.Lock()
+	s.owned[name] = &ownedSandbox{
+		name:       name,
+		claim:      claim,
+		generation: generation,
+		fenceAt:    sentAt + s.cfg.SelfFenceTimeout,
+		starting:   true,
+		port:       port,
+		runCtx:     runCtx,
+		runCancel:  runCancel,
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) markOwnedStarted(name string, rev int64, boxID string, stateStop, stateDone chan struct{}) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.owned[name]
+	if !ok || o.claim.Revision != rev || o.fencing {
+		return false
+	}
+	o.starting = false
+	o.boxID = boxID
+	o.startedAt = time.Now().UTC()
+	o.stateStop = stateStop
+	o.stateDone = stateDone
+	return true
+}
+
+func (s *Server) markPendingStop(name string, pending bool) {
+	s.mu.Lock()
+	if pending {
+		s.pendingStop[name] = true
+	} else {
+		delete(s.pendingStop, name)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) isPendingStop(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingStop[name]
+}
+
+func (s *Server) listPendingStops() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.pendingStop))
+	for name := range s.pendingStop {
+		out = append(out, name)
+	}
+	return out
+}
+
+func (s *Server) stopStateWatcherGraceful(name string, rev int64) {
+	s.mu.Lock()
+	o, ok := s.owned[name]
+	if !ok || o.claim.Revision != rev || o.stateStop == nil {
+		s.mu.Unlock()
+		return
+	}
+	if !o.stopClosed {
+		close(o.stateStop)
+		o.stopClosed = true
+	}
+	done := o.stateDone
+	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func (s *Server) isFencingOrGone(name string, rev int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.owned[name]
+	return !ok || o.claim.Revision != rev || o.fencing
+}
+
+func (s *Server) deleteOwnedIfRev(name string, rev int64) {
+	s.mu.Lock()
+	if o, ok := s.owned[name]; ok && o.claim.Revision == rev {
+		delete(s.owned, name)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) ownedNames() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := make([]string, 0, len(s.owned))
+	for name := range s.owned {
+		names = append(names, name)
+	}
+	return names
+}
+
+func (s *Server) snapshotOwned() []*ownedSandbox {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*ownedSandbox, 0, len(s.owned))
+	for _, o := range s.owned {
+		cp := *o
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func (s *Server) runRenewalLoop(ctx context.Context) {
+	t := time.NewTicker(s.cfg.RenewInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			for _, o := range s.snapshotOwned() {
+				if o.fencing {
+					continue
+				}
+				go s.renewOne(ctx, o.name, o.claim)
+			}
+		}
+	}
+}
+
+func (s *Server) renewOne(ctx context.Context, name string, claim model.Claim) {
+	// Measure before sending so slow RPCs and VM pauses eat into the fence window.
+	sentAt := clock.BootNow()
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	err := s.store.RenewClaim(rctx, name, claim)
+	cancel()
+
+	if err == nil {
+		s.mu.Lock()
+		if cur, ok := s.owned[name]; ok && cur.claim.Revision == claim.Revision && !cur.fencing {
+			deadline := sentAt + s.cfg.SelfFenceTimeout
+			if deadline > cur.fenceAt {
+				cur.fenceAt = deadline
+			}
+		}
+		s.mu.Unlock()
+		return
+	}
+	if errors.Is(err, store.ErrLeaseNotFound) || errors.Is(err, store.ErrClaimLost) {
+		s.mu.Lock()
+		if cur, ok := s.owned[name]; ok && cur.claim.Revision == claim.Revision {
+			cur.fenceAt = 0
+		}
+		s.mu.Unlock()
+		s.fenceSandbox(name, claim.Revision, err.Error())
+	}
+}
+
+func (s *Server) runWatchdog(ctx context.Context) {
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			now := clock.BootNow()
+			var expired []ownedSandbox
+			s.mu.Lock()
+			for _, o := range s.owned {
+				if !o.fencing && now >= o.fenceAt {
+					expired = append(expired, *o)
+				}
+			}
+			s.mu.Unlock()
+			for _, o := range expired {
+				go s.fenceSandbox(o.name, o.claim.Revision, "lease renewal timeout")
+			}
+		}
+	}
+}
+
+// fenceSandbox immediately revokes proxy access and hard-kills the sandbox without releasing
+// the claim (since we may be partitioned from etcd and another node may already hold a newer one).
+func (s *Server) fenceSandbox(name string, rev int64, reason string) {
+	s.mu.Lock()
+	o, ok := s.owned[name]
+	if !ok || o.claim.Revision != rev || o.fencing {
+		s.mu.Unlock()
+		return
+	}
+	o.fencing = true
+	o.fenceAt = 0
+	runCancel := o.runCancel
+	if o.stateStop != nil && !o.stopClosed {
+		close(o.stateStop)
+		o.stopClosed = true
+	}
+	s.mu.Unlock()
+
+	if runCancel != nil {
+		runCancel()
+	}
+	s.proxy.UnregisterSandbox(name)
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	stopErr := s.sandboxd.Stop(stopCtx, name)
+	cancel()
+	if stopErr != nil {
+		s.markPendingStop(name, true)
+		fmt.Fprintf(os.Stderr, "%s self-fenced sandbox=%s rev=%d reason=%q stop_err=%v\n",
+			time.Now().UTC().Format(time.RFC3339Nano), name, rev, reason, stopErr)
+	} else {
+		s.markPendingStop(name, false)
+		fmt.Fprintf(os.Stderr, "%s self-fenced sandbox=%s rev=%d reason=%q\n",
+			time.Now().UTC().Format(time.RFC3339Nano), name, rev, reason)
+	}
+	s.enqueueEvent(model.Event{
+		Type:    model.EventSandboxSelfFenced,
+		Sandbox: name,
+		Detail:  fmt.Sprintf("rev=%d reason=%s", rev, reason),
+	})
+
+	s.mu.Lock()
+	if cur, ok := s.owned[name]; ok && cur.claim.Revision == rev {
+		delete(s.owned, name)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) stopAndRelease(ctx context.Context, name string, claim model.Claim) {
+	s.mu.Lock()
+	o, ok := s.owned[name]
+	if !ok || o.claim.Revision != claim.Revision || o.fencing {
+		s.mu.Unlock()
+		return
+	}
+	o.fencing = true
+	o.fenceAt = 0
+	runCancel := o.runCancel
+	if o.stateStop != nil && !o.stopClosed {
+		close(o.stateStop)
+		o.stopClosed = true
+	}
+	s.mu.Unlock()
+
+	if runCancel != nil {
+		runCancel()
+	}
+	s.proxy.UnregisterSandbox(name)
+	stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	stopErr := s.sandboxd.Stop(stopCtx, name)
+	cancel()
+	if stopErr != nil {
+		s.markPendingStop(name, true)
+		fmt.Fprintf(os.Stderr, "%s stop failed sandbox=%s rev=%d err=%v (will retry)\n",
+			time.Now().UTC().Format(time.RFC3339Nano), name, claim.Revision, stopErr)
+	} else {
+		s.markPendingStop(name, false)
+	}
+	relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_ = s.store.ReleaseClaim(relCtx, name, claim)
+	cancel()
+
+	s.mu.Lock()
+	if cur, ok := s.owned[name]; ok && cur.claim.Revision == claim.Revision {
+		delete(s.owned, name)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) releaseFinished(ctx context.Context, name string, claim model.Claim) {
+	s.mu.Lock()
+	o, ok := s.owned[name]
+	if !ok || o.claim.Revision != claim.Revision || o.fencing {
+		s.mu.Unlock()
+		return
+	}
+	o.fencing = true
+	o.fenceAt = 0
+	runCancel := o.runCancel
+	if o.stateStop != nil && !o.stopClosed {
+		close(o.stateStop)
+		o.stopClosed = true
+	}
+	s.mu.Unlock()
+
+	if runCancel != nil {
+		runCancel()
+	}
+
+	// Keep the exited box registered in sandboxd so cross-node `cela logs` can read its final output.
+	s.proxy.UnregisterSandbox(name)
+	relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_ = s.store.ReleaseClaim(relCtx, name, claim)
+	cancel()
+
+	s.mu.Lock()
+	if cur, ok := s.owned[name]; ok && cur.claim.Revision == claim.Revision {
+		delete(s.owned, name)
+	}
+	s.mu.Unlock()
+}

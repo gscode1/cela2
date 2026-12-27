@@ -1,0 +1,71 @@
+# Needs no API key or mock server; create the demo secret first:
+#   echo cela-injected-demo-key-42 | cela secret set demo-secret --host postman-echo.com --header x-demo-secret
+# `cela demo` runs the same script (internal/cli/demo.go) and checks each step; keep the two in sync.
+sandbox: cela-demo
+image: python:3.13-alpine
+cpu: 1
+memory: 512Mi
+state: 10Mi
+grants:
+  - host: postman-echo.com
+    secret: demo-secret
+cmd:
+  - python3
+  - -u
+  - -c
+  - |
+    import json, os, time, urllib.request
+
+    prog_path = "/state/progress.json"
+    done = []
+    if os.path.exists(prog_path):
+        with open(prog_path) as f:
+            done = json.load(f).get("done", [])
+    start = max(done) + 1 if done else 1
+    if start == 1:
+        try:
+            urllib.request.urlopen("https://example.org", timeout=5)
+            print("UNEXPECTED: https://example.org succeeded", flush=True)
+        except Exception as e:
+            print(f"blocked https://example.org: {e}", flush=True)
+    else:
+        print(f"resuming from item {start}", flush=True)
+
+    for i in range(start, 6 + 1):
+        # postman-echo.com rejects urllib's default User-Agent with 403.
+        req = urllib.request.Request(
+            "https://postman-echo.com/headers",
+            headers={"x-demo-secret": "dummy-placeholder", "User-Agent": "cela-demo"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            echoed = json.loads(resp.read())["headers"]
+        val = {k.lower(): v for k, v in echoed.items()}.get("x-demo-secret")
+        print(f"echoed x-demo-secret={val}", flush=True)
+
+        done.append(i)
+        with open(prog_path, "w") as f:
+            json.dump({"done": done}, f)
+
+        # Unlink .committed before writing .commit to avoid stale guest dentry cache.
+        try:
+            os.unlink("/state/.committed")
+        except FileNotFoundError:
+            pass
+        commit = f"item-{i}"
+        with open("/state/.commit.tmp", "w") as f:
+            f.write(commit + "\n")
+        os.replace("/state/.commit.tmp", "/state/.commit")
+
+        while True:
+            try:
+                with open("/state/.committed") as f:
+                    if f.read().strip() == commit:
+                        break
+            except FileNotFoundError:
+                pass
+            time.sleep(0.1)
+
+        print(f"item {i}/6 saved", flush=True)
+        time.sleep(0.8)
+
+    print("completed all 6 items", flush=True)

@@ -1,0 +1,130 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gscode1/cela2/internal/model"
+)
+
+const runUsage = "usage: cela run <name> --image <ref> [--cpu 1] [--memory 512Mi] [--state 10Mi] [--port 8080] [--env K=V]... [--grant host[:port][=secret][,private]]... [-f] [-- cmd [args...]]"
+
+func cmdRun(c *apiClient, args []string) error {
+	m, follow, err := parseRunArgs(args)
+	if err != nil {
+		return err
+	}
+	var sb model.Sandbox
+	if err := c.doJSON(context.Background(), http.MethodPost, "/v1/sandboxes", m, &sb); err != nil {
+		return err
+	}
+	fmt.Printf("%s  %s  node=%s  box=%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID)
+	if follow {
+		return cmdLogs(c, []string{sb.Name, "-f"})
+	}
+	return nil
+}
+
+func parseRunArgs(args []string) (model.SandboxManifest, bool, error) {
+	var m model.SandboxManifest
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return m, false, errors.New(runUsage)
+	}
+	m.Sandbox = args[0]
+	if err := model.ValidateName(m.Sandbox); err != nil {
+		return m, false, err
+	}
+
+	var follow bool
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.StringVar(&m.Image, "image", "", "container image (required)")
+	fs.Float64Var(&m.CPU, "cpu", 1, "CPU cores")
+	fs.StringVar(&m.Memory, "memory", "512Mi", "memory limit")
+	fs.StringVar(&m.State, "state", "10Mi", "state size limit")
+	fs.IntVar(&m.Port, "port", 0, "declared inbound HTTP port inside sandbox (app must bind 0.0.0.0)")
+	fs.Func("env", "environment variable `K=V` (repeatable)", func(raw string) error {
+		k, v, ok := strings.Cut(raw, "=")
+		if !ok || k == "" {
+			return errors.New("must be K=V")
+		}
+		if m.Env == nil {
+			m.Env = map[string]string{}
+		}
+		m.Env[k] = v
+		return nil
+	})
+	fs.Func("grant", "egress grant `host[:port][=secret][,private]` (repeatable)", func(raw string) error {
+		g, err := parseGrantFlag(raw)
+		if err != nil {
+			return err
+		}
+		m.Grants = append(m.Grants, g)
+		return nil
+	})
+	fs.BoolVar(&follow, "f", false, "follow logs after start")
+	fs.BoolVar(&follow, "follow", false, "follow logs after start")
+	if err := fs.Parse(args[1:]); err != nil {
+		return m, false, err
+	}
+	if strings.TrimSpace(m.Image) == "" {
+		return m, false, errors.New("--image is required")
+	}
+	m.Cmd = fs.Args()
+
+	if _, _, err := model.ManifestToModel(m, time.Now().UTC()); err != nil {
+		return m, false, err
+	}
+	return m, follow, nil
+}
+
+// parseGrantFlag parses host[:port][=secret][,private].
+func parseGrantFlag(raw string) (model.GrantSpec, error) {
+	rest := strings.TrimSpace(raw)
+	if rest == "" {
+		return model.GrantSpec{}, errors.New("grant cannot be empty")
+	}
+	spec := model.GrantSpec{Port: 443}
+	rest, spec.AllowPrivate = strings.CutSuffix(rest, ",private")
+
+	hostPart, secret, hasSecret := strings.Cut(rest, "=")
+	spec.Secret = strings.TrimSpace(secret)
+	if hasSecret && spec.Secret == "" {
+		return model.GrantSpec{}, fmt.Errorf("grant %q: secret name cannot be empty", raw)
+	}
+
+	// Two or more colons without brackets is a bare IPv6 literal, not host:port.
+	bracketed := strings.HasPrefix(hostPart, "[")
+	switch {
+	case bracketed && strings.Contains(hostPart, "]:"),
+		!bracketed && strings.Count(hostPart, ":") == 1:
+		host, portStr, err := net.SplitHostPort(hostPart)
+		if err != nil {
+			return model.GrantSpec{}, fmt.Errorf("grant %q: %w", raw, err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return model.GrantSpec{}, fmt.Errorf("grant %q: port must be 1-65535", raw)
+		}
+		spec.Host, spec.Port = host, port
+	case bracketed:
+		host, ok := strings.CutSuffix(hostPart[1:], "]")
+		if !ok {
+			return model.GrantSpec{}, fmt.Errorf("grant %q: missing closing bracket", raw)
+		}
+		spec.Host = host
+	default:
+		spec.Host = hostPart
+	}
+
+	if err := model.ValidateHostForGrant(spec.Host, spec.AllowPrivate); err != nil {
+		return model.GrantSpec{}, fmt.Errorf("grant %q: %w", raw, err)
+	}
+	return spec, nil
+}

@@ -1,0 +1,372 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+var (
+	ErrSecretNotFound     = errors.New("secret not found")
+	ErrSecretHostMismatch = errors.New("secret is not bound to this host")
+	ErrSecretInUse        = errors.New("secret is referenced by an active grant")
+	ErrNotFound           = errors.New("not found")
+)
+
+const (
+	EventSandboxStarted    = "sandbox.started"
+	EventSandboxExited     = "sandbox.exited"
+	EventSandboxDeleted    = "sandbox.deleted"
+	EventSandboxSelfFenced = "sandbox.self_fenced"
+	EventStateSaved        = "state.saved"
+	EventStateRestored     = "state.restored"
+	EventStateSaveFailed   = "state.save_failed"
+	EventGrantAdded        = "grant.added"
+	EventGrantRemoved      = "grant.removed"
+	EventEgressAllowed     = "egress.allowed"
+	EventEgressBlocked     = "egress.blocked"
+	EventEgressRevoked     = "egress.revoked"
+)
+
+const (
+	DesiredRunning  = "running"
+	DesiredFinished = "finished"
+
+	StatusPending  = "pending"
+	StatusRunning  = "running"
+	StatusFinished = "finished"
+	StatusError    = "error"
+)
+
+type Sandbox struct {
+	Name            string            `json:"name"`
+	Image           string            `json:"image"`
+	CPU             float64           `json:"cpu"`
+	MemoryMiB       int               `json:"memory_mib"`
+	StateLimitBytes int64             `json:"state_limit_bytes"`
+	DesiredState    string            `json:"desired_state"`
+	Status          string            `json:"status"`
+	Node            string            `json:"node,omitempty"`
+	BoxID           string            `json:"box_id,omitempty"`
+	ExitCode        *int              `json:"exit_code,omitempty"`
+	LatestStateKey  string            `json:"latest_state_key,omitempty"`
+	Generation      int64             `json:"generation,omitempty"`
+	CrashCount      int               `json:"crash_count,omitempty"`
+	RestartAfter    time.Time         `json:"restart_after,omitempty"`
+	Env             map[string]string `json:"env,omitempty"`
+	Cmd             []string          `json:"cmd,omitempty"`
+	Port            int               `json:"port,omitempty"`
+	Error           string            `json:"error,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
+}
+
+type Grant struct {
+	ID            string    `json:"id"`
+	Sandbox       string    `json:"sandbox"`
+	Host          string    `json:"host"`
+	Port          int       `json:"port"`
+	Secret        string    `json:"secret,omitempty"`
+	AllowPrivate  bool      `json:"allow_private,omitempty"`
+	ManagedByYAML bool      `json:"managed_by_yaml,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type Secret struct {
+	Name      string    `json:"name"`
+	Host      string    `json:"host"`
+	Header    string    `json:"header"`
+	Value     string    `json:"value"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SecretMeta describes a stored secret without its value.
+type SecretMeta struct {
+	Name      string    `json:"name"`
+	Host      string    `json:"host"`
+	Header    string    `json:"header"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (s Secret) Meta() SecretMeta {
+	return SecretMeta{
+		Name:      s.Name,
+		Host:      s.Host,
+		Header:    s.Header,
+		UpdatedAt: s.UpdatedAt,
+	}
+}
+
+type Claim struct {
+	Sandbox   string    `json:"sandbox"`
+	Node      string    `json:"node"`
+	Revision  int64     `json:"revision"`
+	LeaseID   int64     `json:"lease_id"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type NodeRecord struct {
+	Name      string    `json:"name"`
+	APIURL    string    `json:"api_url"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type S3Config struct {
+	Endpoint  string    `json:"endpoint"`
+	Bucket    string    `json:"bucket"`
+	Region    string    `json:"region"`
+	AccessKey string    `json:"access_key"`
+	SecretKey string    `json:"secret_key"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// S3ConfigMeta describes the configured S3 bucket without exposing SecretKey.
+type S3ConfigMeta struct {
+	Endpoint  string    `json:"endpoint"`
+	Bucket    string    `json:"bucket"`
+	Region    string    `json:"region"`
+	AccessKey string    `json:"access_key"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (c S3Config) Meta() S3ConfigMeta {
+	return S3ConfigMeta{
+		Endpoint:  c.Endpoint,
+		Bucket:    c.Bucket,
+		Region:    c.Region,
+		AccessKey: c.AccessKey,
+		UpdatedAt: c.UpdatedAt,
+	}
+}
+
+type Event struct {
+	ID      string    `json:"id"`
+	Time    time.Time `json:"time"`
+	Type    string    `json:"type"`
+	Sandbox string    `json:"sandbox,omitempty"`
+	Node    string    `json:"node,omitempty"`
+	Host    string    `json:"host,omitempty"`
+	Port    int       `json:"port,omitempty"`
+	Detail  string    `json:"detail,omitempty"`
+}
+
+type SandboxManifest struct {
+	Sandbox string            `yaml:"sandbox" json:"sandbox"`
+	Image   string            `yaml:"image" json:"image"`
+	CPU     float64           `yaml:"cpu" json:"cpu"`
+	Memory  string            `yaml:"memory" json:"memory"`
+	State   string            `yaml:"state" json:"state"`
+	Env     map[string]string `yaml:"env" json:"env,omitempty"`
+	Cmd     []string          `yaml:"cmd" json:"cmd,omitempty"`
+	Port    int               `yaml:"port" json:"port,omitempty"`
+	Grants  []GrantSpec       `yaml:"grants" json:"grants,omitempty"`
+}
+
+type GrantSpec struct {
+	Host         string `yaml:"host" json:"host"`
+	Port         int    `yaml:"port" json:"port,omitempty"`
+	Secret       string `yaml:"secret" json:"secret,omitempty"`
+	AllowPrivate bool   `yaml:"allow_private" json:"allow_private,omitempty"`
+}
+
+var (
+	nameRE     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	labelRE    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	hexLabelRE = regexp.MustCompile(`^0x[0-9a-f]*$`)
+	sizeRE     = regexp.MustCompile(`^([0-9]+)\s*(Ki|Mi|Gi|K|M|G|B)?$`)
+)
+
+func ValidateName(name string) error {
+	if !nameRE.MatchString(name) {
+		return fmt.Errorf("invalid name %q: must be lowercase alphanumeric and hyphens (1-63 chars)", name)
+	}
+	return nil
+}
+
+func NormalizeHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+// ValidateHost enforces a plain DNS name (no IP literals, wildcards, or ports).
+func ValidateHost(host string) error {
+	return ValidateHostForGrant(host, false)
+}
+
+var privateLiteralRanges = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fc00::/7"),
+}
+
+var imdsIPv6 = netip.MustParseAddr("fd00:ec2::254")
+
+// ValidateHostForGrant enforces a plain DNS name, or an RFC1918/CGNAT/ULA IP literal
+// when allowPrivate is explicitly enabled for a grant.
+func ValidateHostForGrant(host string, allowPrivate bool) error {
+	h := NormalizeHost(host)
+	if len(h) == 0 || len(h) > 253 {
+		return fmt.Errorf("invalid host %q: must be 1-253 characters", host)
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		if allowPrivate && addr.Zone() == "" {
+			a := addr.Unmap()
+			if a == imdsIPv6 {
+				return fmt.Errorf("invalid host %q: IP addresses are not allowed", host)
+			}
+			for _, p := range privateLiteralRanges {
+				if p.Contains(a) {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("invalid host %q: IP addresses are not allowed", host)
+	}
+	labels := strings.Split(h, ".")
+	for _, l := range labels {
+		if !labelRE.MatchString(l) {
+			return fmt.Errorf("invalid host %q: must be a DNS name of lowercase letters, digits and hyphens", host)
+		}
+	}
+	last := labels[len(labels)-1]
+	if allDigits(last) || hexLabelRE.MatchString(last) {
+		return fmt.Errorf("invalid host %q: IP addresses are not allowed", host)
+	}
+	return nil
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func ParseSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	m := sizeRE.FindStringSubmatch(s)
+	if m == nil {
+		return 0, fmt.Errorf("invalid size %q (examples: 512Mi, 1Gi, 10Mi)", s)
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	switch m[2] {
+	case "", "B":
+		return n, nil
+	case "Ki", "K":
+		return n * 1024, nil
+	case "Mi", "M":
+		return n * 1024 * 1024, nil
+	case "Gi", "G":
+		return n * 1024 * 1024 * 1024, nil
+	default:
+		return 0, fmt.Errorf("invalid size unit in %q", s)
+	}
+}
+
+func ParseSandboxYAML(data []byte) (SandboxManifest, error) {
+	var m SandboxManifest
+	if err := yaml.Unmarshal(data, &m); err != nil {
+		return m, fmt.Errorf("parse YAML: %w", err)
+	}
+	if _, _, err := ManifestToModel(m, time.Now().UTC()); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error) {
+	if err := ValidateName(m.Sandbox); err != nil {
+		return Sandbox{}, nil, fmt.Errorf("sandbox: %w", err)
+	}
+	if strings.TrimSpace(m.Image) == "" {
+		return Sandbox{}, nil, errors.New("image is required")
+	}
+	cpu := m.CPU
+	if cpu <= 0 {
+		cpu = 1
+	}
+	memMiB := 1024
+	if strings.TrimSpace(m.Memory) != "" {
+		bytes, err := ParseSize(m.Memory)
+		if err != nil {
+			return Sandbox{}, nil, fmt.Errorf("memory: %w", err)
+		}
+		memMiB = int(bytes / (1024 * 1024))
+		if memMiB < 64 {
+			return Sandbox{}, nil, fmt.Errorf("memory %q must be at least 64Mi", m.Memory)
+		}
+	}
+	var stateBytes int64
+	if strings.TrimSpace(m.State) != "" {
+		var err error
+		stateBytes, err = ParseSize(m.State)
+		if err != nil {
+			return Sandbox{}, nil, fmt.Errorf("state: %w", err)
+		}
+	}
+	// 0 means the sandbox declares no inbound port.
+	if m.Port < 0 || m.Port > 65535 {
+		return Sandbox{}, nil, fmt.Errorf("port %d out of range", m.Port)
+	}
+	sb := Sandbox{
+		Name:            m.Sandbox,
+		Image:           strings.TrimSpace(m.Image),
+		CPU:             cpu,
+		MemoryMiB:       memMiB,
+		StateLimitBytes: stateBytes,
+		DesiredState:    DesiredRunning,
+		Status:          StatusPending,
+		Env:             m.Env,
+		Cmd:             m.Cmd,
+		Port:            m.Port,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	grants := make([]Grant, 0, len(m.Grants))
+	for _, gs := range m.Grants {
+		if err := ValidateHostForGrant(gs.Host, gs.AllowPrivate); err != nil {
+			return Sandbox{}, nil, fmt.Errorf("grant: %w", err)
+		}
+		port := gs.Port
+		if port == 0 {
+			port = 443
+		}
+		if port < 1 || port > 65535 {
+			return Sandbox{}, nil, fmt.Errorf("grant port %d out of range", port)
+		}
+		host := NormalizeHost(gs.Host)
+		grants = append(grants, Grant{
+			ID:            GrantID(host, port),
+			Sandbox:       m.Sandbox,
+			Host:          host,
+			Port:          port,
+			Secret:        strings.TrimSpace(gs.Secret),
+			AllowPrivate:  gs.AllowPrivate,
+			ManagedByYAML: true,
+			CreatedAt:     now,
+		})
+	}
+	return sb, grants, nil
+}
+
+func GrantID(host string, port int) string {
+	return fmt.Sprintf("%s:%d", NormalizeHost(host), port)
+}

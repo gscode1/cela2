@@ -1,0 +1,412 @@
+package server
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gscode1/cela2/internal/model"
+	"github.com/gscode1/cela2/internal/state"
+	"github.com/gscode1/cela2/internal/store"
+)
+
+// maxStateSnapshots is how many state archives are kept per sandbox.
+const maxStateSnapshots = 5
+
+func (s *Server) stateDir(name string) string {
+	return filepath.Join(s.cfg.DataDir, "state", name)
+}
+
+func (s *Server) localStatePath(key string) (string, error) {
+	base := filepath.Join(s.cfg.DataDir, "local-state")
+	clean := filepath.Clean(filepath.FromSlash(strings.TrimLeft(key, "/")))
+	if clean == "." || strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
+		return "", fmt.Errorf("invalid local state key %q", key)
+	}
+	return filepath.Join(base, clean), nil
+}
+
+func (s *Server) stateBackendAvailable(ctx context.Context) bool {
+	if _, err := s.store.GetS3Config(ctx); err == nil {
+		return true
+	}
+	return s.cfg.AllowLocalState
+}
+
+func (s *Server) loadStateArchive(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
+	s3Cfg, err := s.store.GetS3Config(ctx)
+	if err == nil {
+		cli, cerr := state.NewS3Client(s3Cfg)
+		if cerr != nil {
+			return nil, cerr
+		}
+		return cli.GetObject(ctx, key, maxBytes)
+	}
+	if errors.Is(err, model.ErrNotFound) && s.cfg.AllowLocalState {
+		p, perr := s.localStatePath(key)
+		if perr != nil {
+			return nil, perr
+		}
+		return os.ReadFile(p)
+	}
+	return nil, fmt.Errorf("load S3 config for restore %q: %w", key, err)
+}
+
+func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte) error {
+	s3Cfg, err := s.store.GetS3Config(ctx)
+	if err == nil {
+		cli, cerr := state.NewS3Client(s3Cfg)
+		if cerr != nil {
+			return cerr
+		}
+		return cli.PutObject(ctx, key, archive)
+	}
+	if errors.Is(err, model.ErrNotFound) && s.cfg.AllowLocalState {
+		p, perr := s.localStatePath(key)
+		if perr != nil {
+			return perr
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return err
+		}
+		tmp := p + ".tmp." + randomStateHex4()
+		if err := os.WriteFile(tmp, archive, 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, p); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return nil
+	}
+	if errors.Is(err, model.ErrNotFound) {
+		return errors.New("S3 is not configured")
+	}
+	return err
+}
+
+func (s *Server) listStateArchives(ctx context.Context, name string) ([]string, error) {
+	prefix := "state/" + name + "/"
+	s3Cfg, err := s.store.GetS3Config(ctx)
+	if err == nil {
+		cli, cerr := state.NewS3Client(s3Cfg)
+		if cerr != nil {
+			return nil, cerr
+		}
+		return cli.ListObjects(ctx, prefix)
+	}
+	if !errors.Is(err, model.ErrNotFound) {
+		return nil, err
+	}
+	dir, err := s.localStatePath(prefix)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(entries))
+	for _, e := range entries {
+		keys = append(keys, prefix+e.Name())
+	}
+	return keys, nil
+}
+
+func (s *Server) removeStateArchives(ctx context.Context, keys []string) error {
+	s3Cfg, err := s.store.GetS3Config(ctx)
+	if err == nil {
+		cli, cerr := state.NewS3Client(s3Cfg)
+		if cerr != nil {
+			return cerr
+		}
+		for _, key := range keys {
+			err = errors.Join(err, cli.DeleteObject(ctx, key))
+		}
+		return err
+	}
+	if !errors.Is(err, model.ErrNotFound) {
+		return err
+	}
+	err = nil
+	for _, key := range keys {
+		p, perr := s.localStatePath(key)
+		if perr == nil {
+			perr = os.Remove(p)
+		}
+		err = errors.Join(err, perr)
+	}
+	return err
+}
+
+// The cleanups below are best-effort and use their own context: they must still run
+// when the save or request that triggered them was canceled.
+
+func (s *Server) deleteStateArchive(key string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	logStateCleanup(key, s.removeStateArchives(ctx, []string{key}))
+}
+
+func (s *Server) pruneSandboxStateArchives(name, keepKey string, keepN int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	keys, err := s.listStateArchives(ctx, name)
+	if err == nil {
+		if stale := staleStateKeys(keys, keepKey, keepN); len(stale) > 0 {
+			err = s.removeStateArchives(ctx, stale)
+		}
+	}
+	logStateCleanup("state/"+name+"/", err)
+}
+
+func (s *Server) deleteSandboxStateArchives(name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	keys, err := s.listStateArchives(ctx, name)
+	if err == nil && len(keys) > 0 {
+		err = s.removeStateArchives(ctx, keys)
+	}
+	// Archives saved locally before S3 was configured are not listed above.
+	err = errors.Join(err, os.RemoveAll(filepath.Join(s.cfg.DataDir, "local-state", "state", name)))
+	logStateCleanup("state/"+name+"/", err)
+}
+
+func logStateCleanup(target string, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s state cleanup failed target=%s err=%v\n",
+			time.Now().UTC().Format(time.RFC3339Nano), target, err)
+	}
+}
+
+// parseStateKeyOrder reads the claim revision and timestamp from a
+// ".../rev-<rev>-<ts>-<hex>.tar.gz" key.
+func parseStateKeyOrder(key string) (rev int64, ts int64, ok bool) {
+	base, ok := strings.CutSuffix(path.Base(key), ".tar.gz")
+	parts := strings.Split(base, "-")
+	if !ok || len(parts) != 4 || parts[0] != "rev" {
+		return 0, 0, false
+	}
+	rev, revErr := strconv.ParseInt(parts[1], 10, 64)
+	ts, tsErr := strconv.ParseInt(parts[2], 10, 64)
+	if revErr != nil || tsErr != nil {
+		return 0, 0, false
+	}
+	return rev, ts, true
+}
+
+// staleStateKeys returns the keys older than the keepN newest. It never returns
+// keepKey or a key it cannot parse, since that is not a file we wrote.
+func staleStateKeys(keys []string, keepKey string, keepN int) []string {
+	type snapshot struct {
+		key     string
+		rev, ts int64
+	}
+	var snaps []snapshot
+	for _, key := range keys {
+		if rev, ts, ok := parseStateKeyOrder(key); ok {
+			snaps = append(snaps, snapshot{key, rev, ts})
+		}
+	}
+	slices.SortFunc(snaps, func(a, b snapshot) int {
+		return cmp.Or(cmp.Compare(b.ts, a.ts), cmp.Compare(b.rev, a.rev), cmp.Compare(b.key, a.key))
+	})
+	var stale []string
+	for i, snap := range snaps {
+		if i >= keepN && snap.key != keepKey {
+			stale = append(stale, snap.key)
+		}
+	}
+	return stale
+}
+
+func (s *Server) prepareSandboxState(ctx context.Context, sb model.Sandbox) (string, error) {
+	dir := s.stateDir(sb.Name)
+	if err := os.RemoveAll(dir); err != nil {
+		return "", fmt.Errorf("clean state dir: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create state dir: %w", err)
+	}
+	if sb.LatestStateKey == "" {
+		return dir, nil
+	}
+
+	archive, err := s.loadStateArchive(ctx, sb.LatestStateKey, sb.StateLimitBytes)
+	if err != nil {
+		return "", fmt.Errorf("download state %q: %w", sb.LatestStateKey, err)
+	}
+	if err := state.UnpackDir(archive, dir, sb.StateLimitBytes); err != nil {
+		return "", fmt.Errorf("unpack state %q: %w", sb.LatestStateKey, err)
+	}
+
+	detail := fmt.Sprintf("key=%s bytes=%d", sb.LatestStateKey, len(archive))
+	fmt.Fprintf(os.Stderr, "%s restored sandbox=%s node=%s %s\n",
+		time.Now().UTC().Format(time.RFC3339Nano), sb.Name, s.cfg.Name, detail)
+	s.enqueueEvent(model.Event{
+		Type:    model.EventStateRestored,
+		Sandbox: sb.Name,
+		Detail:  detail,
+	})
+	return dir, nil
+}
+
+func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.Claim, limitBytes int64, commitVal string) (string, error) {
+	if !s.isOwnedValid(name) {
+		return "", store.ErrClaimLost
+	}
+	archive, err := state.PackDir(s.stateDir(name), limitBytes)
+	if err != nil {
+		s.enqueueEvent(model.Event{
+			Type:    model.EventStateSaveFailed,
+			Sandbox: name,
+			Detail:  fmt.Sprintf("rev=%d err=%v", claim.Revision, err),
+		})
+		return "", err
+	}
+
+	key := fmt.Sprintf("state/%s/rev-%d-%d-%s.tar.gz", name, claim.Revision, time.Now().UTC().UnixNano(), randomStateHex4())
+	if err := s.putStateArchive(ctx, key, archive); err != nil {
+		return "", err
+	}
+
+	if !s.isOwnedValid(name) {
+		fmt.Fprintf(os.Stderr, "%s stale state save rejected sandbox=%s rev=%d key=%s reason=lease_expired\n",
+			time.Now().UTC().Format(time.RFC3339Nano), name, claim.Revision, key)
+		s.enqueueEvent(model.Event{
+			Type:    model.EventStateSaveFailed,
+			Sandbox: name,
+			Detail:  fmt.Sprintf("rev=%d key=%s reason=claim lost", claim.Revision, key),
+		})
+		s.fenceSandbox(name, claim.Revision, "claim lost before state CAS")
+		s.deleteStateArchive(key)
+		return "", store.ErrClaimLost
+	}
+
+	casCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	ok, err := s.store.UpdateSandboxStateIfClaimed(casCtx, name, key, claim.Revision)
+	cancel()
+	if err != nil {
+		// The CAS may have been committed, so the archive must stay.
+		return "", err
+	}
+	if !ok {
+		fmt.Fprintf(os.Stderr, "%s stale state save rejected sandbox=%s rev=%d key=%s reason=cas_mismatch\n",
+			time.Now().UTC().Format(time.RFC3339Nano), name, claim.Revision, key)
+		s.enqueueEvent(model.Event{
+			Type:    model.EventStateSaveFailed,
+			Sandbox: name,
+			Detail:  fmt.Sprintf("rev=%d key=%s reason=claim lost", claim.Revision, key),
+		})
+		s.fenceSandbox(name, claim.Revision, "stale state CAS rejected")
+		s.deleteStateArchive(key)
+		return "", store.ErrClaimLost
+	}
+
+	detail := fmt.Sprintf("key=%s bytes=%d rev=%d", key, len(archive), claim.Revision)
+	if commitVal != "" {
+		detail += " commit=" + commitVal
+	}
+	fmt.Fprintf(os.Stderr, "%s saved sandbox=%s node=%s %s\n",
+		time.Now().UTC().Format(time.RFC3339Nano), name, s.cfg.Name, detail)
+	s.enqueueEvent(model.Event{
+		Type:    model.EventStateSaved,
+		Sandbox: name,
+		Detail:  detail,
+	})
+	s.pruneSandboxStateArchives(name, key, maxStateSnapshots)
+	return key, nil
+}
+
+func (s *Server) runStateWatcher(saveCtx context.Context, name string, claim model.Claim, limitBytes int64, stopCh <-chan struct{}, doneCh chan<- struct{}) {
+	defer close(doneCh)
+	dir := s.stateDir(name)
+
+	var lastCommitted string
+	var lastLimitErrVal string
+	var lastTransientVal string
+	var lastInvalidErr string
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-saveCtx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		val, err := state.ReadCommitFile(dir)
+		if err != nil {
+			if errors.Is(err, state.ErrInvalidCommitFile) {
+				msg := err.Error()
+				if msg != lastInvalidErr {
+					lastInvalidErr = msg
+					fmt.Fprintf(os.Stderr, "%s rejected invalid .commit sandbox=%s err=%s\n",
+						time.Now().UTC().Format(time.RFC3339Nano), name, msg)
+					s.enqueueEvent(model.Event{
+						Type:    model.EventStateSaveFailed,
+						Sandbox: name,
+						Detail:  fmt.Sprintf("rev=%d err=%s", claim.Revision, msg),
+					})
+				}
+			}
+			continue
+		}
+		lastInvalidErr = ""
+		if val == "" || val == lastCommitted || val == lastLimitErrVal {
+			continue
+		}
+
+		_, err = s.saveSandboxState(saveCtx, name, claim, limitBytes, val)
+		if err == nil {
+			if werr := state.WriteCommittedFile(dir, val); werr == nil {
+				lastCommitted = val
+				lastTransientVal = ""
+			}
+			continue
+		}
+		if errors.Is(err, store.ErrClaimLost) || errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, state.ErrStateLimitExceeded) {
+			lastLimitErrVal = val
+			fmt.Fprintf(os.Stderr, "%s state save exceeded limit sandbox=%s commit=%s err=%v\n",
+				time.Now().UTC().Format(time.RFC3339Nano), name, val, err)
+			continue
+		}
+		if val != lastTransientVal {
+			lastTransientVal = val
+			fmt.Fprintf(os.Stderr, "%s state save error sandbox=%s commit=%s err=%v\n",
+				time.Now().UTC().Format(time.RFC3339Nano), name, val, err)
+		}
+		select {
+		case <-stopCh:
+			return
+		case <-saveCtx.Done():
+			return
+		case <-time.After(1 * time.Second):
+		}
+	}
+}
+
+func randomStateHex4() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

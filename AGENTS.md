@@ -1,0 +1,21 @@
+# Cela 2.0
+
+Kubernetes-free microVM agent sandbox platform on 1 or 3 Linux KVM nodes (`cmd/cela` runs `cela.service` on host net and `cela-sandbox.service` in `PrivateNetwork=yes` with BoxLite).
+
+## Engineering rules
+- Do not over-engineer. Keep code clean, simple, and easy for humans and coding agents to maintain.
+- Keep scope tight around the 4 primitives (`Sandbox`, `Grant`, `Secret`, `Event`). No extra daemons, Envoy, IdP/RBAC, or abstractions with only one implementation.
+- Match existing Go style. Comments explain *why*, not *what*.
+- Never delete or skip a failing test. Keep code and docs (`README.md`, `docs/poc.md`) in sync in the same change.
+- Never commit, print, or log secrets, keys, tokens, or `.env` files.
+
+## Key invariants
+- `CGO_ENABLED=0 go build ./cmd/cela` must stay pure Go with zero etcd or BoxLite dependencies.
+- Host/guest boundaries: use `os.OpenRoot` for `/state` files; never expose sandbox ports via `WithPort` on shared loopback; strip `Authorization` and `X-Cela-*` before proxying to sandboxes; enforce lease fencing (`isOwnedValid` / claim context).
+
+## Verify
+```bash
+go test -race ./internal/... ./cmd/cela
+go vet ./internal/... ./cmd/cela
+CGO_ENABLED=0 go build -o /dev/null ./cmd/cela
+```

@@ -1,0 +1,766 @@
+package store
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/gscode1/cela2/internal/model"
+	"go.etcd.io/etcd/client/pkg/v3/types"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
+)
+
+const (
+	prefixSandboxes     = "/sandboxes/"
+	prefixGrants        = "/grants/"
+	prefixSecrets       = "/secrets/"
+	prefixClaims        = "/claims/"
+	prefixNodes         = "/nodes/"
+	prefixEvents        = "/events/"
+	prefixInboundTokens = "/inbound-tokens/"
+	keyS3Config         = "/config/s3"
+	maxEvents           = 2000
+)
+
+type Config struct {
+	Name             string
+	DataDir          string
+	ClientSocketPath string
+	PeerURLs         []string // defaults to unix://<DataDir>/etcd-peer.sock
+	InitialCluster   string   // defaults to single-node Name=PeerURLs[0]
+	PeerCAFile       string
+	PeerCertFile     string
+	PeerKeyFile      string
+	SecretsKeyFile   string
+	StartupTimeout   time.Duration
+}
+
+type Store struct {
+	etcd     *embed.Etcd
+	client   *clientv3.Client
+	sealer   *Sealer
+	eventSeq atomic.Uint64
+}
+
+func Open(cfg Config) (*Store, error) {
+	if cfg.DataDir == "" {
+		return nil, errors.New("store: DataDir is required")
+	}
+	if cfg.ClientSocketPath == "" {
+		return nil, errors.New("store: ClientSocketPath is required")
+	}
+	if cfg.Name == "" {
+		cfg.Name = "cela-1"
+	}
+	if cfg.StartupTimeout == 0 {
+		if cfg.InitialCluster != "" {
+			cfg.StartupTimeout = 60 * time.Second
+		} else {
+			cfg.StartupTimeout = 30 * time.Second
+		}
+	}
+	var sealer *Sealer
+	if cfg.SecretsKeyFile != "" {
+		key, err := LoadOrCreateSecretsKey(cfg.SecretsKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load secrets key: %w", err)
+		}
+		sealer, err = NewSealer(key)
+		if err != nil {
+			return nil, fmt.Errorf("init secrets sealer: %w", err)
+		}
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.ClientSocketPath), 0o755); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(cfg.ClientSocketPath)
+
+	peerURLs := cfg.PeerURLs
+	if len(peerURLs) == 0 {
+		addr, err := freeLoopbackAddr()
+		if err != nil {
+			return nil, fmt.Errorf("pick peer port: %w", err)
+		}
+		peerURLs = []string{"http://" + addr}
+	}
+
+	ec := embed.NewConfig()
+	ec.Name = cfg.Name
+	ec.Dir = filepath.Join(cfg.DataDir, "etcd")
+	ec.LogLevel = "warn"
+	ec.Logger = "zap"
+	ec.QuotaBackendBytes = 256 * 1024 * 1024 // 256 MiB
+	ec.AutoCompactionMode = "periodic"
+	ec.AutoCompactionRetention = "1h"
+
+	clientURL, err := url.Parse("unix://" + cfg.ClientSocketPath)
+	if err != nil {
+		return nil, err
+	}
+	// etcd v3.6 listens on unix:// (0600) and never binds AdvertiseClientUrls;
+	// setting an unroutable placeholder satisfies checkHostURLs without opening TCP.
+	advClientURL, _ := url.Parse("http://127.0.0.1:1")
+	ec.ListenClientUrls = []url.URL{*clientURL}
+	ec.AdvertiseClientUrls = []url.URL{*advClientURL}
+
+	parsedPeers, err := types.NewURLs(peerURLs)
+	if err != nil {
+		return nil, fmt.Errorf("parse peer URLs: %w", err)
+	}
+	ec.ListenPeerUrls = parsedPeers
+	ec.AdvertisePeerUrls = parsedPeers
+	if cfg.InitialCluster != "" {
+		ec.InitialCluster = cfg.InitialCluster
+	} else {
+		ec.InitialCluster = fmt.Sprintf("%s=%s", cfg.Name, peerURLs[0])
+	}
+	ec.ClusterState = embed.ClusterStateFlagNew
+	if cfg.PeerCertFile != "" && cfg.PeerKeyFile != "" {
+		ec.PeerTLSInfo.CertFile = cfg.PeerCertFile
+		ec.PeerTLSInfo.KeyFile = cfg.PeerKeyFile
+		ec.PeerTLSInfo.TrustedCAFile = cfg.PeerCAFile
+		ec.PeerTLSInfo.ClientCertAuth = cfg.PeerCAFile != ""
+	}
+
+	e, err := embed.StartEtcd(ec)
+	if err != nil {
+		return nil, fmt.Errorf("start embedded etcd: %w", err)
+	}
+
+	select {
+	case <-e.Server.ReadyNotify():
+	case <-time.After(cfg.StartupTimeout):
+		e.Close()
+		return nil, errors.New("embedded etcd startup timed out")
+	}
+
+	if err := os.Chmod(cfg.ClientSocketPath, 0o600); err != nil {
+		e.Close()
+		return nil, err
+	}
+
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"unix://" + cfg.ClientSocketPath},
+		DialTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		e.Close()
+		return nil, fmt.Errorf("connect embedded etcd: %w", err)
+	}
+
+	return &Store{etcd: e, client: cli, sealer: sealer}, nil
+}
+
+func (s *Store) Close() error {
+	var err error
+	if s.client != nil {
+		err = s.client.Close()
+	}
+	if s.etcd != nil {
+		s.etcd.Close()
+	}
+	return err
+}
+
+func (s *Store) Client() *clientv3.Client { return s.client }
+
+func (s *Store) PutSandbox(ctx context.Context, sb model.Sandbox) error {
+	raw, err := json.Marshal(sb)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.Put(ctx, prefixSandboxes+sb.Name, string(raw))
+	return err
+}
+
+func (s *Store) GetSandbox(ctx context.Context, name string) (model.Sandbox, error) {
+	resp, err := s.client.Get(ctx, prefixSandboxes+name)
+	if err != nil {
+		return model.Sandbox{}, err
+	}
+	if len(resp.Kvs) == 0 {
+		return model.Sandbox{}, model.ErrNotFound
+	}
+	var sb model.Sandbox
+	if err := json.Unmarshal(resp.Kvs[0].Value, &sb); err != nil {
+		return model.Sandbox{}, err
+	}
+	return sb, nil
+}
+
+func (s *Store) ListSandboxes(ctx context.Context) ([]model.Sandbox, error) {
+	resp, err := s.client.Get(ctx, prefixSandboxes, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Sandbox, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		var sb model.Sandbox
+		if err := json.Unmarshal(kv.Value, &sb); err != nil {
+			return nil, err
+		}
+		out = append(out, sb)
+	}
+	return out, nil
+}
+
+// ApplySandbox saves the sandbox using ModRevision CAS so concurrent LatestStateKey
+// saves are never rolled back. It replaces only YAML-managed grants, validates every
+// secret binding, and bumps Generation only when execution spec fields change.
+func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants []model.Grant) (model.Sandbox, error) {
+	for _, g := range yamlGrants {
+		if err := s.validateGrantSecret(ctx, g); err != nil {
+			return model.Sandbox{}, err
+		}
+	}
+	sbKey := prefixSandboxes + sb.Name
+	base := sb
+	for range 3 {
+		sb = base
+		var expectedModRev int64
+		getResp, err := s.client.Get(ctx, sbKey)
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+		if len(getResp.Kvs) > 0 {
+			kv := getResp.Kvs[0]
+			expectedModRev = kv.ModRevision
+			var existing model.Sandbox
+			if err := json.Unmarshal(kv.Value, &existing); err != nil {
+				return model.Sandbox{}, err
+			}
+			sb.CreatedAt = existing.CreatedAt
+			sb.Node = existing.Node
+			sb.BoxID = existing.BoxID
+			sb.Status = existing.Status
+			sb.ExitCode = existing.ExitCode
+			sb.LatestStateKey = existing.LatestStateKey
+			sb.Generation = existing.Generation
+			sb.CrashCount = existing.CrashCount
+			sb.RestartAfter = existing.RestartAfter
+			if sandboxSpecChanged(existing, sb) {
+				sb.Generation++
+				sb.CrashCount = 0
+				sb.RestartAfter = time.Time{}
+				if existing.DesiredState == model.DesiredFinished {
+					sb.Status = model.StatusPending
+					sb.ExitCode = nil
+					sb.Error = ""
+				}
+			}
+		} else if sb.Generation == 0 {
+			sb.Generation = 1
+		}
+		sb.UpdatedAt = time.Now().UTC()
+
+		existingGrants, err := s.ListGrantsForSandbox(ctx, sb.Name)
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+
+		sbRaw, err := json.Marshal(sb)
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+		ops := []clientv3.Op{clientv3.OpPut(sbKey, string(sbRaw))}
+
+		desiredIDs := make(map[string]struct{}, len(yamlGrants))
+		for _, g := range yamlGrants {
+			desiredIDs[g.ID] = struct{}{}
+			raw, err := json.Marshal(g)
+			if err != nil {
+				return model.Sandbox{}, err
+			}
+			ops = append(ops, clientv3.OpPut(grantKey(sb.Name, g.ID), string(raw)))
+		}
+		for _, eg := range existingGrants {
+			if eg.ManagedByYAML {
+				if _, keep := desiredIDs[eg.ID]; !keep {
+					ops = append(ops, clientv3.OpDelete(grantKey(sb.Name, eg.ID)))
+				}
+			}
+		}
+		txnResp, err := s.client.Txn(ctx).
+			If(clientv3.Compare(clientv3.ModRevision(sbKey), "=", expectedModRev)).
+			Then(ops...).
+			Commit()
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+		if txnResp.Succeeded {
+			return sb, nil
+		}
+	}
+	return model.Sandbox{}, errors.New("concurrent sandbox apply conflict")
+}
+
+func sandboxSpecChanged(prev, next model.Sandbox) bool {
+	return prev.Image != next.Image ||
+		prev.CPU != next.CPU ||
+		prev.MemoryMiB != next.MemoryMiB ||
+		prev.StateLimitBytes != next.StateLimitBytes ||
+		prev.Port != next.Port ||
+		!slices.Equal(prev.Cmd, next.Cmd) ||
+		!maps.Equal(prev.Env, next.Env)
+}
+
+// DeleteSandbox transactionally removes the sandbox, its grants, its claim, and its
+// inbound token, then revokes the claim's lease so the old owner stops renewing immediately.
+func (s *Store) DeleteSandbox(ctx context.Context, name string) error {
+	var leaseID int64
+	if claim, err := s.GetClaim(ctx, name); err == nil {
+		leaseID = claim.LeaseID
+	}
+	_, err := s.client.Txn(ctx).Then(
+		clientv3.OpDelete(prefixSandboxes+name),
+		clientv3.OpDelete(prefixGrants+name+"/", clientv3.WithPrefix()),
+		clientv3.OpDelete(prefixClaims+name),
+		clientv3.OpDelete(prefixInboundTokens+name),
+	).Commit()
+	if leaseID != 0 {
+		s.revokeBestEffort(clientv3.LeaseID(leaseID))
+	}
+	return err
+}
+
+func (s *Store) validateGrantSecret(ctx context.Context, g model.Grant) error {
+	if g.Secret == "" {
+		return nil
+	}
+	sec, err := s.GetSecret(ctx, g.Secret)
+	if err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			return fmt.Errorf("%w: %s", model.ErrSecretNotFound, g.Secret)
+		}
+		return err
+	}
+	if !strings.EqualFold(model.NormalizeHost(sec.Host), model.NormalizeHost(g.Host)) {
+		return fmt.Errorf("%w: secret %q is bound to %q, not %q", model.ErrSecretHostMismatch, sec.Name, sec.Host, g.Host)
+	}
+	return nil
+}
+
+func (s *Store) PutGrant(ctx context.Context, g model.Grant) error {
+	g.Host = model.NormalizeHost(g.Host)
+	if err := model.ValidateHostForGrant(g.Host, g.AllowPrivate); err != nil {
+		return err
+	}
+	if g.Port == 0 {
+		g.Port = 443
+	}
+	if g.Port < 1 || g.Port > 65535 {
+		return fmt.Errorf("invalid port %d", g.Port)
+	}
+	if g.ID == "" {
+		g.ID = model.GrantID(g.Host, g.Port)
+	}
+	if g.CreatedAt.IsZero() {
+		g.CreatedAt = time.Now().UTC()
+	}
+	if err := s.validateGrantSecret(ctx, g); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(g)
+	if err != nil {
+		return err
+	}
+	if g.Secret != "" {
+		// Guard against concurrent deletion of the secret.
+		resp, err := s.client.Txn(ctx).
+			If(clientv3.Compare(clientv3.CreateRevision(prefixSecrets+g.Secret), ">", 0)).
+			Then(clientv3.OpPut(grantKey(g.Sandbox, g.ID), string(raw))).
+			Commit()
+		if err != nil {
+			return err
+		}
+		if !resp.Succeeded {
+			return fmt.Errorf("%w: %s", model.ErrSecretNotFound, g.Secret)
+		}
+		return nil
+	}
+	_, err = s.client.Put(ctx, grantKey(g.Sandbox, g.ID), string(raw))
+	return err
+}
+
+func (s *Store) DeleteGrant(ctx context.Context, sandbox, host string, port int) (bool, error) {
+	if port == 0 {
+		port = 443
+	}
+	id := model.GrantID(host, port)
+	resp, err := s.client.Delete(ctx, grantKey(sandbox, id))
+	if err != nil {
+		return false, err
+	}
+	return resp.Deleted > 0, nil
+}
+
+func (s *Store) ListGrantsForSandbox(ctx context.Context, sandbox string) ([]model.Grant, error) {
+	return s.listGrantsPrefix(ctx, prefixGrants+sandbox+"/")
+}
+
+func (s *Store) ListGrants(ctx context.Context) ([]model.Grant, error) {
+	return s.listGrantsPrefix(ctx, prefixGrants)
+}
+
+func (s *Store) listGrantsPrefix(ctx context.Context, prefix string) ([]model.Grant, error) {
+	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Grant, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		var g model.Grant
+		if err := json.Unmarshal(kv.Value, &g); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+func (s *Store) PutSecret(ctx context.Context, sec model.Secret) error {
+	if err := model.ValidateName(sec.Name); err != nil {
+		return fmt.Errorf("secret name: %w", err)
+	}
+	sec.Host = model.NormalizeHost(sec.Host)
+	if err := model.ValidateHost(sec.Host); err != nil {
+		return fmt.Errorf("secret host: %w", err)
+	}
+	sec.Header = strings.TrimSpace(sec.Header)
+	if sec.Header == "" || strings.ContainsAny(sec.Header, "\r\n:") {
+		return fmt.Errorf("invalid header name %q", sec.Header)
+	}
+	if sec.Value == "" || strings.ContainsAny(sec.Value, "\r\n") {
+		return errors.New("secret value must be non-empty and single-line")
+	}
+	sec.UpdatedAt = time.Now().UTC()
+	raw, err := json.Marshal(sec)
+	if err != nil {
+		return err
+	}
+	key := prefixSecrets + sec.Name
+	if s.sealer != nil {
+		raw, err = s.sealer.Seal(key, raw)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = s.client.Put(ctx, key, string(raw))
+	return err
+}
+
+func (s *Store) GetSecret(ctx context.Context, name string) (model.Secret, error) {
+	key := prefixSecrets + name
+	resp, err := s.client.Get(ctx, key)
+	if err != nil {
+		return model.Secret{}, err
+	}
+	if len(resp.Kvs) == 0 {
+		return model.Secret{}, model.ErrNotFound
+	}
+	raw := resp.Kvs[0].Value
+	if s.sealer != nil {
+		raw, err = s.sealer.Open(key, raw)
+		if err != nil {
+			return model.Secret{}, err
+		}
+	}
+	var sec model.Secret
+	if err := json.Unmarshal(raw, &sec); err != nil {
+		return model.Secret{}, err
+	}
+	return sec, nil
+}
+
+func (s *Store) ListSecrets(ctx context.Context) ([]model.Secret, error) {
+	resp, err := s.client.Get(ctx, prefixSecrets, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Secret, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		raw := kv.Value
+		if s.sealer != nil {
+			raw, err = s.sealer.Open(string(kv.Key), raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var sec model.Secret
+		if err := json.Unmarshal(raw, &sec); err != nil {
+			return nil, err
+		}
+		out = append(out, sec)
+	}
+	return out, nil
+}
+
+// DeleteSecret refuses to delete a secret that any grant still references.
+func (s *Store) DeleteSecret(ctx context.Context, name string) (bool, error) {
+	if err := model.ValidateName(name); err != nil {
+		return false, fmt.Errorf("secret name: %w", err)
+	}
+	grants, err := s.ListGrants(ctx)
+	if err != nil {
+		return false, err
+	}
+	var usedBy []string
+	for _, g := range grants {
+		if g.Secret == name {
+			usedBy = append(usedBy, g.Sandbox)
+		}
+	}
+	if len(usedBy) > 0 {
+		slices.Sort(usedBy)
+		usedBy = slices.Compact(usedBy)
+		return false, fmt.Errorf("%w (used by %s)", model.ErrSecretInUse, strings.Join(usedBy, ", "))
+	}
+	resp, err := s.client.Delete(ctx, prefixSecrets+name)
+	if err != nil {
+		return false, err
+	}
+	return resp.Deleted > 0, nil
+}
+
+// PutInboundTokenHash stores the hex SHA-256 of a sandbox's inbound token,
+// replacing any previous one. The token itself is never stored.
+func (s *Store) PutInboundTokenHash(ctx context.Context, sandbox, hashHex string) error {
+	if err := model.ValidateName(sandbox); err != nil {
+		return fmt.Errorf("sandbox: %w", err)
+	}
+	if _, err := decodeTokenHash(hashHex); err != nil {
+		return err
+	}
+	// Guard against concurrent deletion of the sandbox, which would orphan the token.
+	resp, err := s.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(prefixSandboxes+sandbox), ">", 0)).
+		Then(clientv3.OpPut(prefixInboundTokens+sandbox, strings.ToLower(hashHex))).
+		Commit()
+	if err != nil {
+		return err
+	}
+	if !resp.Succeeded {
+		return model.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteInboundToken(ctx context.Context, sandbox string) (bool, error) {
+	if err := model.ValidateName(sandbox); err != nil {
+		return false, fmt.Errorf("sandbox: %w", err)
+	}
+	resp, err := s.client.Delete(ctx, prefixInboundTokens+sandbox)
+	if err != nil {
+		return false, err
+	}
+	return resp.Deleted > 0, nil
+}
+
+// ListInboundTokenHashes returns the inbound token hashes keyed by sandbox name.
+func (s *Store) ListInboundTokenHashes(ctx context.Context) (map[string][32]byte, error) {
+	resp, err := s.client.Get(ctx, prefixInboundTokens, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][32]byte, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		sandbox := strings.TrimPrefix(string(kv.Key), prefixInboundTokens)
+		hash, err := decodeTokenHash(string(kv.Value))
+		if err != nil {
+			return nil, fmt.Errorf("sandbox %q: %w", sandbox, err)
+		}
+		out[sandbox] = hash
+	}
+	return out, nil
+}
+
+func decodeTokenHash(hashHex string) ([32]byte, error) {
+	raw, err := hex.DecodeString(hashHex)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, errors.New("inbound token hash must be 64 hex characters")
+	}
+	return [32]byte(raw), nil
+}
+
+func (s *Store) AppendEvent(ctx context.Context, ev model.Event) error {
+	if ev.Time.IsZero() {
+		ev.Time = time.Now().UTC()
+	}
+	seq := s.eventSeq.Add(1)
+	if ev.ID == "" {
+		ev.ID = fmt.Sprintf("%020d-%06d", ev.Time.UnixNano(), seq%1000000)
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	if _, err := s.client.Put(ctx, prefixEvents+ev.ID, string(raw)); err != nil {
+		return err
+	}
+	// Best-effort pruning to bound etcd size.
+	if seq%50 == 0 {
+		s.pruneEvents(ctx)
+	}
+	return nil
+}
+
+func (s *Store) pruneEvents(ctx context.Context) {
+	resp, err := s.client.Get(ctx, prefixEvents, clientv3.WithPrefix(), clientv3.WithKeysOnly())
+	if err != nil || len(resp.Kvs) <= maxEvents {
+		return
+	}
+	cutoff := len(resp.Kvs) - maxEvents
+	for i := 0; i < cutoff; i++ {
+		_, _ = s.client.Delete(ctx, string(resp.Kvs[i].Key))
+	}
+}
+
+func (s *Store) ListEvents(ctx context.Context, limit int) ([]model.Event, error) {
+	resp, err := s.client.Get(ctx, prefixEvents, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	kvs := resp.Kvs
+	if limit > 0 && len(kvs) > limit {
+		kvs = kvs[len(kvs)-limit:]
+	}
+	out := make([]model.Event, 0, len(kvs))
+	for _, kv := range kvs {
+		var ev model.Event
+		if err := json.Unmarshal(kv.Value, &ev); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+func (s *Store) WatchPrefix(ctx context.Context, prefix string) clientv3.WatchChan {
+	return s.client.Watch(ctx, prefix, clientv3.WithPrefix())
+}
+
+func (s *Store) PutNode(ctx context.Context, rec model.NodeRecord) error {
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.Put(ctx, prefixNodes+rec.Name, string(raw))
+	return err
+}
+
+func (s *Store) GetNode(ctx context.Context, name string) (model.NodeRecord, error) {
+	resp, err := s.client.Get(ctx, prefixNodes+name)
+	if err != nil {
+		return model.NodeRecord{}, err
+	}
+	if len(resp.Kvs) == 0 {
+		return model.NodeRecord{}, model.ErrNotFound
+	}
+	var rec model.NodeRecord
+	if err := json.Unmarshal(resp.Kvs[0].Value, &rec); err != nil {
+		return model.NodeRecord{}, err
+	}
+	return rec, nil
+}
+
+func (s *Store) ListNodes(ctx context.Context) ([]model.NodeRecord, error) {
+	resp, err := s.client.Get(ctx, prefixNodes, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.NodeRecord, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		var rec model.NodeRecord
+		if err := json.Unmarshal(kv.Value, &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+func (s *Store) PutS3Config(ctx context.Context, cfg model.S3Config) error {
+	cfg.Endpoint = strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("s3 endpoint must be an http:// or https:// URL")
+	}
+	cfg.Bucket = strings.TrimSpace(cfg.Bucket)
+	if cfg.Bucket == "" {
+		return errors.New("s3 bucket is required")
+	}
+	cfg.Region = strings.TrimSpace(cfg.Region)
+	if cfg.Region == "" {
+		cfg.Region = "us-east-1"
+	}
+	if strings.TrimSpace(cfg.AccessKey) == "" || strings.TrimSpace(cfg.SecretKey) == "" {
+		return errors.New("s3 access_key and secret_key are required")
+	}
+	cfg.UpdatedAt = time.Now().UTC()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if s.sealer != nil {
+		raw, err = s.sealer.Seal(keyS3Config, raw)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = s.client.Put(ctx, keyS3Config, string(raw))
+	return err
+}
+
+func (s *Store) GetS3Config(ctx context.Context) (model.S3Config, error) {
+	resp, err := s.client.Get(ctx, keyS3Config)
+	if err != nil {
+		return model.S3Config{}, err
+	}
+	if len(resp.Kvs) == 0 {
+		return model.S3Config{}, model.ErrNotFound
+	}
+	raw := resp.Kvs[0].Value
+	if s.sealer != nil {
+		raw, err = s.sealer.Open(keyS3Config, raw)
+		if err != nil {
+			return model.S3Config{}, err
+		}
+	}
+	var cfg model.S3Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return model.S3Config{}, err
+	}
+	return cfg, nil
+}
+
+func grantKey(sandbox, id string) string {
+	return prefixGrants + sandbox + "/" + id
+}
+
+func freeLoopbackAddr() (string, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr, nil
+}

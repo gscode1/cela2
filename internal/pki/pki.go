@@ -1,0 +1,358 @@
+package pki
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Bundle struct {
+	Dir        string
+	CACert     *x509.Certificate
+	CAKey      *ecdsa.PrivateKey
+	CACertPEM  []byte
+	ServerCert tls.Certificate
+	AdminKey   string
+}
+
+// EnsurePKI loads or generates the CA, server TLS cert, and admin API key under dir.
+func EnsurePKI(dir string, hostSANs []string) (*Bundle, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	caCertPath := filepath.Join(dir, "ca.crt")
+	caKeyPath := filepath.Join(dir, "ca.key")
+	srvCertPath := filepath.Join(dir, "server.crt")
+	srvKeyPath := filepath.Join(dir, "server.key")
+	adminKeyPath := filepath.Join(dir, "admin.key")
+
+	caCert, caKey, caCertPEM, err := loadOrCreateCA(caCertPath, caKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("CA: %w", err)
+	}
+	srvTLSCert, err := loadOrCreateServerCert(srvCertPath, srvKeyPath, caCert, caKey, hostSANs)
+	if err != nil {
+		return nil, fmt.Errorf("server cert: %w", err)
+	}
+	adminKey, err := loadOrCreateAdminKey(adminKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("admin key: %w", err)
+	}
+	return &Bundle{
+		Dir:        dir,
+		CACert:     caCert,
+		CAKey:      caKey,
+		CACertPEM:  caCertPEM,
+		ServerCert: srvTLSCert,
+		AdminKey:   adminKey,
+	}, nil
+}
+
+// GenerateCA creates a new root CA certificate and key pair in memory.
+func GenerateCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "Cela 2.0 Root CA"},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return cert, key, certPEM, keyPEM, nil
+}
+
+// IssueNodeCert signs a dual-purpose server/client cert for a cluster node.
+func IssueNodeCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName string, hostSANs []string) (certPEM, keyPEM []byte, err error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, nil, err
+	}
+	cn := strings.TrimSpace(nodeName)
+	if cn == "" {
+		cn = "cela-server"
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    now.Add(-5 * time.Minute),
+		NotAfter:     now.Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		DNSNames:     []string{"localhost"},
+	}
+	if nodeName != "" && nodeName != "localhost" && net.ParseIP(nodeName) == nil {
+		tmpl.DNSNames = append(tmpl.DNSNames, nodeName)
+	}
+	for _, s := range hostSANs {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+		} else if s != nodeName && s != "localhost" {
+			tmpl.DNSNames = append(tmpl.DNSNames, s)
+		}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM, nil
+}
+
+// GenerateAdminKey creates a random hex bearer token for the CLI and inter-node calls.
+func GenerateAdminKey() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func loadOrCreateCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
+	if certPEM, err := os.ReadFile(certPath); err == nil {
+		keyPEM, err := os.ReadFile(keyPath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		cert, err := parseCertPEM(certPEM)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		key, err := parseECKeyPEM(keyPEM)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return cert, key, certPEM, nil
+	}
+
+	cert, key, certPEM, keyPEM, err := GenerateCA()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		return nil, nil, nil, err
+	}
+	return cert, key, certPEM, nil
+}
+
+func loadOrCreateServerCert(certPath, keyPath string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, hostSANs []string) (tls.Certificate, error) {
+	if certPEM, err := os.ReadFile(certPath); err == nil {
+		if keyPEM, err := os.ReadFile(keyPath); err == nil {
+			if cert, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
+				return cert, nil
+			}
+		}
+	}
+	certPEM, keyPEM, err := IssueNodeCert(caCert, caKey, "cela-server", hostSANs)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		return tls.Certificate{}, err
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+func loadOrCreateAdminKey(path string) (string, error) {
+	if data, err := os.ReadFile(path); err == nil {
+		if k := strings.TrimSpace(string(data)); k != "" {
+			return k, nil
+		}
+	}
+	k, err := GenerateAdminKey()
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, []byte(k+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return k, nil
+}
+
+// BuildSandboxCertDir writes cela-ca.pem (for NODE_EXTRA_CA_CERTS) and a merged
+// ca-bundle.pem (system roots + Cela CA, for SSL_CERT_FILE/REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE).
+// extraCAPEM may be nil; when set (e.g. test upstream CA), it is appended too.
+func BuildSandboxCertDir(caCertPEM, extraCAPEM []byte, outDir string) (caPath, bundlePath string, err error) {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", "", err
+	}
+	sysRoots, err := findSystemCABundle()
+	if err != nil {
+		return "", "", err
+	}
+	var extraBuf strings.Builder
+	extraBuf.Write(caCertPEM)
+	if len(extraCAPEM) > 0 {
+		extraBuf.WriteByte('\n')
+		extraBuf.Write(extraCAPEM)
+	}
+	caPath = filepath.Join(outDir, "cela-ca.pem")
+	if err := os.WriteFile(caPath, []byte(extraBuf.String()), 0o644); err != nil {
+		return "", "", err
+	}
+	var merged strings.Builder
+	merged.Write(sysRoots)
+	merged.WriteByte('\n')
+	merged.WriteString(extraBuf.String())
+	bundlePath = filepath.Join(outDir, "ca-bundle.pem")
+	if err := os.WriteFile(bundlePath, []byte(merged.String()), 0o644); err != nil {
+		return "", "", err
+	}
+	return caPath, bundlePath, nil
+}
+
+func findSystemCABundle() ([]byte, error) {
+	candidates := []string{
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/ssl/cert.pem",
+	}
+	for _, p := range candidates {
+		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+			return data, nil
+		}
+	}
+	return nil, errors.New("no system CA bundle found on host")
+}
+
+// CertMinter mints and caches per-host TLS leaf certificates signed by Cela's CA.
+type CertMinter struct {
+	caCert *x509.Certificate
+	caKey  *ecdsa.PrivateKey
+	mu     sync.Mutex
+	cache  map[string]*cachedCert
+}
+
+type cachedCert struct {
+	cert    *tls.Certificate
+	expires time.Time
+}
+
+func NewCertMinter(caCert *x509.Certificate, caKey *ecdsa.PrivateKey) *CertMinter {
+	return &CertMinter{
+		caCert: caCert,
+		caKey:  caKey,
+		cache:  make(map[string]*cachedCert),
+	}
+}
+
+func (m *CertMinter) CertFor(host string) (*tls.Certificate, error) {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	now := time.Now().UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, ok := m.cache[h]; ok && c.expires.Sub(now) > time.Hour {
+		return c.cert, nil
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, err
+	}
+	exp := now.Add(24 * time.Hour)
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: h},
+		NotBefore:    now.Add(-5 * time.Minute),
+		NotAfter:     exp,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{h}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, m.caCert, &key.PublicKey, m.caKey)
+	if err != nil {
+		return nil, err
+	}
+	cert := &tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}
+	m.cache[h] = &cachedCert{cert: cert, expires: exp}
+	return cert, nil
+}
+
+func randomSerial() (*big.Int, error) {
+	return rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+}
+
+func parseCertPEM(data []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("invalid PEM certificate")
+	}
+	return x509.ParseCertificate(block.Bytes)
+}
+
+func parseECKeyPEM(data []byte) (*ecdsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("invalid PEM private key")
+	}
+	return x509.ParseECPrivateKey(block.Bytes)
+}
