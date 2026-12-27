@@ -14,10 +14,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gscode1/cela2/internal/runtime"
 )
+
+const halfCloseTimeout = 30 * time.Second
 
 type Config struct {
 	ControlSocket string // e.g. /run/cela/sandboxd.sock
@@ -52,23 +55,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("listen bridge %s: %w", cfg.BridgeAddr, err)
 	}
 	defer bridgeLn.Close()
-	go func() {
-		for {
-			c, err := bridgeLn.Accept()
-			if err != nil {
-				return
-			}
-			go func(client net.Conn) {
-				defer client.Close()
-				up, err := net.DialTimeout("unix", cfg.ProxySocket, 5*time.Second)
-				if err != nil {
-					return
-				}
-				defer up.Close()
-				relay(client, up)
-			}(c)
-		}
-	}()
+	go serveBridge(bridgeLn, cfg.ProxySocket)
 
 	_ = os.Remove(cfg.ControlSocket)
 	ctlLn, err := net.Listen("unix", cfg.ControlSocket)
@@ -115,11 +102,16 @@ func Run(ctx context.Context, cfg Config) error {
 		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("GET /v1/logs/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if _, ok := rt.Status(name); !ok {
+			http.Error(w, fmt.Sprintf("sandbox %q not found", name), http.StatusNotFound)
+			return
+		}
 		follow := r.URL.Query().Get("follow") == "1"
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		fw := &flushWriter{w: w}
-		_ = rt.Logs(r.Context(), r.PathValue("name"), follow, fw)
+		_ = rt.Logs(r.Context(), name, follow, fw)
 	})
 	mux.HandleFunc("CONNECT /v1/dial/{name}", DialHandler(rt.Dial))
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
@@ -182,20 +174,66 @@ func verifyLoopbackOnly() error {
 	return nil
 }
 
-func relay(a, b net.Conn) {
+// serveBridge relays each connection to the proxy socket until ln is closed. Every
+// sandbox's egress depends on it, so it must survive errors such as EMFILE.
+func serveBridge(ln net.Listener, proxySocket string) {
+	failing := false
+	for {
+		client, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			if !failing {
+				failing = true
+				fmt.Fprintf(os.Stderr, "sandboxd: warn: bridge accept (will retry): %v\n", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		failing = false
+		go func() {
+			defer client.Close()
+			up, err := net.DialTimeout("unix", proxySocket, 5*time.Second)
+			if err != nil {
+				return
+			}
+			defer up.Close()
+			relay(client, up, halfCloseTimeout)
+		}()
+	}
+}
+
+// relay copies both ways until each side is done. After one side ends, the other may go
+// on while bytes flow but is cut off once idle for idleTimeout, so abandoned connections
+// do not linger forever.
+func relay(a, b net.Conn, idleTimeout time.Duration) {
+	var halfClosed atomic.Bool
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(b, a)
-		closeWrite(b)
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(a, b)
-		closeWrite(a)
-	}()
+	copyHalf := func(dst, src net.Conn) {
+		_, _ = io.Copy(dst, &halfCloseReader{Conn: src, halfClosed: &halfClosed, idleTimeout: idleTimeout})
+		closeWrite(dst)
+		halfClosed.Store(true)
+		// The other direction may already be blocked in a read without a deadline.
+		_ = dst.SetReadDeadline(time.Now().Add(idleTimeout))
+	}
+	wg.Go(func() { copyHalf(b, a) })
+	wg.Go(func() { copyHalf(a, b) })
 	wg.Wait()
+}
+
+// halfCloseReader renews the read deadline before each read once the other direction ended.
+type halfCloseReader struct {
+	net.Conn
+	halfClosed  *atomic.Bool
+	idleTimeout time.Duration
+}
+
+func (r *halfCloseReader) Read(p []byte) (int, error) {
+	if r.halfClosed.Load() {
+		_ = r.SetReadDeadline(time.Now().Add(r.idleTimeout))
+	}
+	return r.Conn.Read(p)
 }
 
 func closeWrite(c net.Conn) {

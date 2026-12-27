@@ -8,6 +8,7 @@ Kubernetes-free microVM agent sandbox platform on 1 or 3 Linux KVM nodes (`cmd/c
 - Match existing Go style. Comments explain *why*, not *what*.
 - Never delete or skip a failing test. Keep code and docs (`README.md`, `docs/poc.md`) in sync in the same change.
 - Never commit, print, or log secrets, keys, tokens, or `.env` files.
+- Develop features and parallel subagents in isolated git worktrees (branch from fresh `origin/main`; never commit directly to `main`).
 
 ## Key invariants
 - `CGO_ENABLED=0 go build ./cmd/cela` must stay pure Go with zero etcd or BoxLite dependencies.

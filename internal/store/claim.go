@@ -140,38 +140,29 @@ func (s *Store) VerifyClaim(ctx context.Context, sandbox string, rev int64) (boo
 	return len(resp.Kvs) > 0 && resp.Kvs[0].CreateRevision == rev, nil
 }
 
-// UpdateSandboxIfClaimed writes sb only if claimRev still owns the claim key
-// and the sandbox record has not been deleted.
-func (s *Store) UpdateSandboxIfClaimed(ctx context.Context, sb model.Sandbox, claimRev int64) (bool, error) {
-	raw, err := json.Marshal(sb)
-	if err != nil {
-		return false, err
-	}
-	resp, err := s.client.Txn(ctx).
-		If(
-			clientv3.Compare(clientv3.CreateRevision(prefixClaims+sb.Name), "=", claimRev),
-			clientv3.Compare(clientv3.CreateRevision(prefixSandboxes+sb.Name), ">", 0),
-		).
-		Then(clientv3.OpPut(prefixSandboxes+sb.Name, string(raw))).
-		Commit()
-	if err != nil {
-		return false, err
-	}
-	return resp.Succeeded, nil
+// UpdateSandboxStatusIfClaimed applies mutate to the current record, so newer specs and
+// LatestStateKey survive. Like the other *IfClaimed updates that take expectedGen, it
+// returns false without writing if the claim was lost, the sandbox was deleted, or its
+// Generation is no longer expectedGen (0 skips that check).
+func (s *Store) UpdateSandboxStatusIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, mutate func(*model.Sandbox)) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
+		mutate(sb)
+		sb.UpdatedAt = time.Now().UTC()
+	})
 }
 
 // UpdateSandboxStateIfClaimed updates only LatestStateKey and UpdatedAt while
 // guarding against both concurrent sandbox edits (ModRevision) and lost claims (CreateRevision).
 func (s *Store) UpdateSandboxStateIfClaimed(ctx context.Context, name, stateKey string, claimRev int64) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, 0, func(sb *model.Sandbox) {
 		sb.LatestStateKey = stateKey
 		sb.UpdatedAt = time.Now().UTC()
 	})
 }
 
 // FinishSandboxIfClaimed marks a sandbox finished while preserving LatestStateKey.
-func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID string, exitCode int, claimRev int64) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID string, exitCode int, claimRev, expectedGen int64) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		code := exitCode
 		sb.DesiredState = model.DesiredFinished
 		sb.Status = model.StatusFinished
@@ -184,8 +175,8 @@ func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID st
 }
 
 // RecordCrashIfClaimed increments CrashCount and sets a cluster-wide exponential backoff (max 60s).
-func (s *Store) RecordCrashIfClaimed(ctx context.Context, name string, claimRev int64, now time.Time) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+func (s *Store) RecordCrashIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, now time.Time) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		sb.CrashCount++
 		shift := min(sb.CrashCount-1, 5)
 		backoff := min(2*time.Second<<shift, 60*time.Second)
@@ -195,15 +186,15 @@ func (s *Store) RecordCrashIfClaimed(ctx context.Context, name string, claimRev 
 }
 
 // ResetCrashCountIfClaimed clears crash backoff after sustained healthy uptime.
-func (s *Store) ResetCrashCountIfClaimed(ctx context.Context, name string, claimRev int64) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, func(sb *model.Sandbox) {
+func (s *Store) ResetCrashCountIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64) (bool, error) {
+	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		sb.CrashCount = 0
 		sb.RestartAfter = time.Time{}
 		sb.UpdatedAt = time.Now().UTC()
 	})
 }
 
-func (s *Store) mutateSandboxIfClaimed(ctx context.Context, name string, claimRev int64, mutate func(*model.Sandbox)) (bool, error) {
+func (s *Store) mutateSandboxIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, mutate func(*model.Sandbox)) (bool, error) {
 	sbKey := prefixSandboxes + name
 	claimKey := prefixClaims + name
 	for range 3 {
@@ -218,6 +209,9 @@ func (s *Store) mutateSandboxIfClaimed(ctx context.Context, name string, claimRe
 		var sb model.Sandbox
 		if err := json.Unmarshal(kv.Value, &sb); err != nil {
 			return false, err
+		}
+		if expectedGen > 0 && sb.Generation != expectedGen {
+			return false, nil
 		}
 		mutate(&sb)
 		raw, err := json.Marshal(sb)

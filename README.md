@@ -1,4 +1,4 @@
-# Cela 2.0 (`v0.1.0-alpha`)
+# Cela 2.0 (`v0.1.0-alpha.1`)
 
 A Kubernetes-free microVM agent sandbox platform running on one Linux KVM machine, or across three equal ones, with embedded etcd, a live egress grant and secret-injection proxy, monotonic claim failover, and S3-backed `/state` saves.
 
@@ -14,13 +14,15 @@ cela init root@<vm-ip>     # or: cela init ubuntu@<vm-ip>  (auto-installs bwrap,
 cela demo
 ```
 
-`install.sh` downloads `v0.1.0-alpha` (override with `CELA_VERSION`), verifies `SHA256SUMS`, and installs to `~/.local/bin`, which must be on your `PATH`. Until releases are published, [build from source](#build-from-source) and pass `--binary` to `cela init`.
+`install.sh` downloads `v0.1.0-alpha.1` (override with `CELA_VERSION`), verifies `SHA256SUMS`, and installs to `~/.local/bin`, which must be on your `PATH`. Until releases are published, [build from source](#build-from-source) and pass `--binary` to `cela init`.
 
 To run your own agent without writing YAML:
 
 ```bash
 cela run my-agent --image python:3.13-alpine --grant api.anthropic.com=anthropic-key -- python3 -u /app/agent.py
 ```
+
+Applying a sandbox again (`cela run` or `cela apply`) restarts it only if its spec changed, but a finished sandbox always runs again. Unknown YAML fields are rejected.
 
 ### No VM? Try locally
 
@@ -78,8 +80,12 @@ cela demo
 
 - `cela init` downloads the node binary from the release. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64` for a local build. `--binary` is required until releases are published.
 - It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs and starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`).
+- The etcd peer port `:2380` listens on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback peer URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps it on loopback. Peers need a certificate from the cluster CA.
+- Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's.
+- Each node renews its own certificate on startup when it has 30 days or less left, so restart `cela.service` at least once in that window.
 - `secret set` and `s3 set` prompt without echoing so credentials stay out of shell history.
 - `cela secret list` shows each secret's name, host, header, and update time, never its value. `cela secret delete <name>` is refused with `409` while an active grant references the secret.
+- `cela grant remove` returns `404` if the grant does not exist.
 - Cela keeps the 5 newest `/state` snapshots per sandbox, in S3 or in local state on a single node. `cela delete` also removes the sandbox's stored snapshots.
 - Whole-record AES-256-GCM sealing encrypts `/secrets/*` and `/config/s3` JSON in etcd using `/etc/cela/secrets.key` (with the etcd key as AAD, so `Host`, `Header`, `Endpoint`, and credentials are all authenticated).
 - Private LAN destinations (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) are blocked by default; opt in per host with `allow_private: true` in YAML or `cela grant add <sb> <host> --allow-private`. Loopback (`127.0.0.0/8`, `::1`) and link-local/IMDS (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) remain always blocked.
@@ -125,6 +131,8 @@ Limits in this version:
 
 - `Authorization` and `X-Cela-*` request headers never reach the sandbox, so apps cannot use them for their own auth.
 - The API accepts only the `Authorization` header: no cookies and no `?token=`.
+- Cookies set by the app are limited to `/v1/sandboxes/<name>/http/`, so other sandboxes never receive them. `cela port-forward` maps them back to `/`.
+- Paths containing `//` are redirected to the cleaned path, so apps never see double slashes.
 - HTTP/1.1, SSE, and WebSockets work. gRPC does not.
 - No sandbox-to-sandbox (A2A) calls: sandbox tokens are for callers outside the cluster, and there are no grants between sandboxes.
 - No public ingress.
@@ -194,6 +202,8 @@ Additional failover checks from Steps 3–4:
 - Secrets and S3 credentials are sealed at rest in etcd with whole-record AES-256-GCM (`/etc/cela/secrets.key`), which protects etcd snapshots/WAL/backups if the key is stored separately. It does **not** protect against live root compromise of a node (the proxy must decrypt values in RAM to inject headers).
 - Inbound access is one admin key plus at most one token per sandbox. Tokens do not expire and do not identify who is calling.
 - Sandboxes on the same machine share `cela-sandbox`'s loopback and rely on per-sandbox random proxy tokens for identity.
+- Each sandbox can have at most 256 egress connections open at once.
+- `cela exec` returns at most 1 MiB each of stdout and stderr, and marks cut output.
 - The `state:` limit is checked at save time, not enforced as a live guest disk quota.
 - Two copies can overlap briefly in rare cases (such as a frozen VM waking up before its next check).
 - Work completed since the last `.commit` save is repeated on failover.

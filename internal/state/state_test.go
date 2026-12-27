@@ -16,7 +16,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gscode1/cela2/internal/model"
 )
@@ -229,8 +231,8 @@ func TestS3ClientSigV4AndOperations(t *testing.T) {
 	if _, err := cli.GetObject(ctx, "state/sb/rev-1.tar.gz", 4); !errors.Is(err, ErrStateLimitExceeded) {
 		t.Fatalf("expected ErrStateLimitExceeded, got %v", err)
 	}
-	if _, err := cli.GetObject(ctx, "state/sb/missing.tar.gz", 1024); err == nil {
-		t.Fatal("expected error for missing object")
+	if _, err := cli.GetObject(ctx, "state/sb/missing.tar.gz", 1024); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("expected ErrObjectNotFound, got %v", err)
 	}
 	if len(seenAuth) < 4 {
 		t.Fatalf("expected >=4 signed requests, got %d", len(seenAuth))
@@ -442,15 +444,281 @@ func TestPackDirRejectsExternalSymlink(t *testing.T) {
 	if err := os.Symlink(secretPath, filepath.Join(dir, "escape")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(dir, 1024*1024); err == nil {
-		t.Fatal("expected PackDir to reject external symlink")
+	if _, err := PackDir(dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState for external symlink, got %v", err)
 	}
 
 	_ = os.Remove(filepath.Join(dir, "escape"))
 	if err := os.Symlink("../outside/secret.txt", filepath.Join(dir, "escape-rel")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(dir, 1024*1024); err == nil {
-		t.Fatal("expected PackDir to reject escaping relative symlink")
+	if _, err := PackDir(dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState for escaping relative symlink, got %v", err)
+	}
+}
+
+func TestUnpackDirRejectsSymlinkChainEscape(t *testing.T) {
+	outer := t.TempDir()
+	parent := filepath.Join(outer, "a", "b")
+	dst := filepath.Join(parent, "state")
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	// Each link target is lexically inside the root, but following l first makes
+	// z resolve two levels above it.
+	for _, hdr := range []*tar.Header{
+		{Name: "s/1/2/3/l", Typeflag: tar.TypeSymlink, Linkname: "../../../..", Mode: 0o777},
+		{Name: "z", Typeflag: tar.TypeSymlink, Linkname: "s/1/2/3/l/../..", Mode: 0o777},
+		{Name: "z/victim/pwned", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644},
+	} {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tw.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := UnpackDir(buf.Bytes(), dst, 1024*1024); err == nil {
+		t.Fatal("expected symlink chain escape to be rejected")
+	}
+	var got []string
+	err := filepath.WalkDir(outer, func(p string, _ os.DirEntry, err error) error {
+		got = append(got, p)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{outer, filepath.Join(outer, "a"), parent}; !slices.Equal(got, want) {
+		t.Fatalf("paths after failed unpack = %v, want %v", got, want)
+	}
+}
+
+// returnsPromptly fails the test instead of hanging it when fn blocks on a FIFO.
+func returnsPromptly(t *testing.T, fn func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked on FIFO")
+		return nil
+	}
+}
+
+func TestFIFODoesNotBlock(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, ".commit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := returnsPromptly(t, func() error { _, err := ReadCommitFile(dir); return err }); !errors.Is(err, ErrInvalidCommitFile) {
+		t.Fatalf("expected ErrInvalidCommitFile, got %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := returnsPromptly(t, func() error { _, err := PackDir(dir, 1024*1024); return err }); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState, got %v", err)
+	}
+
+	// Open the FIFO directly, as happens when it is swapped in after the type check.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := returnsPromptly(t, func() error {
+		f, err := openNonblock(root, "fifo")
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}); err != nil {
+		t.Fatalf("openNonblock: %v", err)
+	}
+	if err := returnsPromptly(t, func() error { _, err := walkFS{root.FS(), root}.ReadDir("fifo"); return err }); err == nil {
+		t.Fatal("expected ReadDir on a FIFO to fail")
+	}
+}
+
+func TestS3EndpointPathPrefixIsSigned(t *testing.T) {
+	const wantPath = "/storage/v1/s3/cela-state/state/sb/rev-1.tar.gz"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sig, _ := strings.Cut(r.Header.Get("Authorization"), "Signature=")
+		if r.URL.Path != wantPath || sig != expectedS3Signature(r, "sk") {
+			t.Errorf("path %q (want %q) or signature mismatch", r.URL.Path, wantPath)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	cli, err := NewS3Client(model.S3Config{
+		Endpoint:  srv.URL + "/storage/v1/s3/",
+		Bucket:    "cela-state",
+		AccessKey: "ak",
+		SecretKey: "sk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cli.GetObject(context.Background(), "state/sb/rev-1.tar.gz", 1024); err != nil || string(got) != "ok" {
+		t.Fatalf("GetObject: got=%q err=%v", got, err)
+	}
+}
+
+func TestPackDirGrowingFile(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, make([]byte, 4<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer f.Close()
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			case <-time.After(100 * time.Microsecond):
+				if _, err := f.Write([]byte("line\n")); err != nil {
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	for range 5 {
+		archive, err := PackDir(dir, 64<<20)
+		if err != nil {
+			t.Fatalf("PackDir of a growing file: %v", err)
+		}
+		if err := UnpackDir(archive, filepath.Join(t.TempDir(), "out"), 64<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnpackRestoresExactModesAndOwner(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o022))
+
+	// PackDir records the modes and the owner.
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "shared"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(src, "shared"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := PackDir(src, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := tar.NewReader(gz).Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(src, "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if hdr.Mode != 0o666 || hdr.Uid != int(st.Uid) || hdr.Gid != int(st.Gid) {
+		t.Fatalf("header mode=%o uid=%d gid=%d, want 666 %d %d", hdr.Mode, hdr.Uid, hdr.Gid, st.Uid, st.Gid)
+	}
+
+	// Built by hand because only root can pack a 000 file.
+	uid, gid := os.Getuid(), os.Getgid()
+	if os.Geteuid() == 0 {
+		uid, gid = 1234, 5678
+	}
+	entries := []struct {
+		name string
+		mode int64
+	}{
+		{"open/", 0o777}, {"open/f", 0o666}, {"readonly/", 0o555}, {"readonly/sub/", 0o500},
+		{"readonly/sub/f", 0o400}, {"none", 0}, {"closed/", 0}, {"closed/f", 0o644},
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	for _, e := range entries {
+		typ := byte(tar.TypeReg)
+		if strings.HasSuffix(e.name, "/") {
+			typ = tar.TypeDir
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Typeflag: typ, Mode: e.mode, Uid: uid, Gid: gid}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), zw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "state")
+	if err := UnpackDir(buf.Bytes(), dst, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Let t.TempDir remove them.
+		for _, d := range []string{"readonly", "readonly/sub", "closed"} {
+			_ = os.Chmod(filepath.Join(dst, d), 0o755)
+		}
+	})
+	for _, e := range entries {
+		if e.name == "closed/f" && os.Geteuid() != 0 {
+			continue // its parent is not searchable
+		}
+		info, err := os.Lstat(filepath.Join(dst, e.name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if int64(info.Mode().Perm()) != e.mode || int(st.Uid) != uid || int(st.Gid) != gid {
+			t.Errorf("%s: mode=%o uid=%d gid=%d, want %o %d %d", e.name, info.Mode().Perm(), st.Uid, st.Gid, e.mode, uid, gid)
+		}
+	}
+}
+
+func TestCleanUnpackTempDirs(t *testing.T) {
+	parent := t.TempDir()
+	for _, d := range []string{".web.unpack.0a1b2c3d", ".web.old.0a1b2c3d", "web", "unpack", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(parent, d, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	CleanUnpackTempDirs(parent)
+	CleanUnpackTempDirs(filepath.Join(parent, "missing"))
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	if want := []string{".hidden", "unpack", "web"}; !slices.Equal(got, want) {
+		t.Fatalf("left %v, want %v", got, want)
 	}
 }

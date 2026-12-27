@@ -91,7 +91,7 @@ func isLocalAuthority(authority, port string) bool {
 }
 
 // newPortForwardHandler proxies to a sandbox with the admin key added. Any web page can
-// send requests to a loopback port, so Host and Origin are checked on every request.
+// send requests to a loopback port, so Host, Origin and Sec-Fetch-Site are checked on every request.
 func newPortForwardHandler(c *apiClient, name string, addr net.Addr) (http.Handler, error) {
 	_, port, err := net.SplitHostPort(addr.String())
 	if err != nil {
@@ -127,6 +127,10 @@ func newPortForwardHandler(c *apiClient, name string, addr net.Addr) (http.Handl
 			if loc := resp.Header.Get("Location"); loc != "" {
 				resp.Header.Set("Location", localLocation(loc, prefix, resp.Request))
 			}
+			cookies := resp.Header["Set-Cookie"]
+			for i, raw := range cookies {
+				cookies[i] = localSetCookie(raw, prefix)
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -145,6 +149,14 @@ func newPortForwardHandler(c *apiClient, name string, addr net.Addr) (http.Handl
 				http.Error(w, "forbidden origin", http.StatusForbidden)
 				return
 			}
+		}
+		// Browsers send no Origin on cross-site <img> or <script> GETs. Another localhost port
+		// counts as same-site, so that is refused too. Following a link is fine.
+		site := r.Header.Get("Sec-Fetch-Site")
+		if (strings.EqualFold(site, "cross-site") || strings.EqualFold(site, "same-site")) &&
+			!strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate") {
+			http.Error(w, "forbidden cross-site request", http.StatusForbidden)
+			return
 		}
 		proxy.ServeHTTP(w, r)
 	}), nil
@@ -165,13 +177,28 @@ func localLocation(loc, prefix string, req *http.Request) string {
 		return loc
 	}
 	_, rest, _ := strings.Cut(loc, prefix)
-	if !strings.HasPrefix(rest, "/") {
-		rest = "/" + rest
-	}
-	return rest
+	// Browsers read a leading "//" or "/\" as the start of another host.
+	return "/" + strings.TrimLeft(rest, `/\`)
 }
 
-// failoverTransport sends each request to the first endpoint that accepts a connection.
+// localSetCookie strips the API prefix, which the client never sees, from a cookie's
+// Path. Otherwise the client would not send the cookie back.
+func localSetCookie(raw, prefix string) string {
+	parts := strings.Split(raw, ";")
+	for i, attr := range parts[1:] {
+		key, path, _ := strings.Cut(attr, "=")
+		if !strings.EqualFold(strings.TrimSpace(key), "path") {
+			continue
+		}
+		rest, ok := strings.CutPrefix(strings.TrimSpace(path), prefix)
+		if ok && (rest == "" || rest[0] == '/') {
+			parts[i+1] = " Path=/" + strings.TrimPrefix(rest, "/")
+		}
+	}
+	return strings.Join(parts, ";")
+}
+
+// failoverTransport sends each request to the first endpoint that completes a connection.
 type failoverTransport struct {
 	endpoints []*url.URL
 	base      http.RoundTripper
@@ -185,11 +212,12 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	var lastErr error
 	for i := range t.endpoints {
 		n := (start + i) % len(t.endpoints)
-		out := req.Clone(req.Context())
+		ctx, connected := traceConnected(req.Context())
+		out := req.Clone(ctx)
 		out.URL.Scheme = t.endpoints[n].Scheme
 		out.URL.Host = t.endpoints[n].Host
 		if req.Body != nil {
-			// A failed dial closes the body, but the next attempt still needs it.
+			// A failed connection attempt closes the body, but the next attempt still needs it.
 			// ReverseProxy closes the original.
 			out.Body = io.NopCloser(req.Body)
 		}
@@ -198,9 +226,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			t.last.Store(int64(n))
 			return resp, nil
 		}
-		// Only a dial error proves the request was never sent and is safe to repeat.
-		var opErr *net.OpError
-		if !errors.As(err, &opErr) || opErr.Op != "dial" {
+		if connected.Load() {
 			return nil, err
 		}
 		lastErr = err

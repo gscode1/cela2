@@ -23,6 +23,8 @@ import (
 // maxListPageBytes bounds one ListObjects page (at most 1000 keys).
 const maxListPageBytes = 16 << 20
 
+var ErrObjectNotFound = errors.New("S3 object not found")
+
 // S3Client is a minimal path-style AWS SigV4 client backed by Go stdlib only.
 type S3Client struct {
 	endpoint  *url.URL
@@ -60,6 +62,9 @@ func NewS3Client(cfg model.S3Config) (*S3Client, error) {
 			Transport: &http.Transport{
 				DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 				ResponseHeaderTimeout: 30 * time.Second,
+				// Clients are created per operation; without this each one would
+				// leak its idle connection.
+				IdleConnTimeout: 30 * time.Second,
 			},
 		},
 	}, nil
@@ -110,6 +115,10 @@ func (c *S3Client) GetObject(ctx context.Context, key string, maxBytes int64) ([
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("%w: GET %s: %s", ErrObjectNotFound, key, strings.TrimSpace(string(msg)))
+	}
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("S3 GET %s failed: HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
@@ -199,6 +208,8 @@ func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
 
 func (c *S3Client) newSignedRequest(ctx context.Context, method, rawPath string, query url.Values, contentType string, body []byte) (*http.Request, error) {
 	encPath := encodeS3Path(rawPath)
+	// The server signs the path it receives, including any endpoint path prefix.
+	canonPath := strings.TrimRight(c.endpoint.EscapedPath(), "/") + encPath
 	canonQuery := canonicalQueryString(query)
 	fullURL := strings.TrimRight(c.endpoint.String(), "/") + encPath
 	if canonQuery != "" {
@@ -253,7 +264,7 @@ func (c *S3Client) newSignedRequest(ctx context.Context, method, rawPath string,
 
 	canonReq := strings.Join([]string{
 		method,
-		encPath,
+		canonPath,
 		canonQuery,
 		canonHeaders.String(),
 		signedHeaders,

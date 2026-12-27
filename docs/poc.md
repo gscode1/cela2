@@ -39,6 +39,8 @@ cela logs researcher
 cela delete researcher
 ```
 
+Applying a finished sandbox again re-runs it. Unknown YAML fields are rejected.
+
 ## Setup
 
 On the laptop:
@@ -52,7 +54,7 @@ cela s3 set --endpoint https://s3.example.com --bucket cela-state
 
 - `install.sh` installs a fixed version and verifies its checksum. The repository name is a placeholder.
 - The laptop CLI is pure Go (built without BoxLite/CGO or etcd), so it runs cleanly on macOS and Linux.
-- `init` uses the laptop's normal `ssh`. It checks each machine, installs the Linux x86-64 binary (from releases, or via `--binary` during local development), creates the keys and certificates, and starts both systemd units (`cela.service` and `cela-sandbox.service`).
+- `init` uses the laptop's normal `ssh`. It checks each machine, installs the Linux x86-64 binary (from releases, or via `--binary` during local development), creates the keys and certificates (or reuses the existing keys, stopping if they are unreadable or differ between machines), and starts both systemd units (`cela.service` and `cela-sandbox.service`).
 - `secret set` and `s3 set` ask for the secret values (including S3 access key and secret key), so they never appear in shell history.
 - The laptop keeps one config file with the three addresses, the CA certificate and the admin key. If one machine is down, the CLI tries the next.
 
@@ -73,9 +75,9 @@ machine 1          machine 2          machine 3
 | Part | Choice |
 |---|---|
 | Program | One Go binary on every machine, run as two systemd units: `cela` (API, embedded etcd, egress proxy, image puller) and `cela-sandbox` (BoxLite microVMs in `PrivateNetwork=yes`, bridged to the proxy over a Unix socket) |
-| Records | etcd, built into `cela`. Client API binds to a `0600` Unix domain socket (never TCP); only mTLS peer traffic and the Cela API listen on the LAN |
+| Records | etcd, built into `cela`. Client API binds to a `0600` Unix domain socket (never TCP); only mTLS peer traffic and the Cela API listen on the LAN. The peer port listens on all interfaces unless the peer URL is loopback (`localhost`, `127.0.0.0/8`, or `::1`) |
 | MicroVMs | BoxLite `v0.18.0` (`BOXLITE_TELEMETRY=off`). `cela` pulls OCI images on the host network (pre-pulled on all three machines on `apply`) and passes local OCI bundles to `cela-sandbox` via `WithRootfsPath`. On CentOS Stream 10 aarch64, `cela-sandbox` boots the raw ARM64 `KERNEL_BUNDLE` extracted from `libkrunfw.so.5` via `custom-kernel` / `SetKernelPath` (avoiding BoxLite's static glibc-2.28 `dlopen` bug) |
-| Network | Kernel-enforced isolation via systemd `PrivateNetwork=yes` on `cela-sandbox`: private `lo` only (no default route, no DNS, no host `127.0.0.1` or LAN, no `nftables`). A small TCP-to-Unix-socket bridge on `cela-sandbox`'s `lo` forwards to `cela`'s egress proxy. The proxy reuses Cela's rule-evaluation and tunnel-tracking design (reading grants from etcd instead of Postgres) plus selective TLS MITM for secret-bearing hosts. Sandboxes receive `HTTP_PROXY`/`HTTPS_PROXY` with a per-sandbox random token |
+| Network | Kernel-enforced isolation via systemd `PrivateNetwork=yes` on `cela-sandbox`: private `lo` only (no default route, no DNS, no host `127.0.0.1` or LAN, no `nftables`). A small TCP-to-Unix-socket bridge on `cela-sandbox`'s `lo` forwards to `cela`'s egress proxy. The proxy reuses Cela's rule-evaluation and tunnel-tracking design (reading grants from etcd instead of Postgres) plus selective TLS MITM for secret-bearing hosts, with at most 256 concurrent connections per sandbox. Sandboxes receive `HTTP_PROXY`/`HTTPS_PROXY` with a per-sandbox random token |
 | State | One `.tar.gz` copy of `/state` per save in any S3-compatible bucket. etcd records which object name is the latest |
 | Access | One admin key for the CLI, plus an optional token per sandbox that opens only its `/v1/sandboxes/<name>/http/...` route. Machine-to-machine mTLS certificates made by `init` also forward `cela logs` to whichever machine currently owns the sandbox |
 | Secrets | Stored in etcd, sent only over TLS, added to requests by the proxy |
@@ -84,13 +86,17 @@ machine 1          machine 2          machine 3
 
 **Saves.** `/state` is bind-mounted into the sandbox. While running, the agent saves by writing a new value to `/state/.commit` and waiting for the same value in `/state/.committed` (matching `docs/requriments.md`); exit code 0 also saves automatically. S3 cannot refuse an old save, so it never decides anything. Every save uploads one `.tar.gz` archive (checked against the `state:` limit) under a new name. Cela then records it in etcd as the latest, in one compare-and-swap step that fails if the machine no longer owns the sandbox. A restart reads the latest name from etcd, never from a list of files in S3. Cela keeps the 5 newest snapshots per sandbox and removes older ones; `cela delete` removes them all.
 
-**Keys.** The proxy decrypts HTTPS only for hosts whose grant has a secret, overwrites (`Header.Set`) the secret header (so SDKs like Anthropic work with a dummy placeholder key), and strips `Proxy-Authorization`. Removing a grant closes both pass-through `CONNECT` tunnels and active MITM streams and upstream connections. All other traffic passes through unopened (HTTPS `CONNECT`).
+**Keys.** The proxy decrypts HTTPS only for hosts whose grant has a secret, overwrites (`Header.Set`) the secret header (so SDKs like Anthropic work with a dummy placeholder key), and strips `Proxy-Authorization`. Removing a grant that does not exist returns `404`; removing an existing one closes both pass-through `CONNECT` tunnels and active MITM streams and upstream connections. All other traffic passes through unopened (HTTPS `CONNECT`).
+
+**Node certificates.** Each node renews its server certificate on startup when it is within 30 days of expiry.
 
 **Certificate.** To add a key, the proxy shows the sandbox its own certificate, made by `init`. Cela builds a merged CA bundle (system root CAs plus Cela's CA), mounts it into the sandbox at start, and sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` to the merged bundle, plus `NODE_EXTRA_CA_CERTS` to Cela's CA (and `NODE_USE_ENV_PROXY=1` so Node's `fetch` uses `HTTPS_PROXY`), so both secret-injected hosts and public HTTPS sites (`example.com`) verify.
 
 **Secrets.** Each secret is tied to one host when it is set. The proxy checks this, so a grant cannot send `anthropic-key` anywhere except `api.anthropic.com`. No command shows a value: `cela secret list` prints only name, host, header and update time. `cela secret delete` is refused with `409` while an active grant references the secret. Whole `/secrets/*` and `/config/s3` records are sealed at rest in etcd with AES-256-GCM (`/etc/cela/secrets.key`, etcd key as AAD) to protect snapshots/WAL/backups; because every node must decrypt values in RAM to inject headers, live node root still exposes them. Use test keys with a low spending limit until the PoC is security-reviewed. The `secret set` command stays the same.
 
 **Inbound tokens.** `cela token create <sandbox>` prints a random token once; etcd stores only its SHA-256 hash. Creating a new token or running `cela token revoke` immediately closes live streams opened with the old one. The token is stripped before the request reaches the sandbox, and is deleted with the sandbox.
+
+**Inbound HTTP.** Cookies set by a sandbox are scoped to `/v1/sandboxes/<name>/http/`, because all sandboxes share the API host; `cela port-forward` strips that prefix again. Go's `ServeMux` redirects paths containing `//` to the cleaned path.
 
 **Memory.** BoxLite's `WithMemory` caps KVM guest RAM only; `cela-sandbox` writes host cgroup v2 `memory.max` on `/sys/fs/cgroup/boxlite/<id>` (and an aggregate cap on `/sys/fs/cgroup/boxlite/memory.max`), separate from `cela.service`. `cela.service` sets `OOMScoreAdjust=-500`, so a sandbox that uses too much memory cannot take etcd down with it.
 

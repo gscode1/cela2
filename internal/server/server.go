@@ -49,7 +49,15 @@ type Config struct {
 	TestUpstreamCA   string
 }
 
-const maxAggBuckets = 256
+const (
+	maxAggBuckets       = 256
+	maxEventHostBytes   = 253
+	maxEventDetailBytes = 512
+
+	policyResyncInterval = 30 * time.Second
+	minWatchBackoff      = 500 * time.Millisecond
+	maxWatchBackoff      = 5 * time.Second
+)
 
 const inboundTokenPrefix = "cela_sb_"
 
@@ -89,15 +97,24 @@ type Server struct {
 	aggSeen   map[aggKey]struct{}
 	aggCounts map[aggKey]int
 
+	policyMu         sync.Mutex
+	policyReloadSeq  uint64 // last reload started
+	policyAppliedSeq uint64 // newest reload applied
+
 	tokenMu         sync.Mutex
 	inboundTokens   map[string]*inboundTokenEntry // by sandbox name
 	tokenReloadSeq  uint64                        // last reload started
 	tokenAppliedSeq uint64                        // newest reload applied
+	tokenMissMu     sync.Mutex                    // serializes miss reloads; acquired outside tokenMu
+	tokenMissReload time.Time                     // last reload caused by an unknown token
+
+	purged bool // no orphan purge is due; used only by the reconcile goroutine
 
 	mu           sync.Mutex
 	owned        map[string]*ownedSandbox
 	pendingStop  map[string]bool
 	claiming     map[string]bool
+	logBoxes     map[string]bool // exited boxes kept for `cela logs`
 	backoffUntil map[string]time.Time
 	imageState   map[string]string // image -> "" | "pulling" | "ready"
 	imageRetry   map[string]time.Time
@@ -217,6 +234,7 @@ func Run(ctx context.Context, cfg Config) error {
 		owned:          make(map[string]*ownedSandbox),
 		pendingStop:    make(map[string]bool),
 		claiming:       make(map[string]bool),
+		logBoxes:       make(map[string]bool),
 		backoffUntil:   make(map[string]time.Time),
 		imageState:     make(map[string]string),
 		imageRetry:     make(map[string]time.Time),
@@ -240,6 +258,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := s.reloadInboundTokens(ctx); err != nil {
 		return err
 	}
+
+	state.CleanUnpackTempDirs(filepath.Join(cfg.DataDir, "state"))
 
 	go s.runEventWriter(ctx)
 	go s.runEventAggregator(ctx)
@@ -329,6 +349,8 @@ func (s *Server) enqueueEvent(ev model.Event) {
 	if ev.Time.IsZero() {
 		ev.Time = time.Now().UTC()
 	}
+	ev.Host = clampString(ev.Host, maxEventHostBytes)
+	ev.Detail = clampString(ev.Detail, maxEventDetailBytes)
 	if ev.Type == model.EventEgressBlocked || ev.Type == model.EventEgressAllowed {
 		key := aggKey{typ: ev.Type, sandbox: ev.Sandbox, host: ev.Host, port: ev.Port, detail: ev.Detail}
 		s.aggMu.Lock()
@@ -351,6 +373,14 @@ func (s *Server) enqueueEvent(ev model.Event) {
 		return
 	}
 	s.pushEvent(ev)
+}
+
+// clampString copies what it keeps, so a queued event does not pin a huge guest-supplied string.
+func clampString(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return strings.Clone(s[:maxBytes])
 }
 
 func (s *Server) pushEvent(ev model.Event) {
@@ -418,15 +448,40 @@ func (s *Server) runEventWriter(ctx context.Context) {
 	}
 }
 
-func (s *Server) reloadPolicy(ctx context.Context) error {
+func (s *Server) reloadPolicy(ctx context.Context) (err error) {
+	// Most callers can only wait for the next resync, so report the failure here.
+	defer func() {
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s policy reload failed: %v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+		}
+	}()
+	s.policyMu.Lock()
+	s.policyReloadSeq++
+	seq := s.policyReloadSeq
+	s.policyMu.Unlock()
+
 	grants, err := s.store.ListGrants(ctx)
 	if err != nil {
 		return err
 	}
-	secrets, err := s.store.ListSecrets(ctx)
+	// The proxy refuses grants whose secret is missing, so an unreadable secret
+	// blocks only its own grants and not the revocation of others.
+	secrets, badKeys, err := s.store.ListSecretsBestEffort(ctx)
 	if err != nil {
 		return err
 	}
+	if len(badKeys) > 0 {
+		fmt.Fprintf(os.Stderr, "%s unreadable secrets skipped: %s\n",
+			time.Now().UTC().Format(time.RFC3339Nano), strings.Join(badKeys, ", "))
+	}
+
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	// A slow reload must not bring back a grant or secret that a later one already dropped.
+	if seq < s.policyAppliedSeq {
+		return nil
+	}
+	s.policyAppliedSeq = seq
 	s.proxy.UpdatePolicy(grants, secrets)
 	return nil
 }
@@ -468,31 +523,61 @@ func (s *Server) reloadInboundTokens(ctx context.Context) error {
 }
 
 func (s *Server) watchPolicy(ctx context.Context) {
-	gch := s.store.WatchPrefix(ctx, "/grants/")
-	sch := s.store.WatchPrefix(ctx, "/secrets/")
-	tch := s.store.WatchPrefix(ctx, "/inbound-tokens/")
-	// Catch a revoke that landed between the startup load and the watch.
+	keepWatching(ctx, func(ctx context.Context) {
+		gch := s.store.WatchPrefix(ctx, "/grants/")
+		sch := s.store.WatchPrefix(ctx, "/secrets/")
+		tch := s.store.WatchPrefix(ctx, "/inbound-tokens/")
+		// Catch changes that landed before the watch started.
+		s.resyncPolicy(ctx)
+		// A failed reload would otherwise leave revoked access in place until the next change.
+		t := time.NewTicker(policyResyncInterval)
+		defer t.Stop()
+		for {
+			var ok bool
+			select {
+			case <-t.C:
+				s.resyncPolicy(ctx)
+				continue
+			case _, ok = <-gch:
+			case _, ok = <-sch:
+			case _, ok = <-tch:
+				if ok {
+					_ = s.reloadInboundTokens(ctx)
+					continue
+				}
+			}
+			if !ok {
+				return
+			}
+			_ = s.reloadPolicy(ctx)
+		}
+	})
+}
+
+func (s *Server) resyncPolicy(ctx context.Context) {
+	_ = s.reloadPolicy(ctx)
 	_ = s.reloadInboundTokens(ctx)
+}
+
+// keepWatching runs watch again, with backoff, each time it returns before ctx ends.
+// etcd closes a watch channel for good on errors such as ErrCompacted.
+func keepWatching(ctx context.Context, watch func(context.Context)) {
+	backoff := minWatchBackoff
 	for {
+		started := time.Now()
+		// Canceling ends the sibling watches of the one that closed.
+		wctx, cancel := context.WithCancel(ctx)
+		watch(wctx)
+		cancel()
+		if time.Since(started) > maxWatchBackoff {
+			backoff = minWatchBackoff
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-gch:
-			if !ok {
-				return
-			}
-			_ = s.reloadPolicy(ctx)
-		case _, ok := <-sch:
-			if !ok {
-				return
-			}
-			_ = s.reloadPolicy(ctx)
-		case _, ok := <-tch:
-			if !ok {
-				return
-			}
-			_ = s.reloadInboundTokens(ctx)
+		case <-time.After(backoff):
 		}
+		backoff = min(2*backoff, maxWatchBackoff)
 	}
 }
 
@@ -652,6 +737,7 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.owned, name)
 	}
+	delete(s.logBoxes, name)
 	s.mu.Unlock()
 	_ = s.sandboxd.Stop(r.Context(), name)
 	_ = os.RemoveAll(s.stateDir(name))
@@ -663,8 +749,21 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !s.isLocallyOwned(name) && !s.localBoxExists(r.Context(), name) {
-		if r.Header.Get("X-Cela-Forwarded") == "" {
+	forwarded := r.Header.Get("X-Cela-Forwarded") != ""
+	if !forwarded {
+		// This node may still hold an exited box from before the current owner took over.
+		// Without etcd, local logs must stay readable, hence the short timeout.
+		cctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		c, err := s.store.GetClaim(cctx, name)
+		cancel()
+		if err == nil && c.Node != "" && c.Node != s.cfg.Name {
+			s.forwardToNode(w, r, c.Node)
+			return
+		}
+	}
+	logs, err := s.sandboxd.OpenLogs(r.Context(), name, r.URL.Query().Get("follow") == "1")
+	if errors.Is(err, runtime.ErrBoxNotFound) {
+		if !forwarded {
 			if target := s.resolveOwnerNode(r.Context(), name); target != "" && target != s.cfg.Name {
 				s.forwardToNode(w, r, target)
 				return
@@ -673,11 +772,15 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("sandbox %q not found on this node", name), http.StatusNotFound)
 		return
 	}
-	follow := r.URL.Query().Get("follow") == "1"
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer logs.Close()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	fw := &flushWriter{w: w}
-	if err := s.sandboxd.Logs(r.Context(), name, follow, fw); err != nil {
+	if err := copyFlush(fw, logs); err != nil {
 		fmt.Fprintf(fw, "[cela] logs error: %v\n", err)
 	}
 }
@@ -705,21 +808,6 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) localBoxExists(ctx context.Context, name string) bool {
-	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	statuses, err := s.sandboxd.Status(sctx)
-	if err != nil {
-		return false
-	}
-	for _, st := range statuses {
-		if st.Name == name {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) resolveOwnerNode(ctx context.Context, name string) string {
@@ -759,21 +847,25 @@ func (s *Server) forwardToNode(w http.ResponseWriter, r *http.Request, targetNam
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(resp.StatusCode)
-	fw := &flushWriter{w: w}
+	_ = copyFlush(&flushWriter{w: w}, resp.Body)
+}
+
+// copyFlush streams r to fw, flushing each chunk so followers see it at once.
+func copyFlush(fw *flushWriter, r io.Reader) error {
 	buf := make([]byte, 4096)
 	for {
-		n, rerr := resp.Body.Read(buf)
+		n, rerr := r.Read(buf)
 		if n > 0 {
 			if _, werr := fw.Write(buf[:n]); werr != nil {
-				return
+				return werr
 			}
 			fw.Flush()
 		}
+		if errors.Is(rerr, io.EOF) {
+			return nil
+		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				return
-			}
-			return
+			return rerr
 		}
 	}
 }
@@ -814,9 +906,12 @@ func (s *Server) handleRemoveGrant(w http.ResponseWriter, r *http.Request) {
 	sandbox := r.PathValue("name")
 	host := model.NormalizeHost(r.PathValue("host"))
 	port := 443
-	if ps := r.URL.Query().Get("port"); ps != "" {
-		if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 65535 {
-			port = n
+	if q := r.URL.Query(); q.Has("port") {
+		var err error
+		port, err = strconv.Atoi(q.Get("port"))
+		if err != nil || port < 1 || port > 65535 {
+			http.Error(w, fmt.Sprintf("invalid port %q", q.Get("port")), http.StatusBadRequest)
+			return
 		}
 	}
 	deleted, err := s.store.DeleteGrant(r.Context(), sandbox, host, port)
@@ -825,9 +920,11 @@ func (s *Server) handleRemoveGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.reloadPolicy(r.Context())
-	if deleted {
-		s.enqueueEvent(model.Event{Type: model.EventGrantRemoved, Sandbox: sandbox, Host: host, Port: port})
+	if !deleted {
+		http.Error(w, "grant not found", http.StatusNotFound)
+		return
 	}
+	s.enqueueEvent(model.Event{Type: model.EventGrantRemoved, Sandbox: sandbox, Host: host, Port: port})
 	w.WriteHeader(http.StatusNoContent)
 }
 

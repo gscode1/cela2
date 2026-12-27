@@ -15,10 +15,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
+
+// renewBefore is how long before expiry the server cert is reissued.
+const renewBefore = 30 * 24 * time.Hour
 
 type Bundle struct {
 	Dir        string
@@ -133,8 +137,10 @@ func IssueNodeCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName s
 			continue
 		}
 		if ip := net.ParseIP(s); ip != nil {
-			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
-		} else if s != nodeName && s != "localhost" {
+			if !slices.ContainsFunc(tmpl.IPAddresses, ip.Equal) {
+				tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+			}
+		} else if !slices.Contains(tmpl.DNSNames, s) {
 			tmpl.DNSNames = append(tmpl.DNSNames, s)
 		}
 	}
@@ -161,7 +167,8 @@ func GenerateAdminKey() (string, error) {
 }
 
 func loadOrCreateCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
-	if certPEM, err := os.ReadFile(certPath); err == nil {
+	certPEM, err := os.ReadFile(certPath)
+	if err == nil {
 		keyPEM, err := os.ReadFile(keyPath)
 		if err != nil {
 			return nil, nil, nil, err
@@ -176,52 +183,86 @@ func loadOrCreateCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.Private
 		}
 		return cert, key, certPEM, nil
 	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil, err
+	}
 
 	cert, key, certPEM, keyPEM, err := GenerateCA()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	// The key goes first: a crash in between then leaves no cert, and the next start
+	// generates a new pair instead of failing on the missing key.
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return nil, nil, nil, err
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return nil, nil, nil, err
 	}
 	return cert, key, certPEM, nil
 }
 
 func loadOrCreateServerCert(certPath, keyPath string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, hostSANs []string) (tls.Certificate, error) {
-	if certPEM, err := os.ReadFile(certPath); err == nil {
-		if keyPEM, err := os.ReadFile(keyPath); err == nil {
-			if cert, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
-				return cert, nil
-			}
+	name, sans := "cela-server", hostSANs
+	oldPEM, _ := os.ReadFile(certPath)
+	if leaf, err := parseCertPEM(oldPEM); err == nil {
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+		if err == nil && time.Until(leaf.NotAfter) > renewBefore {
+			return cert, nil
 		}
+		// Peers may reach this node by names that only the old cert records. Keep
+		// them even if the key does not match, as after a crash between the two writes below.
+		name = leaf.Subject.CommonName
+		sans = slices.Clone(leaf.DNSNames)
+		for _, ip := range leaf.IPAddresses {
+			sans = append(sans, ip.String())
+		}
+		sans = append(sans, hostSANs...)
 	}
-	certPEM, keyPEM, err := IssueNodeCert(caCert, caKey, "cela-server", hostSANs)
+	certPEM, keyPEM, err := IssueNodeCert(caCert, caKey, name, sans)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return tls.Certificate{}, err
 	}
 	return tls.X509KeyPair(certPEM, keyPEM)
 }
 
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // no-op once renamed
+	_, err = f.Write(data)
+	err = errors.Join(err, f.Chmod(mode), f.Sync(), f.Close())
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 func loadOrCreateAdminKey(path string) (string, error) {
-	if data, err := os.ReadFile(path); err == nil {
-		if k := strings.TrimSpace(string(data)); k != "" {
-			return k, nil
+	data, err := os.ReadFile(path)
+	if err == nil {
+		k := strings.TrimSpace(string(data))
+		if raw, err := hex.DecodeString(k); err != nil || len(raw) != 32 {
+			return "", fmt.Errorf("%s must hold 64 hex characters", path)
 		}
+		return k, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	k, err := GenerateAdminKey()
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(k+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(path, []byte(k+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	return k, nil

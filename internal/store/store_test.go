@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -195,6 +199,11 @@ func TestDeleteSecret(t *testing.T) {
 	if err := st.PutSecret(ctx, model.Secret{Name: "api-key", Host: "example.com", Header: "x-api-key", Value: "test"}); err != nil {
 		t.Fatalf("PutSecret: %v", err)
 	}
+	for _, name := range []string{"r1", "r2"} {
+		if err := st.PutSandbox(ctx, model.Sandbox{Name: name}); err != nil {
+			t.Fatalf("PutSandbox: %v", err)
+		}
+	}
 	grants := []model.Grant{
 		{Sandbox: "r2", Host: "example.com", Port: 443, Secret: "api-key"},
 		{Sandbox: "r1", Host: "example.com", Port: 443, Secret: "api-key"},
@@ -293,5 +302,254 @@ func TestInboundTokens(t *testing.T) {
 	}
 	if _, err := st.ListInboundTokenHashes(ctx); err == nil {
 		t.Fatal("expected corrupt stored hash to return an error")
+	}
+}
+
+func TestPeerURLWithHostname(t *testing.T) {
+	addr, err := freeLoopbackAddr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerURL := "http://localhost:" + addr[strings.LastIndex(addr, ":")+1:]
+	sockDir, err := os.MkdirTemp("/tmp", "c2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	st, err := Open(Config{
+		DataDir:          filepath.Join(t.TempDir(), "data"),
+		ClientSocketPath: filepath.Join(sockDir, "e.sock"),
+		PeerURLs:         []string{peerURL},
+	})
+	if err != nil {
+		t.Fatalf("Open with peer URL %s: %v", peerURL, err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if got := st.etcd.Config().AdvertisePeerUrls[0].String(); got != peerURL {
+		t.Fatalf("advertised %s, want %s", got, peerURL)
+	}
+}
+
+func TestPeerListenURLs(t *testing.T) {
+	for advertised, want := range map[string]string{
+		"http://127.0.0.1:2380":      "http://127.0.0.1:2380",
+		"http://127.0.0.2:2380":      "http://127.0.0.2:2380",
+		"http://[::1]:2380":          "http://[::1]:2380",
+		"http://localhost:2380":      "http://127.0.0.1:2380",
+		"http://LocalHost:2380":      "http://127.0.0.1:2380",
+		"https://node-1.lan:2380":    "https://0.0.0.0:2380",
+		"https://203.0.113.7:2380":   "https://0.0.0.0:2380",
+		"https://[2001:db8::7]:2380": "https://[::]:2380",
+	} {
+		u, err := url.Parse(advertised)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := peerListenURLs([]url.URL{*u})[0].String(); got != want {
+			t.Errorf("peerListenURLs(%s) = %s, want %s", advertised, got, want)
+		}
+		if u.String() != advertised {
+			t.Errorf("advertised URL changed to %s", u)
+		}
+	}
+}
+
+func TestStaleGenerationRejected(t *testing.T) {
+	st, ctx := openTestStore(t)
+	sb := model.Sandbox{Name: "job", Image: "a:1", DesiredState: model.DesiredRunning, Status: model.StatusPending}
+	old, err := st.ApplySandbox(ctx, sb, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := st.AcquireClaim(ctx, "job", "node-1", 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb.Image = "a:2"
+	if _, err := st.ApplySandbox(ctx, sb, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.UpdateSandboxStateIfClaimed(ctx, "job", "state/job/new", claim.Revision); err != nil || !ok {
+		t.Fatalf("state update: ok=%v err=%v", ok, err)
+	}
+	before, err := st.GetSandbox(ctx, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setError := func(sb *model.Sandbox) { sb.Status = model.StatusError }
+	for name, update := range map[string]func(gen int64) (bool, error){
+		"finish": func(gen int64) (bool, error) {
+			return st.FinishSandboxIfClaimed(ctx, "job", "node-1", "box", 0, claim.Revision, gen)
+		},
+		"crash": func(gen int64) (bool, error) {
+			return st.RecordCrashIfClaimed(ctx, "job", claim.Revision, gen, time.Now())
+		},
+		"reset": func(gen int64) (bool, error) {
+			return st.ResetCrashCountIfClaimed(ctx, "job", claim.Revision, gen)
+		},
+		"status": func(gen int64) (bool, error) {
+			return st.UpdateSandboxStatusIfClaimed(ctx, "job", claim.Revision, gen, setError)
+		},
+	} {
+		if ok, err := update(old.Generation); err != nil || ok {
+			t.Fatalf("%s with stale generation: ok=%v err=%v", name, ok, err)
+		}
+	}
+	after, err := st.GetSandbox(ctx, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("stale updates changed the record: %+v, want %+v", after, before)
+	}
+
+	if ok, err := st.UpdateSandboxStatusIfClaimed(ctx, "job", claim.Revision, before.Generation, setError); err != nil || !ok {
+		t.Fatalf("current generation: ok=%v err=%v", ok, err)
+	}
+	after, _ = st.GetSandbox(ctx, "job")
+	if after.Status != model.StatusError || after.Image != "a:2" || after.LatestStateKey != "state/job/new" {
+		t.Fatalf("status update lost other fields: %+v", after)
+	}
+}
+
+func TestReapplyFinishedSandboxReruns(t *testing.T) {
+	st, ctx := openTestStore(t)
+	sb := model.Sandbox{Name: "job", Image: "a:1", DesiredState: model.DesiredRunning, Status: model.StatusPending}
+	first, err := st.ApplySandbox(ctx, sb, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := st.AcquireClaim(ctx, "job", "node-1", 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.FinishSandboxIfClaimed(ctx, "job", "node-1", "box", 0, claim.Revision, first.Generation); err != nil || !ok {
+		t.Fatalf("finish: ok=%v err=%v", ok, err)
+	}
+	if _, err := st.ApplySandbox(ctx, sb, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetSandbox(ctx, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Generation != first.Generation+1 || got.DesiredState != model.DesiredRunning ||
+		got.Status != model.StatusPending || got.ExitCode != nil {
+		t.Fatalf("re-applied sandbox not reset: %+v", got)
+	}
+}
+
+func TestPutGrantRequiresSandbox(t *testing.T) {
+	st, ctx := openTestStore(t)
+	if err := st.PutSecret(ctx, model.Secret{Name: "key", Host: "example.com", Header: "x-key", Value: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSandbox(ctx, model.Sandbox{Name: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteSandbox(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"", "key"} {
+		if err := st.PutGrant(ctx, model.Grant{Sandbox: "web", Host: "example.com", Secret: secret}); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("secret %q: err = %v, want ErrNotFound", secret, err)
+		}
+	}
+	if grants, err := st.ListGrants(ctx); err != nil || len(grants) != 0 {
+		t.Fatalf("orphan grants: %+v err=%v", grants, err)
+	}
+}
+
+func TestDeleteSecretDetectsConcurrentGrant(t *testing.T) {
+	st, ctx := openTestStore(t)
+	if err := st.PutSecret(ctx, model.Secret{Name: "key", Host: "example.com", Header: "x-key", Value: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSandbox(ctx, model.Sandbox{Name: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	_, emptyRev, err := st.listGrantsRev(ctx, prefixGrants)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutGrant(ctx, model.Grant{Sandbox: "web", Host: "example.com", Secret: "key"}); err != nil {
+		t.Fatal(err)
+	}
+	// As if the grant landed between the in-use check and the delete.
+	if _, unchanged, err := st.deleteSecretIfGrantsUnchanged(ctx, "key", emptyRev); err != nil || unchanged {
+		t.Fatalf("delete after concurrent grant: unchanged=%v err=%v", unchanged, err)
+	}
+	if _, err := st.GetSecret(ctx, "key"); err != nil {
+		t.Fatalf("secret deleted despite the new grant: %v", err)
+	}
+
+	// An unrelated grant must not block the delete.
+	if err := st.PutGrant(ctx, model.Grant{Sandbox: "web", Host: "example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := st.DeleteSecret(ctx, "key"); err != nil || !deleted {
+		t.Fatalf("delete with unrelated grant: deleted=%v err=%v", deleted, err)
+	}
+}
+
+func TestApplyManyGrants(t *testing.T) {
+	st, ctx := openTestStore(t)
+	m := model.SandboxManifest{Sandbox: "web", Image: "alpine:3.21"}
+	for i := range 300 {
+		m.Grants = append(m.Grants, model.GrantSpec{Host: fmt.Sprintf("h%d.example.com", i)})
+	}
+	sb, grants, err := model.ManifestToModel(m, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second apply deletes all of them in one transaction.
+	for _, want := range [][]model.Grant{grants, nil} {
+		if _, err := st.ApplySandbox(ctx, sb, want); err != nil {
+			t.Fatalf("apply %d grants: %v", len(want), err)
+		}
+		if got, err := st.ListGrantsForSandbox(ctx, "web"); err != nil || len(got) != len(want) {
+			t.Fatalf("stored %d grants, err=%v, want %d", len(got), err, len(want))
+		}
+	}
+}
+
+func TestListSecretsBestEffort(t *testing.T) {
+	st, ctx := openTestStore(t)
+	sealer, err := NewSealer(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.sealer = sealer
+	for _, name := range []string{"a", "b", "c"} {
+		if err := st.PutSecret(ctx, model.Secret{Name: name, Host: "example.com", Header: "X-Key", Value: "v-" + name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notJSON, err := sealer.Seal("/secrets/c", []byte("not json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, val := range map[string]string{"/secrets/a": "garbage", "/secrets/c": string(notJSON)} {
+		if _, err := st.client.Put(ctx, key, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	secrets, badKeys, err := st.ListSecretsBestEffort(ctx)
+	if err != nil || len(secrets) != 1 || secrets[0].Value != "v-b" {
+		t.Fatalf("secrets = %d, err = %v, want only b", len(secrets), err)
+	}
+	if want := []string{"/secrets/a", "/secrets/c"}; !slices.Equal(badKeys, want) {
+		t.Fatalf("badKeys = %v, want %v", badKeys, want)
+	}
+	if _, err := st.ListSecrets(ctx); err == nil {
+		t.Fatal("ListSecrets must still report unreadable records")
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := st.ListSecretsBestEffort(canceled); err == nil {
+		t.Fatal("expected a transport error")
 	}
 }

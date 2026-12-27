@@ -5,8 +5,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -21,15 +24,70 @@ func cmdRun(c *apiClient, args []string) error {
 	if err != nil {
 		return err
 	}
+	var prev *model.Sandbox
+	if follow {
+		if prev, err = findSandbox(context.Background(), c, m.Sandbox); err != nil {
+			return err
+		}
+	}
 	var sb model.Sandbox
 	if err := c.doJSON(context.Background(), http.MethodPost, "/v1/sandboxes", m, &sb); err != nil {
 		return err
 	}
 	fmt.Printf("%s  %s  node=%s  box=%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID)
 	if follow {
-		return cmdLogs(c, []string{sb.Name, "-f"})
+		// The generation changes only when the sandbox restarts. A plain re-apply keeps its box.
+		staleBoxID := ""
+		if prev != nil && prev.Generation != sb.Generation {
+			staleBoxID = prev.BoxID
+		}
+		return followNewSandbox(c, sb, staleBoxID, os.Stdout)
 	}
 	return nil
+}
+
+// followNewSandbox streams logs of a sandbox that may still be starting, for example
+// while its image is pulled. staleBoxID is the box being replaced, if any: until the new
+// one runs, the API may still report the old box and serve its logs.
+func followNewSandbox(c *apiClient, sb model.Sandbox, staleBoxID string, w io.Writer) error {
+	ctx := context.Background()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		stale := staleBoxID != "" && sb.BoxID == staleBoxID
+		// Applying clears the error, so one that is set belongs to the new box.
+		if stale && sb.Status == model.StatusError && sb.Error != "" {
+			return fmt.Errorf("sandbox %s failed to start: %s", sb.Name, sb.Error)
+		}
+		ended := sb.Status == model.StatusFinished || sb.Status == model.StatusError
+		if !stale && (ended || sb.Status == model.StatusRunning) {
+			resp, err := c.doStream(ctx, "/v1/sandboxes/"+url.PathEscape(sb.Name)+"/logs?follow=1")
+			if err == nil {
+				defer resp.Body.Close()
+				_, err = io.Copy(w, resp.Body)
+				return err
+			}
+			var apiErr *apiError
+			if !errors.As(err, &apiErr) || apiErr.status != http.StatusNotFound {
+				return err
+			}
+			if ended {
+				return fmt.Errorf("sandbox %s is %s and has no logs: %s", sb.Name, sb.Status, sb.Error)
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("sandbox %s has not started yet; follow it later with: cela logs %s -f", sb.Name, sb.Name)
+		}
+		time.Sleep(200 * time.Millisecond)
+
+		cur, err := findSandbox(ctx, c, sb.Name)
+		if err != nil {
+			return err
+		}
+		if cur == nil {
+			return fmt.Errorf("sandbox %s was deleted", sb.Name)
+		}
+		sb = *cur
+	}
 }
 
 func parseRunArgs(args []string) (model.SandboxManifest, bool, error) {

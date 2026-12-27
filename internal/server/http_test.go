@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +20,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -452,6 +457,71 @@ func TestHTTPProxyLocation(t *testing.T) {
 	}
 }
 
+func TestScopeSetCookie(t *testing.T) {
+	const prefix = "/v1/sandboxes/web/http"
+	for raw, want := range map[string]string{
+		"a=1":                              "a=1; Path=" + prefix + "/",
+		"a=1; Path=/":                      "a=1; Path=" + prefix + "/",
+		"a=1; path=/app; Secure; HttpOnly": "a=1; Secure; HttpOnly; Path=" + prefix + "/app",
+		"a=1; Domain=cela.example; Max-Age=5; DOMAIN = x":   "a=1; Max-Age=5; Path=" + prefix + "/",
+		"a=1; Path=" + prefix:                               "a=1; Path=" + prefix + "/",
+		"a=1; Path=" + prefix + "/app":                      "a=1; Path=" + prefix + "/app",
+		"a=1; Path=/v1/sandboxes/victim/http/":              "a=1; Path=" + prefix + "/v1/sandboxes/victim/http/",
+		"a=1; Path=" + prefix + "x":                         "a=1; Path=" + prefix + prefix + "x",
+		"a=1; Path=relative":                                "a=1; Path=" + prefix + "/",
+		"a=1; Path=" + prefix + "/x; Path=/; SameSite=Lax;": "a=1; SameSite=Lax; Path=" + prefix + "/",
+	} {
+		if got := scopeSetCookie(raw, prefix); got != want {
+			t.Errorf("scopeSetCookie(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	h := newTestServer(t, true)
+	ts := serveNode(t, h.srv)
+	runSandbox(t, h.srv, "web", testPort)
+	startApp(t, h.fake, "web", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Set-Cookie", "a=1; Domain=localhost")
+		w.Header().Add("Set-Cookie", "b=2; Path=/app")
+	}))
+	resp := do(t, ts, newRequest(t, h.srv, http.MethodGet, ts.URL+prefix+"/", nil))
+	want := []string{"a=1; Path=" + prefix + "/", "b=2; Path=" + prefix + "/app"}
+	if got := resp.Header.Values("Set-Cookie"); !slices.Equal(got, want) {
+		t.Errorf("Set-Cookie = %q, want %q", got, want)
+	}
+}
+
+func TestLogsRouting(t *testing.T) {
+	h := newTestServer(t, true)
+	edge := serveNode(t, h.srv)
+	owner, ownerFake := addPeer(t, h, "node-2")
+	ownerTS := serveNode(t, owner)
+	if err := h.srv.store.PutNode(context.Background(), model.NodeRecord{Name: "node-2", APIURL: ownerTS.URL}); err != nil {
+		t.Fatal(err)
+	}
+	runSandbox(t, owner, "web", 0)
+	h.fake.setLogs("web", "stale")
+	ownerFake.setLogs("web", "current")
+
+	get := func(name, forwarded string, status int, want string) {
+		t.Helper()
+		req := newRequest(t, h.srv, http.MethodGet, edge.URL+"/v1/sandboxes/"+name+"/logs", nil)
+		if forwarded != "" {
+			req.Header.Set("X-Cela-Forwarded", forwarded)
+		}
+		resp := do(t, edge, req)
+		wantStatus(t, resp, status)
+		if body, _ := io.ReadAll(resp.Body); want != "" && string(body) != want {
+			t.Errorf("%s logs = %q, want %q", name, body, want)
+		}
+	}
+	get("web", "", http.StatusOK, "current")
+	get("web", "1", http.StatusOK, "stale") // loop guard: a forwarded request is served locally
+
+	// Owned here, but sandboxd does not know the box.
+	runSandbox(t, h.srv, "gone", 0)
+	get("gone", "", http.StatusNotFound, "")
+}
+
 func TestHTTPProxyStreaming(t *testing.T) {
 	h := newTestServer(t, true)
 	ts := serveNode(t, h.srv)
@@ -831,4 +901,74 @@ func TestInboundTokenRevokedOnPeerCutsStream(t *testing.T) {
 	sse := openSSERequest(t, ts, tokenRequest(t, h.srv, token, http.MethodGet, ts.URL+"/v1/sandboxes/web/http/sse"))
 	wantStatus(t, do(t, peerTS, newRequest(t, peer, http.MethodDelete, peerTS.URL+"/v1/sandboxes/web/token", nil)), http.StatusNoContent)
 	sse.wantCut(t)
+}
+
+func TestBadTokenReloadIsRateLimited(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	applySandbox(t, h.srv, "web", testPort)
+	reloads := func() uint64 {
+		h.srv.tokenMu.Lock()
+		defer h.srv.tokenMu.Unlock()
+		return h.srv.tokenReloadSeq
+	}
+	start := time.Now()
+	for range 50 {
+		if h.srv.matchInboundToken(ctx, "web", inboundTokenPrefix+"bad") != nil {
+			t.Fatal("bad token accepted")
+		}
+	}
+	if got, limit := reloads(), 1+uint64(time.Since(start)/time.Second); got < 1 || got > limit {
+		t.Fatalf("%d reloads for 50 bad tokens, want 1 to %d", got, limit)
+	}
+
+	// Once the second has passed, a token created on another node is found again.
+	const token = inboundTokenPrefix + "good"
+	sum := sha256.Sum256([]byte(token))
+	if err := h.srv.store.PutInboundTokenHash(ctx, "web", hex.EncodeToString(sum[:])); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.tokenMissMu.Lock()
+	h.srv.tokenMissReload = time.Now().Add(-time.Second)
+	h.srv.tokenMissMu.Unlock()
+	if h.srv.matchInboundToken(ctx, "web", token) == nil {
+		t.Fatal("new token not found after the limit expired")
+	}
+}
+
+func TestMatchInboundTokenConcurrentNewToken(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	applySandbox(t, h.srv, "web", testPort)
+	const token = inboundTokenPrefix + "concurrent"
+	sum := sha256.Sum256([]byte(token))
+	if err := h.srv.store.PutInboundTokenHash(ctx, "web", hex.EncodeToString(sum[:])); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var ok atomic.Int32
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if h.srv.matchInboundToken(ctx, "web", token) != nil {
+				ok.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := ok.Load(); got != n {
+		t.Fatalf("%d of %d concurrent lookups accepted new token, want %d", got, n, n)
+	}
+	h.srv.tokenMu.Lock()
+	reloads := h.srv.tokenReloadSeq
+	h.srv.tokenMu.Unlock()
+	if reloads != 1 {
+		t.Fatalf("got %d reloads for concurrent new-token lookups, want 1", reloads)
+	}
 }

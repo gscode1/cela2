@@ -10,9 +10,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -228,6 +230,9 @@ func TestPortForwardLocation(t *testing.T) {
 		testPrefix + "?x=1":                      "/?x=1",
 		api + testPrefix + "/bar?x=1":            "/bar?x=1",
 		local + testPrefix + "/bar":              "/bar",
+		testPrefix + "//foo/bar":                 "/foo/bar",
+		testPrefix + "///evil.example":           "/evil.example",
+		testPrefix + `/\evil.example`:            "/evil.example",
 		testPrefix + "-other/foo":                testPrefix + "-other/foo",
 		"/login":                                 "/login",
 		"next":                                   "next",
@@ -280,21 +285,137 @@ func TestPortForwardRejectsForeignHostAndOrigin(t *testing.T) {
 	}
 }
 
-func TestPortForwardFailover(t *testing.T) {
-	// A closed listener's port refuses connections.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func TestPortForwardRejectsCrossSiteSubresources(t *testing.T) {
+	local, _ := startForward(t, func(http.ResponseWriter, *http.Request) {})
+	for _, tc := range []struct {
+		site, mode, dest string
+		want             int
+	}{
+		{"cross-site", "no-cors", "image", 403},
+		{"cross-site", "no-cors", "script", 403},
+		{"Cross-Site", "cors", "empty", 403},
+		{"cross-site", "", "", 403},
+		{"cross-site", "navigate", "document", 200},
+		{"same-site", "no-cors", "image", 403},
+		{"Same-Site", "cors", "empty", 403},
+		{"same-site", "", "", 403},
+		{"same-site", "navigate", "document", 200},
+		{"same-origin", "cors", "empty", 200},
+		{"same-origin", "no-cors", "image", 200},
+		{"none", "navigate", "document", 200},
+	} {
+		req := newRequest(t, "GET", local, "")
+		req.Header.Set("Sec-Fetch-Site", tc.site)
+		req.Header.Set("Sec-Fetch-Mode", tc.mode)
+		req.Header.Set("Sec-Fetch-Dest", tc.dest)
+		if got := do(t, req).StatusCode; got != tc.want {
+			t.Errorf("site %q, mode %q, dest %q: status %d, want %d", tc.site, tc.mode, tc.dest, got, tc.want)
+		}
 	}
-	ln.Close()
+}
 
+func TestPortForwardFailover(t *testing.T) {
 	local, _ := startForward(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(w, r.Body)
-	}, "https://"+ln.Addr().String())
+	}, deadEndpoint(t))
 	for range 2 {
 		resp := do(t, newRequest(t, "POST", local, "payload"))
 		if got := readBody(t, resp); resp.StatusCode != 200 || got != "payload" {
 			t.Fatalf("response = %d %q", resp.StatusCode, got)
+		}
+	}
+}
+
+func TestFailoverTransportHungTLSHandshake(t *testing.T) {
+	var hits atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer api.Close()
+	base := api.Client().Transport.(*http.Transport)
+	base.TLSHandshakeTimeout = 100 * time.Millisecond
+	transport := &failoverTransport{base: base}
+	for _, ep := range []string{hungEndpoint(t), api.URL} {
+		u, err := url.Parse(ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport.endpoints = append(transport.endpoints, u)
+	}
+	resp, err := transport.RoundTrip(newRequest(t, "POST", "http://box/", "payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := readBody(t, resp); got != "payload" || hits.Load() != 1 {
+		t.Errorf("body = %q after %d requests", got, hits.Load())
+	}
+}
+
+func TestPortForwardNoFailoverAfterConnecting(t *testing.T) {
+	var hits atomic.Int32
+	dropping := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hits.Add(1)
+		panic(http.ErrAbortHandler) // closes the connection without a response
+	}))
+	defer dropping.Close()
+	// httptest servers share one certificate, so the client trusts both.
+	local, _ := startForward(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) }, dropping.URL)
+	if resp := do(t, newRequest(t, "POST", local, "payload")); resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", resp.StatusCode)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("request sent %d times, want once", hits.Load())
+	}
+}
+
+func TestPortForwardCookies(t *testing.T) {
+	local, _ := startForward(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case testPrefix + "/login":
+			// The API scopes guest cookies like this.
+			w.Header().Add("Set-Cookie", "session=s1; HttpOnly; Path="+testPrefix+"/")
+			w.Header().Add("Set-Cookie", "app=a1; path="+testPrefix+"/app; SameSite=Lax")
+		default:
+			fmt.Fprint(w, r.Header.Get("Cookie"))
+		}
+	})
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	get := func(path string) string {
+		resp, err := client.Get(local + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return readBody(t, resp)
+	}
+	get("/login")
+	if got := get("/"); got != "session=s1" {
+		t.Errorf("cookies for / = %q", got)
+	}
+	if got := get("/app/x"); !strings.Contains(got, "session=s1") || !strings.Contains(got, "app=a1") {
+		t.Errorf("cookies for /app/x = %q", got)
+	}
+}
+
+func TestLocalSetCookie(t *testing.T) {
+	for in, want := range map[string]string{
+		"a=b; Path=" + testPrefix + "/; Secure":  "a=b; Path=/; Secure",
+		"a=b; Path=" + testPrefix:                "a=b; Path=/",
+		"a=b;PATH = " + testPrefix + "/app":      "a=b; Path=/app",
+		"a=b; Path=" + testPrefix + "-other/app": "a=b; Path=" + testPrefix + "-other/app",
+		"a=b; Path=/app":                         "a=b; Path=/app",
+		"path=" + testPrefix + "/; HttpOnly":     "path=" + testPrefix + "/; HttpOnly",
+		"a=b":                                    "a=b",
+	} {
+		if got := localSetCookie(in, testPrefix); got != want {
+			t.Errorf("localSetCookie(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

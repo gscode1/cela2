@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION="${CELA_VERSION:-v0.1.0-alpha}"
+VERSION="${CELA_VERSION:-v0.1.0-alpha.1}"
 REPO="${CELA_REPO:-gscode1/cela2}"
 BASE_URL="${CELA_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 INSTALL_DIR="${CELA_INSTALL_DIR:-${HOME}/.local/bin}"

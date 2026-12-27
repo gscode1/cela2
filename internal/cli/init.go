@@ -36,10 +36,10 @@ type initNode struct {
 	key     []byte
 }
 
-const (
-	defaultVersion = "v0.1.0-alpha"
-	releasesURL    = "https://github.com/gscode1/cela2/releases/download/"
-)
+// defaultVersion is a var because release builds override it with -ldflags -X.
+var defaultVersion = "v0.1.0-alpha.1"
+
+const releasesURL = "https://github.com/gscode1/cela2/releases/download/"
 
 var sshBaseArgs = []string{
 	"-o", "BatchMode=yes",
@@ -116,40 +116,28 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	}
 
 	// Reuse existing CA, admin key, and secrets key on re-init so secrets stay decryptable.
-	var (
-		caCert     *x509.Certificate
-		caKey      *ecdsa.PrivateKey
-		caCertPEM  []byte
-		caKeyPEM   []byte
-		adminKey   string
-		secretsKey string
-		reused     bool
-	)
+	var keys *clusterKeys
 	if !*reset {
-		caCert, caKey, caCertPEM, caKeyPEM, adminKey, secretsKey, reused = loadExistingClusterKeys(nodes[0])
-	}
-	if !reused {
 		var err error
-		caCert, caKey, caCertPEM, caKeyPEM, err = pki.GenerateCA()
+		keys, err = loadExistingClusterKeys(nodes, readRemoteFile)
 		if err != nil {
-			return fmt.Errorf("generate CA: %w", err)
+			return err
 		}
-		adminKey, err = pki.GenerateAdminKey()
-		if err != nil {
-			return fmt.Errorf("generate admin key: %w", err)
-		}
-		secretsKey, err = pki.GenerateSecretsKey()
-		if err != nil {
-			return fmt.Errorf("generate secrets key: %w", err)
-		}
+	}
+	if keys != nil {
+		fmt.Printf("reusing existing CA, admin key, and secrets key from %s\n", keys.source)
 	} else {
-		fmt.Printf("reusing existing CA, admin key, and secrets key from %s\n", nodes[0].target)
+		var err error
+		keys, err = generateClusterKeys()
+		if err != nil {
+			return err
+		}
 	}
 
 	clusterParts := make([]string, 0, len(nodes))
 	endpoints := make([]string, 0, len(nodes))
 	for i := range nodes {
-		certPEM, keyPEM, err := pki.IssueNodeCert(caCert, caKey, nodes[i].name, []string{nodes[i].host})
+		certPEM, keyPEM, err := pki.IssueNodeCert(keys.caCert, keys.caKey, nodes[i].name, []string{nodes[i].host})
 		if err != nil {
 			return fmt.Errorf("issue cert for %s: %w", nodes[i].name, err)
 		}
@@ -165,7 +153,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 
 	// Install binary, PKI, and systemd units on each node.
 	for i := range nodes {
-		if err := installNode(nodes[i], caCertPEM, caKeyPEM, adminKey, secretsKey, initialCluster, singleNode, *reset); err != nil {
+		if err := installNode(nodes[i], keys, initialCluster, singleNode, *reset); err != nil {
 			return fmt.Errorf("install %s (%s): %w", nodes[i].name, nodes[i].target, err)
 		}
 		fmt.Printf("installed %s (%s)\n", nodes[i].name, nodes[i].target)
@@ -179,7 +167,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	}
 
 	// Wait for /healthz (implies embedded etcd ReadyNotify completed) on all 3 nodes.
-	if err := waitClusterHealth(endpoints, caCertPEM, 60*time.Second); err != nil {
+	if err := waitClusterHealth(endpoints, keys.caCertPEM, 60*time.Second); err != nil {
 		return err
 	}
 
@@ -195,13 +183,13 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	}
 	cfgRaw, err := yaml.Marshal(Config{
 		Endpoints: endpoints,
-		CACert:    string(caCertPEM),
-		AdminKey:  adminKey,
+		CACert:    string(keys.caCertPEM),
+		AdminKey:  keys.adminKey,
 	})
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*cfgPath, cfgRaw, 0o600); err != nil {
+	if err := writePrivateFile(*cfgPath, cfgRaw); err != nil {
 		return err
 	}
 
@@ -213,46 +201,154 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	return nil
 }
 
-func loadExistingClusterKeys(n initNode) (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, string, string, bool) {
-	sudo := sudoPrefix(n.useSudo)
-	caCertRaw, err := sshOutput(n.target, sudo+"cat /var/lib/cela/pki/ca.crt")
+// writePrivateFile replaces path in one step. Unlike os.WriteFile, it never keeps the
+// permissions of an existing file, which may be readable by others.
+func writePrivateFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
-		return nil, nil, nil, nil, "", "", false
+		return err
 	}
-	caKeyRaw, err := sshOutput(n.target, sudo+"cat /var/lib/cela/pki/ca.key")
+	defer os.Remove(f.Name())
+	err = f.Chmod(0o600)
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+type clusterKeys struct {
+	source     string // node the keys came from, empty for new keys
+	caCert     *x509.Certificate
+	caKey      *ecdsa.PrivateKey
+	caCertPEM  []byte
+	caKeyPEM   []byte
+	adminKey   string
+	secretsKey string
+}
+
+func generateClusterKeys() (*clusterKeys, error) {
+	var (
+		k   clusterKeys
+		err error
+	)
+	k.caCert, k.caKey, k.caCertPEM, k.caKeyPEM, err = pki.GenerateCA()
 	if err != nil {
-		return nil, nil, nil, nil, "", "", false
+		return nil, fmt.Errorf("generate CA: %w", err)
 	}
-	adminRaw, err := sshOutput(n.target, sudo+"cat /var/lib/cela/pki/admin.key")
+	k.adminKey, err = pki.GenerateAdminKey()
 	if err != nil {
-		return nil, nil, nil, nil, "", "", false
+		return nil, fmt.Errorf("generate admin key: %w", err)
 	}
-	secRaw, err := sshOutput(n.target, sudo+"cat /etc/cela/secrets.key")
+	k.secretsKey, err = pki.GenerateSecretsKey()
 	if err != nil {
-		return nil, nil, nil, nil, "", "", false
+		return nil, fmt.Errorf("generate secrets key: %w", err)
 	}
-	cb, _ := pem.Decode([]byte(caCertRaw))
-	kb, _ := pem.Decode([]byte(caKeyRaw))
-	if cb == nil || kb == nil {
-		return nil, nil, nil, nil, "", "", false
+	return &k, nil
+}
+
+// loadExistingClusterKeys returns the keys already installed on nodes, or nil if no node
+// has any. Anything unclear is an error: new keys would make existing secrets unreadable.
+// read reports found=false only if the file is known to be missing.
+func loadExistingClusterKeys(nodes []initNode, read func(n initNode, path string) (data string, found bool, err error)) (*clusterKeys, error) {
+	var existing *clusterKeys
+	for _, n := range nodes {
+		k, err := readNodeKeys(n, read)
+		if err != nil {
+			return nil, fmt.Errorf("existing keys on %s: %w (fix this, or pass --reset to wipe all cluster data and create new keys)", n.target, err)
+		}
+		if k == nil {
+			continue
+		}
+		if existing == nil {
+			existing = k
+			continue
+		}
+		if !existing.caCert.Equal(k.caCert) || !existing.caKey.Equal(k.caKey) || existing.adminKey != k.adminKey || existing.secretsKey != k.secretsKey {
+			return nil, fmt.Errorf("existing keys on %s and %s differ (fix this, or pass --reset to wipe all cluster data and create new keys)", existing.source, k.source)
+		}
 	}
-	caCert, err := x509.ParseCertificate(cb.Bytes)
+	return existing, nil
+}
+
+// readNodeKeys returns nil if the node has none of the key files.
+func readNodeKeys(n initNode, read func(n initNode, path string) (string, bool, error)) (*clusterKeys, error) {
+	paths := []string{
+		"/var/lib/cela/pki/ca.crt",
+		"/var/lib/cela/pki/ca.key",
+		"/var/lib/cela/pki/admin.key",
+		"/etc/cela/secrets.key",
+	}
+	contents := make([]string, len(paths))
+	var missing []string
+	for i, path := range paths {
+		data, found, err := read(n, path)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+		if !found {
+			missing = append(missing, path)
+		}
+		contents[i] = data
+	}
+	if len(missing) == len(paths) {
+		return nil, nil
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("incomplete, missing %s", strings.Join(missing, ", "))
+	}
+
+	k := &clusterKeys{
+		source:     n.target,
+		caCertPEM:  []byte(contents[0]),
+		caKeyPEM:   []byte(contents[1]),
+		adminKey:   strings.TrimSpace(contents[2]),
+		secretsKey: strings.TrimSpace(contents[3]),
+	}
+	certBlock, _ := pem.Decode(k.caCertPEM)
+	keyBlock, _ := pem.Decode(k.caKeyPEM)
+	if certBlock == nil || keyBlock == nil {
+		return nil, errors.New("ca.crt or ca.key is not valid PEM")
+	}
+	var err error
+	if k.caCert, err = x509.ParseCertificate(certBlock.Bytes); err != nil {
+		return nil, fmt.Errorf("parse ca.crt: %w", err)
+	}
+	if k.caKey, err = x509.ParseECPrivateKey(keyBlock.Bytes); err != nil {
+		return nil, fmt.Errorf("parse ca.key: %w", err)
+	}
+	if !k.caKey.PublicKey.Equal(k.caCert.PublicKey) {
+		return nil, errors.New("ca.key does not belong to ca.crt")
+	}
+	if raw, err := hex.DecodeString(k.adminKey); err != nil || len(raw) != 32 {
+		return nil, errors.New("admin.key must hold 64 hex characters")
+	}
+	if _, err := pki.ParseSecretsKey(k.secretsKey); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+const missingFileMarker = "MISSING"
+
+// readRemoteFile tells a missing file apart from a failed read, which both make cat fail.
+func readRemoteFile(n initNode, path string) (string, bool, error) {
+	out, err := sshOutput(n.target, readFileCommand(path, n.useSudo))
 	if err != nil {
-		return nil, nil, nil, nil, "", "", false
+		return "", false, err
 	}
-	caKey, err := x509.ParseECPrivateKey(kb.Bytes)
-	if err != nil {
-		return nil, nil, nil, nil, "", "", false
+	if out == missingFileMarker {
+		return "", false, nil
 	}
-	adminKey := strings.TrimSpace(adminRaw)
-	secretsKey := strings.TrimSpace(secRaw)
-	if adminKey == "" {
-		return nil, nil, nil, nil, "", "", false
-	}
-	if _, err := pki.ParseSecretsKey(secretsKey); err != nil {
-		return nil, nil, nil, nil, "", "", false
-	}
-	return caCert, caKey, []byte(caCertRaw), []byte(caKeyRaw), adminKey, secretsKey, true
+	return out, true, nil
+}
+
+func readFileCommand(remotePath string, useSudo bool) string {
+	// The test must run inside the sudo'd shell; the SSH user cannot look into 0700 directories.
+	return fmt.Sprintf(`%ssh -c 'if [ -e "$1" ]; then cat "$1"; else printf %s; fi' _ %s`,
+		sudoPrefix(useSudo), missingFileMarker, shellQuote(remotePath))
 }
 
 // checkRemoteHost verifies host prerequisites, installing bubblewrap if it is missing.
@@ -289,33 +385,34 @@ printf '%s %s %s\n' "$(hostname -s)" "$(uname -m)" "$uid"`
 	return fields[0], fields[1], fields[2] != "0", nil
 }
 
-func installNode(n initNode, caCertPEM, caKeyPEM []byte, adminKey, secretsKey, initialCluster string, singleNode, reset bool) error {
+func installNode(n initNode, keys *clusterKeys, initialCluster string, singleNode, reset bool) error {
 	sudo := sudoPrefix(n.useSudo)
+
+	// Upload to /tmp because a non-root SSH user cannot write to /usr/local/bin.
+	tmpBin := fmt.Sprintf("/tmp/cela.new.%d", os.Getpid())
+	stagedBin := fmt.Sprintf("/usr/local/bin/.cela.new.%d", os.Getpid())
+	scpArgs := append(append([]string(nil), sshBaseArgs...), n.binPath, scpTarget(n.target)+":"+tmpBin)
+	if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
+		return fmt.Errorf("scp binary: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	// Before stopping anything: a binary that cannot run here must not replace a working node.
+	if err := sshRun(n.target, stageBinaryCommand(tmpBin, stagedBin, n.useSudo), nil); err != nil {
+		return fmt.Errorf("check binary: %w", err)
+	}
+
 	prep := sudo + "systemctl stop cela-sandbox.service cela.service 2>/dev/null || true"
 	if reset {
 		prep += "; " + sudo + "rm -rf /var/lib/cela /run/cela /etc/cela/secrets.key"
 	}
-	prep += "; " + sudo + "mkdir -p /var/lib/cela/pki /etc/cela && " + sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela"
+	prep += "; " + sudo + "mkdir -p /var/lib/cela/pki /etc/cela && " + sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela && " + sudo + "mv -f " + stagedBin + " /usr/local/bin/cela"
 	if err := sshRun(n.target, prep, nil); err != nil {
-		return fmt.Errorf("prepare dirs: %w", err)
+		return fmt.Errorf("prepare dirs and install binary: %w", err)
 	}
 
-	// Upload to /tmp because a non-root SSH user cannot write to /usr/local/bin.
-	tmpBin := fmt.Sprintf("/tmp/cela.new.%d", os.Getpid())
-	scpArgs := append(append([]string(nil), sshBaseArgs...), n.binPath, n.target+":"+tmpBin)
-	if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
-		return fmt.Errorf("scp binary: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	// mv keeps the uploader's ownership; systemd runs this file as root, so only root may own it.
-	install := fmt.Sprintf("%[1]smv %[2]s /usr/local/bin/cela && %[1]schown root:root /usr/local/bin/cela && %[1]schmod 0755 /usr/local/bin/cela", sudo, tmpBin)
-	if err := sshRun(n.target, install, nil); err != nil {
-		return fmt.Errorf("install binary: %w", err)
-	}
-
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.crt", caCertPEM, "0644", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.crt", keys.caCertPEM, "0644", n.useSudo); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.key", caKeyPEM, "0600", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.key", keys.caKeyPEM, "0600", n.useSudo); err != nil {
 		return err
 	}
 	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.crt", n.cert, "0644", n.useSudo); err != nil {
@@ -324,19 +421,19 @@ func installNode(n initNode, caCertPEM, caKeyPEM []byte, adminKey, secretsKey, i
 	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.key", n.key, "0600", n.useSudo); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/admin.key", []byte(adminKey+"\n"), "0600", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/admin.key", []byte(keys.adminKey+"\n"), "0600", n.useSudo); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/etc/cela/secrets.key", []byte(secretsKey+"\n"), "0600", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/etc/cela/secrets.key", []byte(keys.secretsKey+"\n"), "0600", n.useSudo); err != nil {
 		return err
 	}
 
 	peerHost := formatURLHost(n.host)
 	var execLine string
 	if singleNode {
-		execLine = fmt.Sprintf("/usr/local/bin/cela server --name %s --listen 0.0.0.0:8443 --advertise-url https://%s:8443 --secrets-key /etc/cela/secrets.key --allow-local-state --data-dir /var/lib/cela --run-dir /run/cela", n.name, peerHost)
+		execLine = fmt.Sprintf("/usr/local/bin/cela server --name %s --listen :8443 --advertise-url https://%s:8443 --secrets-key /etc/cela/secrets.key --allow-local-state --data-dir /var/lib/cela --run-dir /run/cela", n.name, peerHost)
 	} else {
-		execLine = fmt.Sprintf("/usr/local/bin/cela server --name %s --listen 0.0.0.0:8443 --advertise-url https://%s:8443 --peer-url https://%s:2380 --initial-cluster %s --peer-tls --secrets-key /etc/cela/secrets.key --data-dir /var/lib/cela --run-dir /run/cela", n.name, peerHost, peerHost, initialCluster)
+		execLine = fmt.Sprintf("/usr/local/bin/cela server --name %s --listen :8443 --advertise-url https://%s:8443 --peer-url https://%s:2380 --initial-cluster %s --peer-tls --secrets-key /etc/cela/secrets.key --data-dir /var/lib/cela --run-dir /run/cela", n.name, peerHost, peerHost, initialCluster)
 	}
 	celaUnit := fmt.Sprintf(`[Unit]
 Description=Cela 2.0 control plane and egress proxy
@@ -466,14 +563,38 @@ func sshOutput(target, script string) (string, error) {
 }
 
 func sshWriteFile(target, remotePath string, data []byte, mode string, useSudo bool) error {
-	// Stream file content over stdin so secrets never appear in process arguments or temp files.
-	return sshRun(target, writeFileCommand(remotePath, mode, useSudo), data)
+	// Stream file content over stdin so secrets never appear in process arguments.
+	return sshRun(target, writeFileCommand(remotePath, mode, len(data), useSudo), data)
 }
 
-func writeFileCommand(remotePath, mode string, useSudo bool) string {
+// writeFileCommand replaces remotePath with size bytes from stdin, or leaves it untouched.
+// A dropped SSH connection looks like a normal end of input, hence the size check.
+func writeFileCommand(remotePath, mode string, size int, useSudo bool) string {
 	// The redirect must run inside the sudo'd shell; outside it would use the SSH user's permissions.
-	return fmt.Sprintf(`%ssh -c 'umask 077 && cat > "$1" && chmod "$2" "$1"' _ %s %s`,
-		sudoPrefix(useSudo), shellQuote(remotePath), shellQuote(mode))
+	const script = `umask 077
+tmp="$1.tmp.$$"
+cat > "$tmp" && [ $(wc -c < "$tmp") -eq "$3" ] && chmod "$2" "$tmp" && mv -f "$tmp" "$1" && exit 0
+rm -f "$tmp"
+echo "writing $1 failed or was cut short" >&2
+exit 1`
+	return fmt.Sprintf("%ssh -c %s _ %s %s %d",
+		sudoPrefix(useSudo), shellQuote(script), shellQuote(remotePath), shellQuote(mode), size)
+}
+
+// stageBinaryCommand moves an uploaded binary to staged and checks that it runs there,
+// removing it if it does not, for example because the node's glibc is too old.
+func stageBinaryCommand(uploaded, staged string, useSudo bool) string {
+	// mv keeps the uploader's ownership; systemd runs this file as root, so only root may own it.
+	// "server -h" always exits with 1, so only its flag list proves that the binary started.
+	const script = `if mv -f "$1" "$2" && chown root:root "$2" && chmod 0755 "$2"; then
+  restorecon -q "$2" 2>/dev/null
+  out=$("$2" server -h 2>&1)
+  case "$out" in *-advertise-url*) exit 0 ;; esac
+  echo "the new binary does not run on this node: $out" >&2
+fi
+rm -f "$1" "$2"
+exit 1`
+	return fmt.Sprintf("%ssh -c %s _ %s %s", sudoPrefix(useSudo), shellQuote(script), shellQuote(uploaded), shellQuote(staged))
 }
 
 func sudoPrefix(useSudo bool) string {
@@ -579,4 +700,12 @@ func formatURLHost(host string) string {
 		return "[" + host + "]"
 	}
 	return host
+}
+
+// scpTarget brackets an IPv6 host, whose colons scp would otherwise take for the path separator.
+func scpTarget(target string) string {
+	if user, host, ok := strings.Cut(target, "@"); ok {
+		return user + "@" + formatURLHost(host)
+	}
+	return formatURLHost(target)
 }

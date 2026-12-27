@@ -36,11 +36,12 @@ func (s *Server) localStatePath(key string) (string, error) {
 	return filepath.Join(base, clean), nil
 }
 
-func (s *Server) stateBackendAvailable(ctx context.Context) bool {
-	if _, err := s.store.GetS3Config(ctx); err == nil {
-		return true
+func (s *Server) stateBackendAvailable(ctx context.Context) (bool, error) {
+	_, err := s.store.GetS3Config(ctx)
+	if errors.Is(err, model.ErrNotFound) {
+		return s.cfg.AllowLocalState, nil
 	}
-	return s.cfg.AllowLocalState
+	return err == nil, err
 }
 
 func (s *Server) loadStateArchive(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
@@ -50,16 +51,27 @@ func (s *Server) loadStateArchive(ctx context.Context, key string, maxBytes int6
 		if cerr != nil {
 			return nil, cerr
 		}
-		return cli.GetObject(ctx, key, maxBytes)
+		archive, gerr := cli.GetObject(ctx, key, maxBytes)
+		if errors.Is(gerr, state.ErrObjectNotFound) && s.cfg.AllowLocalState {
+			// Archives saved before S3 was configured exist only locally.
+			if local, lerr := s.readLocalState(key); !errors.Is(lerr, os.ErrNotExist) {
+				return local, lerr
+			}
+		}
+		return archive, gerr
 	}
 	if errors.Is(err, model.ErrNotFound) && s.cfg.AllowLocalState {
-		p, perr := s.localStatePath(key)
-		if perr != nil {
-			return nil, perr
-		}
-		return os.ReadFile(p)
+		return s.readLocalState(key)
 	}
 	return nil, fmt.Errorf("load S3 config for restore %q: %w", key, err)
+}
+
+func (s *Server) readLocalState(key string) ([]byte, error) {
+	p, err := s.localStatePath(key)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(p)
 }
 
 func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte) error {
@@ -81,6 +93,7 @@ func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte
 		}
 		tmp := p + ".tmp." + randomStateHex4()
 		if err := os.WriteFile(tmp, archive, 0o600); err != nil {
+			_ = os.Remove(tmp)
 			return err
 		}
 		if err := os.Rename(tmp, p); err != nil {
@@ -146,6 +159,10 @@ func (s *Server) removeStateArchives(ctx context.Context, keys []string) error {
 		p, perr := s.localStatePath(key)
 		if perr == nil {
 			perr = os.Remove(p)
+		}
+		// A failed local save has nothing to remove.
+		if errors.Is(perr, os.ErrNotExist) {
+			continue
 		}
 		err = errors.Join(err, perr)
 	}
@@ -221,8 +238,9 @@ func staleStateKeys(keys []string, keepKey string, keepN int) []string {
 			snaps = append(snaps, snapshot{key, rev, ts})
 		}
 	}
+	// The claim revision comes first: clocks differ between nodes, revisions do not.
 	slices.SortFunc(snaps, func(a, b snapshot) int {
-		return cmp.Or(cmp.Compare(b.ts, a.ts), cmp.Compare(b.rev, a.rev), cmp.Compare(b.key, a.key))
+		return cmp.Or(cmp.Compare(b.rev, a.rev), cmp.Compare(b.ts, a.ts), cmp.Compare(b.key, a.key))
 	})
 	var stale []string
 	for i, snap := range snaps {
@@ -280,6 +298,8 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 
 	key := fmt.Sprintf("state/%s/rev-%d-%d-%s.tar.gz", name, claim.Revision, time.Now().UTC().UnixNano(), randomStateHex4())
 	if err := s.putStateArchive(ctx, key, archive); err != nil {
+		// The upload may still have landed, and no record references it yet.
+		s.deleteStateArchive(key)
 		return "", err
 	}
 
@@ -327,8 +347,16 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 		Sandbox: name,
 		Detail:  detail,
 	})
-	s.pruneSandboxStateArchives(name, key, maxStateSnapshots)
 	return key, nil
+}
+
+// ackCommit tells the guest that its commit is saved. After losing the claim it must not:
+// the directory may already belong to the next run of the sandbox, which never saved val.
+func (s *Server) ackCommit(runCtx context.Context, name, val string) error {
+	if runCtx.Err() != nil || !s.isOwnedValid(name) {
+		return store.ErrClaimLost
+	}
+	return state.WriteCommittedFile(s.stateDir(name), val)
 }
 
 func (s *Server) runStateWatcher(saveCtx context.Context, name string, claim model.Claim, limitBytes int64, stopCh <-chan struct{}, doneCh chan<- struct{}) {
@@ -373,20 +401,28 @@ func (s *Server) runStateWatcher(saveCtx context.Context, name string, claim mod
 			continue
 		}
 
-		_, err = s.saveSandboxState(saveCtx, name, claim, limitBytes, val)
+		callCtx, cancel := context.WithTimeout(saveCtx, 60*time.Second)
+		key, err := s.saveSandboxState(callCtx, name, claim, limitBytes, val)
+		cancel()
 		if err == nil {
-			if werr := state.WriteCommittedFile(dir, val); werr == nil {
+			// The guest waits for the ack, so it goes before the slow pruning. A failed
+			// ack is retried below with a new upload, so it must not skip the pruning.
+			err = s.ackCommit(saveCtx, name, val)
+			if !errors.Is(err, store.ErrClaimLost) {
+				s.pruneSandboxStateArchives(name, key, maxStateSnapshots)
+			}
+			if err == nil {
 				lastCommitted = val
 				lastTransientVal = ""
+				continue
 			}
-			continue
 		}
 		if errors.Is(err, store.ErrClaimLost) || errors.Is(err, context.Canceled) {
 			return
 		}
-		if errors.Is(err, state.ErrStateLimitExceeded) {
+		if errors.Is(err, state.ErrStateLimitExceeded) || errors.Is(err, state.ErrInvalidState) {
 			lastLimitErrVal = val
-			fmt.Fprintf(os.Stderr, "%s state save exceeded limit sandbox=%s commit=%s err=%v\n",
+			fmt.Fprintf(os.Stderr, "%s state save rejected sandbox=%s commit=%s err=%v\n",
 				time.Now().UTC().Format(time.RFC3339Nano), name, val, err)
 			continue
 		}

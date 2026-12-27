@@ -52,14 +52,16 @@ func TestClaimsAndCAS(t *testing.T) {
 		t.Fatalf("expected ErrClaimHeld, got %v", err)
 	}
 
-	// VerifyClaim and UpdateSandboxIfClaimed succeed for c1.
+	// VerifyClaim and UpdateSandboxStatusIfClaimed succeed for c1.
 	if ok, err := st.VerifyClaim(ctx, "worker", c1.Revision); err != nil || !ok {
 		t.Fatalf("VerifyClaim(c1): ok=%v err=%v", ok, err)
 	}
-	sb.Node = "node-1"
-	sb.Status = model.StatusRunning
-	if ok, err := st.UpdateSandboxIfClaimed(ctx, sb, c1.Revision); err != nil || !ok {
-		t.Fatalf("UpdateSandboxIfClaimed(c1): ok=%v err=%v", ok, err)
+	setRunning := func(sb *model.Sandbox) {
+		sb.Node = "node-1"
+		sb.Status = model.StatusRunning
+	}
+	if ok, err := st.UpdateSandboxStatusIfClaimed(ctx, "worker", c1.Revision, 0, setRunning); err != nil || !ok {
+		t.Fatalf("UpdateSandboxStatusIfClaimed(c1): ok=%v err=%v", ok, err)
 	}
 
 	// Renewal succeeds.
@@ -98,13 +100,12 @@ func TestClaimsAndCAS(t *testing.T) {
 		t.Fatalf("expected ErrLeaseNotFound for expired lease, got %v", err)
 	}
 
-	// Old revision rejected by VerifyClaim and UpdateSandboxIfClaimed.
+	// Old revision rejected by VerifyClaim and UpdateSandboxStatusIfClaimed.
 	if ok, err := st.VerifyClaim(ctx, "worker", c1.Revision); err != nil || ok {
 		t.Fatalf("expected old VerifyClaim false, got ok=%v err=%v", ok, err)
 	}
-	sb.Node = "node-1"
-	if ok, err := st.UpdateSandboxIfClaimed(ctx, sb, c1.Revision); err != nil || ok {
-		t.Fatalf("expected old UpdateSandboxIfClaimed false, got ok=%v err=%v", ok, err)
+	if ok, err := st.UpdateSandboxStatusIfClaimed(ctx, "worker", c1.Revision, 0, setRunning); err != nil || ok {
+		t.Fatalf("expected old UpdateSandboxStatusIfClaimed false, got ok=%v err=%v", ok, err)
 	}
 
 	// Releasing with old revision must NOT delete c2.
@@ -223,13 +224,13 @@ func TestS3ConfigAndStateCAS(t *testing.T) {
 	}
 
 	// FinishSandboxIfClaimed rejects stale revision c1.
-	ok, err = st.FinishSandboxIfClaimed(ctx, "agent", "node-1", "box-1", 0, c1.Revision)
+	ok, err = st.FinishSandboxIfClaimed(ctx, "agent", "node-1", "box-1", 0, c1.Revision, 0)
 	if err != nil || ok {
 		t.Fatalf("expected stale finish false, got ok=%v err=%v", ok, err)
 	}
 
 	// FinishSandboxIfClaimed with c2 preserves LatestStateKey.
-	ok, err = st.FinishSandboxIfClaimed(ctx, "agent", "node-2", "box-2", 0, c2.Revision)
+	ok, err = st.FinishSandboxIfClaimed(ctx, "agent", "node-2", "box-2", 0, c2.Revision, 0)
 	if err != nil || !ok {
 		t.Fatalf("FinishSandboxIfClaimed c2: ok=%v err=%v", ok, err)
 	}
@@ -319,14 +320,14 @@ func TestApplyGenerationDeleteLeaseAndCrashBackoff(t *testing.T) {
 
 	// RecordCrashIfClaimed increments CrashCount and sets exponential RestartAfter.
 	now := time.Now().UTC()
-	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, now); err != nil || !ok {
+	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, now); err != nil || !ok {
 		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
 	}
 	afterCrash, _ := st.GetSandbox(ctx, "app")
 	if afterCrash.CrashCount != 1 || !afterCrash.RestartAfter.After(now) {
 		t.Fatalf("unexpected crash state: %+v", afterCrash)
 	}
-	if ok, err := st.ResetCrashCountIfClaimed(ctx, "app", c1.Revision); err != nil || !ok {
+	if ok, err := st.ResetCrashCountIfClaimed(ctx, "app", c1.Revision, applied3.Generation); err != nil || !ok {
 		t.Fatalf("ResetCrashCountIfClaimed: ok=%v err=%v", ok, err)
 	}
 	afterReset, _ := st.GetSandbox(ctx, "app")

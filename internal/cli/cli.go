@@ -13,10 +13,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"text/tabwriter"
 	"time"
 
@@ -33,7 +35,7 @@ type Config struct {
 
 func Run(args []string) error {
 	if len(args) == 0 {
-		return usageErr()
+		return errors.New(usage)
 	}
 	cmd := args[0]
 	rest := args[1:]
@@ -53,8 +55,18 @@ func Run(args []string) error {
 		}
 	}
 
-	if cmd == "init" {
+	// Everything that works without a cluster comes before loadConfig, so that new users
+	// see the usage text instead of a missing config file.
+	switch cmd {
+	case "-h", "--help", "help":
+		fmt.Println(usage)
+		return nil
+	case "init":
 		return cmdInit(cfgPath, rest)
+	}
+	run, ok := clusterCommands[cmd]
+	if !ok {
+		return errors.New(usage)
 	}
 
 	cfg, err := loadConfig(cfgPath)
@@ -65,51 +77,32 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
+	return run(client, rest)
+}
 
-	switch cmd {
-	case "apply":
-		if len(rest) != 1 {
-			return errors.New("usage: cela apply <file.yaml>")
-		}
-		return cmdApply(client, rest[0])
-	case "run":
-		return cmdRun(client, rest)
-	case "delete":
-		if len(rest) != 1 {
-			return errors.New("usage: cela delete <sandbox>")
-		}
-		return client.doJSON(context.Background(), http.MethodDelete, "/v1/sandboxes/"+rest[0], nil, nil)
-	case "grant":
-		return cmdGrant(client, rest)
-	case "secret":
-		return cmdSecret(client, rest)
-	case "token":
-		return cmdToken(client, rest)
-	case "s3":
-		return cmdS3(client, rest)
-	case "list":
-		return cmdList(client)
-	case "events":
-		return cmdEvents(client, rest)
-	case "logs":
-		return cmdLogs(client, rest)
-	case "exec":
-		return cmdExec(client, rest)
-	case "port-forward":
-		return cmdPortForward(client, rest)
-	case "demo":
-		return cmdDemo(client, rest)
-	default:
-		return usageErr()
+const usage = "usage: cela [--config path] <init|apply|run|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|server|sandbox>"
+
+var clusterCommands = map[string]func(*apiClient, []string) error{
+	"apply":        cmdApply,
+	"run":          cmdRun,
+	"delete":       cmdDelete,
+	"grant":        cmdGrant,
+	"secret":       cmdSecret,
+	"token":        cmdToken,
+	"s3":           cmdS3,
+	"list":         cmdList,
+	"events":       cmdEvents,
+	"logs":         cmdLogs,
+	"exec":         cmdExec,
+	"port-forward": cmdPortForward,
+	"demo":         cmdDemo,
+}
+
+func cmdApply(c *apiClient, args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: cela apply <file.yaml>")
 	}
-}
-
-func usageErr() error {
-	return errors.New("usage: cela [--config path] <init|apply|run|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|server|sandbox>")
-}
-
-func cmdApply(c *apiClient, file string) error {
-	raw, err := os.ReadFile(file)
+	raw, err := os.ReadFile(args[0])
 	if err != nil {
 		return err
 	}
@@ -125,9 +118,20 @@ func cmdApply(c *apiClient, file string) error {
 	return nil
 }
 
+func cmdDelete(c *apiClient, args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: cela delete <sandbox>")
+	}
+	if err := model.ValidateName(args[0]); err != nil {
+		return err
+	}
+	return c.doJSON(context.Background(), http.MethodDelete, "/v1/sandboxes/"+url.PathEscape(args[0]), nil, nil)
+}
+
 func cmdGrant(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela grant <add|remove> <sandbox> <host> [--port 443] [--secret name] [--allow-private]")
 	if len(args) < 3 {
-		return errors.New("usage: cela grant <add|remove> <sandbox> <host> [--port 443] [--secret name]")
+		return usage
 	}
 	action, sandbox, host := args[0], args[1], args[2]
 	fs := flag.NewFlagSet("grant", flag.ContinueOnError)
@@ -137,10 +141,19 @@ func cmdGrant(c *apiClient, args []string) error {
 	if err := fs.Parse(args[3:]); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return usage
+	}
+	if err := model.ValidateName(sandbox); err != nil {
+		return err
+	}
+	if strings.TrimSpace(host) == "" {
+		return errors.New("host cannot be empty")
+	}
 	switch action {
 	case "add":
 		var g model.Grant
-		err := c.doJSON(context.Background(), http.MethodPost, "/v1/sandboxes/"+sandbox+"/grants", model.GrantSpec{
+		err := c.doJSON(context.Background(), http.MethodPost, "/v1/sandboxes/"+url.PathEscape(sandbox)+"/grants", model.GrantSpec{
 			Host:         host,
 			Port:         *port,
 			Secret:       *secret,
@@ -166,7 +179,7 @@ func cmdGrant(c *apiClient, args []string) error {
 		fmt.Printf("grant removed: %s -> %s:%d\n", sandbox, host, *port)
 		return nil
 	default:
-		return errors.New("usage: cela grant <add|remove> <sandbox> <host>")
+		return usage
 	}
 }
 
@@ -211,8 +224,9 @@ func cmdSecret(c *apiClient, args []string) error {
 }
 
 func cmdSecretSet(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela secret set <name> --host <host> --header <header>")
 	if len(args) == 0 {
-		return errors.New("usage: cela secret set <name> --host <host> --header <header>")
+		return usage
 	}
 	name := args[0]
 	fs := flag.NewFlagSet("secret set", flag.ContinueOnError)
@@ -220,6 +234,9 @@ func cmdSecretSet(c *apiClient, args []string) error {
 	header := fs.String("header", "", "HTTP header name")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return usage
 	}
 	if *host == "" || *header == "" {
 		return errors.New("--host and --header are required")
@@ -286,11 +303,15 @@ func cmdToken(c *apiClient, args []string) error {
 }
 
 func cmdS3(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela s3 <set|show>")
 	if len(args) == 0 {
-		return errors.New("usage: cela s3 <set|show>")
+		return usage
 	}
 	switch args[0] {
 	case "show":
+		if len(args) != 1 {
+			return usage
+		}
 		var meta model.S3ConfigMeta
 		if err := c.doJSON(context.Background(), http.MethodGet, "/v1/s3", nil, &meta); err != nil {
 			return err
@@ -304,6 +325,9 @@ func cmdS3(c *apiClient, args []string) error {
 		region := fs.String("region", "us-east-1", "S3 region")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: cela s3 set --endpoint <url> --bucket <name> [--region us-east-1]")
 		}
 		if *endpoint == "" || *bucket == "" {
 			return errors.New("--endpoint and --bucket are required")
@@ -326,7 +350,7 @@ func cmdS3(c *apiClient, args []string) error {
 		fmt.Printf("s3 configured: endpoint=%s bucket=%s region=%s\n", meta.Endpoint, meta.Bucket, meta.Region)
 		return nil
 	default:
-		return errors.New("usage: cela s3 <set|show>")
+		return usage
 	}
 }
 
@@ -366,7 +390,7 @@ func readS3Credentials() (string, string, error) {
 	return akS, skS, nil
 }
 
-func cmdList(c *apiClient) error {
+func cmdList(c *apiClient, _ []string) error {
 	var list []model.Sandbox
 	if err := c.doJSON(context.Background(), http.MethodGet, "/v1/sandboxes", nil, &list); err != nil {
 		return err
@@ -389,6 +413,9 @@ func cmdEvents(c *apiClient, args []string) error {
 	limit := fs.Int("limit", 100, "max events")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: cela events [-f] [--limit 100]")
 	}
 	path := fmt.Sprintf("/v1/events?limit=%d", *limit)
 	if !*follow {
@@ -426,6 +453,7 @@ func printEvent(ev model.Event) {
 }
 
 func cmdLogs(c *apiClient, args []string) error {
+	usage := errors.New("usage: cela logs <sandbox> [-f]")
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
 	follow := fs.Bool("f", false, "follow logs")
 	var name string
@@ -435,13 +463,15 @@ func cmdLogs(c *apiClient, args []string) error {
 			flagArgs = append(flagArgs, a)
 		} else if name == "" {
 			name = a
+		} else {
+			return usage
 		}
 	}
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
 	if name == "" {
-		return errors.New("usage: cela logs <sandbox> [-f]")
+		return usage
 	}
 	path := "/v1/sandboxes/" + url.PathEscape(name) + "/logs"
 	if *follow {
@@ -532,6 +562,15 @@ func newClient(cfg Config) (*apiClient, error) {
 	}, nil
 }
 
+type apiError struct {
+	status  int
+	message string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.status, e.message)
+}
+
 func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any) error {
 	var body []byte
 	var err error
@@ -541,15 +580,36 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any
 			return err
 		}
 	}
+	resp, err := c.send(ctx, method, path, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+func (c *apiClient) doStream(ctx context.Context, path string) (*http.Response, error) {
+	return c.send(ctx, http.MethodGet, path, nil)
+}
+
+// send tries the endpoints in order and returns the first successful response, whose body
+// the caller must close. If all fail, an answer from a node is preferred over a connection
+// error, because it says more.
+func (c *apiClient) send(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	readOnly := method == http.MethodGet || method == http.MethodHead
 	var lastErr error
 	for _, ep := range c.endpoints {
+		tctx, connected := traceConnected(ctx)
 		var r io.Reader
 		if body != nil {
 			r = bytes.NewReader(body)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(ep, "/")+path, r)
+		req, err := http.NewRequestWithContext(tctx, method, strings.TrimRight(ep, "/")+path, r)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.adminKey)
 		if body != nil {
@@ -557,41 +617,39 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
-			lastErr = err
+			// The server may have acted on a request whose response was lost, so repeating
+			// it could, for example, run an exec twice.
+			if !readOnly && connected.Load() {
+				return nil, err
+			}
+			var apiErr *apiError
+			if !errors.As(lastErr, &apiErr) {
+				lastErr = err
+			}
 			continue
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			msg, _ := io.ReadAll(resp.Body)
-			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(bytes.TrimSpace(msg)))
+		if resp.StatusCode < 300 {
+			return resp, nil
 		}
-		if out != nil {
-			return json.NewDecoder(resp.Body).Decode(out)
+		msg, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		lastErr = &apiError{status: resp.StatusCode, message: string(bytes.TrimSpace(msg))}
+		if !readOnly || resp.StatusCode < 500 {
+			return nil, lastErr
 		}
-		return nil
-	}
-	return lastErr
-}
-
-func (c *apiClient) doStream(ctx context.Context, path string) (*http.Response, error) {
-	var lastErr error
-	for _, ep := range c.endpoints {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(ep, "/")+path, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+c.adminKey)
-		resp, err := c.http.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if resp.StatusCode >= 300 {
-			msg, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(bytes.TrimSpace(msg)))
-		}
-		return resp, nil
 	}
 	return nil, lastErr
+}
+
+// traceConnected reports through the returned flag whether a request got a connection,
+// TLS handshake included. While it is false the request was never sent, so repeating it
+// on another endpoint is safe.
+func traceConnected(ctx context.Context) (context.Context, *atomic.Bool) {
+	connected := new(atomic.Bool)
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		// The transport asks again only if repeating the request is safe, for example when
+		// a reused connection turned out to be closed, so the earlier one no longer counts.
+		GetConn: func(string) { connected.Store(false) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}), connected
 }

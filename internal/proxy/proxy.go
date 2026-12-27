@@ -24,14 +24,25 @@ import (
 	"github.com/gscode1/cela2/internal/pki"
 )
 
+const (
+	maxHostLen        = 253
+	maxHostPortLen    = maxHostLen + len(".:65535")
+	maxEventDetailLen = 512
+
+	maxMITMHeaderBytes = 64 * 1024 // per guest request
+)
+
 type Options struct {
-	Minter          *pki.CertMinter
-	OnEvent         func(model.Event)
-	OwnerCheck      func(sandbox string) bool
-	ConnectTimeout  time.Duration
-	ResolveTimeout  time.Duration
-	TestUpstreams   map[string]string // optional "host:port" -> "addr:port" (bypasses SSRF check for mapped hosts only)
-	TestUpstreamCAs *x509.CertPool    // optional extra roots for TestUpstreams
+	Minter             *pki.CertMinter
+	OnEvent            func(model.Event)
+	OwnerCheck         func(sandbox string) bool
+	ConnectTimeout     time.Duration
+	ResolveTimeout     time.Duration
+	HandshakeTimeout   time.Duration     // guest and MITM upstream TLS handshakes; default 10s
+	HalfCloseTimeout   time.Duration     // tunnel idle limit after one side finishes; default 30s
+	MaxConnsPerSandbox int               // default 256
+	TestUpstreams      map[string]string // optional "host:port" -> "addr:port" (bypasses SSRF check for mapped hosts only)
+	TestUpstreamCAs    *x509.CertPool    // optional extra roots for TestUpstreams
 }
 
 type snapshot struct {
@@ -57,6 +68,7 @@ type Proxy struct {
 	mu         sync.Mutex
 	tokens     map[string]string // sandbox -> token
 	conns      map[uint64]*connEntry
+	active     map[string]int // sandbox -> connections in use, including ones still dialing
 	nextConnID atomic.Uint64
 	resolver   *net.Resolver
 }
@@ -70,6 +82,15 @@ func New(opts Options) (*Proxy, error) {
 	}
 	if opts.ResolveTimeout == 0 {
 		opts.ResolveTimeout = 5 * time.Second
+	}
+	if opts.HandshakeTimeout == 0 {
+		opts.HandshakeTimeout = 10 * time.Second
+	}
+	if opts.HalfCloseTimeout == 0 {
+		opts.HalfCloseTimeout = 30 * time.Second
+	}
+	if opts.MaxConnsPerSandbox == 0 {
+		opts.MaxConnsPerSandbox = 256
 	}
 	if opts.TestUpstreams != nil {
 		norm := make(map[string]string, len(opts.TestUpstreams))
@@ -86,6 +107,7 @@ func New(opts Options) (*Proxy, error) {
 		opts:     opts,
 		tokens:   make(map[string]string),
 		conns:    make(map[uint64]*connEntry),
+		active:   make(map[string]int),
 		resolver: &net.Resolver{},
 	}
 	p.snap.Store(&snapshot{
@@ -203,6 +225,26 @@ func (p *Proxy) removeConn(id uint64) {
 	p.mu.Unlock()
 }
 
+// acquireConn reserves a connection slot; the caller must releaseConn on success.
+func (p *Proxy) acquireConn(sandbox string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active[sandbox] >= p.opts.MaxConnsPerSandbox {
+		return false
+	}
+	p.active[sandbox]++
+	return true
+}
+
+func (p *Proxy) releaseConn(sandbox string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.active[sandbox]--
+	if p.active[sandbox] == 0 {
+		delete(p.active, sandbox)
+	}
+}
+
 func (p *Proxy) judge(e *connEntry) string {
 	p.mu.Lock()
 	_, active := p.tokens[e.sandbox]
@@ -270,6 +312,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox lease is no longer valid", http.StatusForbidden)
 		return
 	}
+	if len(r.Host) > maxHostPortLen {
+		p.rejectLongHost(w, sandbox, r.Host)
+		return
+	}
 	if r.Method != http.MethodConnect {
 		host := model.NormalizeHost(r.URL.Hostname())
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Detail: "only HTTPS CONNECT is allowed"})
@@ -283,13 +329,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "destination needs host:port", http.StatusBadRequest)
 		return
 	}
+	host := model.NormalizeHost(rawHost)
+	if len(host) > maxHostLen {
+		p.rejectLongHost(w, sandbox, host)
+		return
+	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: rawHost, Detail: "invalid port"})
+		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Detail: "invalid port"})
 		http.Error(w, "invalid port", http.StatusBadRequest)
 		return
 	}
-	host := model.NormalizeHost(rawHost)
 	snap := p.snap.Load()
 	grant, ok := snap.grants[grantLookupKey(sandbox, host, port)]
 	if !ok {
@@ -307,6 +357,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden: "+err.Error(), http.StatusForbidden)
 		return
 	}
+
+	if !p.acquireConn(sandbox) {
+		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: "too many connections"})
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
+	defer p.releaseConn(sandbox)
 
 	if grant.Secret != "" {
 		sec, ok := snap.secrets[grant.Secret]
@@ -337,6 +394,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.serveTunnel(w, sandbox, host, port, dialAddr, grant.AllowPrivate)
+}
+
+func (p *Proxy) rejectLongHost(w http.ResponseWriter, sandbox, host string) {
+	p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Detail: "host too long"})
+	http.Error(w, "host too long", http.StatusBadRequest)
 }
 
 func (p *Proxy) resolveChecked(ctx context.Context, host string, port int, allowPrivate bool) (string, bool, error) {
@@ -414,17 +476,34 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, sandbox, host string, port in
 	}
 	p.emit(model.Event{Type: model.EventEgressAllowed, Sandbox: sandbox, Host: host, Port: port})
 
+	// A peer that never finishes its half would otherwise pin both sockets forever.
+	var halfClosed atomic.Bool
+	extend := func() {
+		deadline := time.Now().Add(p.opts.HalfCloseTimeout)
+		_ = clientConn.SetDeadline(deadline)
+		_ = up.SetDeadline(deadline)
+	}
+	finish := func(dst net.Conn) {
+		closeWrite(dst)
+		halfClosed.Store(true)
+		extend()
+	}
+	onData := func() {
+		if halfClosed.Load() {
+			extend()
+		}
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(up, clientBuf)
-		closeWrite(up)
+		_, _ = io.Copy(up, &activityReader{r: clientBuf, onData: onData})
+		finish(up)
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, up)
-		closeWrite(clientConn)
+		_, _ = io.Copy(clientConn, &activityReader{r: up, onData: onData})
+		finish(clientConn)
 	}()
 	wg.Wait()
 }
@@ -475,7 +554,9 @@ func (p *Proxy) serveMITM(w http.ResponseWriter, sandbox, host string, port int,
 				tlsCfg.RootCAs = p.opts.TestUpstreamCAs
 			}
 			uc := tls.Client(raw, tlsCfg)
-			if err := uc.HandshakeContext(ctx); err != nil {
+			hsCtx, hsCancel := context.WithTimeout(ctx, p.opts.HandshakeTimeout)
+			defer hsCancel()
+			if err := uc.HandshakeContext(hsCtx); err != nil {
 				_ = raw.Close()
 				return nil, err
 			}
@@ -518,16 +599,25 @@ func (p *Proxy) serveMITM(w http.ResponseWriter, sandbox, host string, port int,
 		return
 	}
 
-	if err := tlsConn.HandshakeContext(connCtx); err != nil {
+	hsCtx, hsCancel := context.WithTimeout(connCtx, p.opts.HandshakeTimeout)
+	err = tlsConn.HandshakeContext(hsCtx)
+	hsCancel()
+	if err != nil {
 		return
 	}
 
-	br := bufio.NewReader(tlsConn)
+	limited := &headerLimitReader{r: tlsConn}
+	br := bufio.NewReader(limited)
 	for {
+		limited.start(maxMITMHeaderBytes - br.Buffered())
 		req, err := http.ReadRequest(br)
 		if err != nil {
+			if limited.exceeded {
+				_, _ = io.WriteString(tlsConn, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			}
 			return
 		}
+		limited.stop()
 		if reason := p.judge(entry); reason != "" {
 			_ = req.Body.Close()
 			p.emit(model.Event{Type: model.EventEgressRevoked, Sandbox: sandbox, Host: host, Port: port, Detail: reason})
@@ -555,6 +645,34 @@ func (p *Proxy) serveMITM(w http.ResponseWriter, sandbox, host string, port int,
 		req.Header.Del("Connection")
 		req.Header.Set(sec.Header, sec.Value)
 
+		// Once the request is read, only the next one or a disconnect can arrive. An
+		// abandoned request must not hold its upstream call and connection slot.
+		watchDone := make(chan struct{})
+		watchGuest := func() {
+			go func() {
+				defer close(watchDone)
+				if _, err := br.Peek(1); err != nil {
+					cancel()
+				}
+			}()
+		}
+		var body *eofTracker
+		if req.Body != nil && req.Body != http.NoBody {
+			body = &eofTracker{ReadCloser: req.Body, onEOF: watchGuest}
+			req.Body = body
+		} else {
+			watchGuest()
+		}
+		// The guest may hold its body back until it sees this, and the transport would
+		// not pass on an interim response from upstream.
+		if strings.EqualFold(req.Header.Get("Expect"), "100-continue") {
+			req.Header.Del("Expect")
+			if req.ProtoAtLeast(1, 1) {
+				if _, err := io.WriteString(tlsConn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+					return
+				}
+			}
+		}
 		resp, err := tr.RoundTrip(req.WithContext(connCtx))
 		if err != nil {
 			if connCtx.Err() != nil {
@@ -565,13 +683,21 @@ func (p *Proxy) serveMITM(w http.ResponseWriter, sandbox, host string, port int,
 		}
 		p.emit(model.Event{Type: model.EventEgressAllowed, Sandbox: sandbox, Host: host, Port: port, Detail: "mitm"})
 
-		keepAlive := !req.Close && !resp.Close && req.ProtoAtLeast(1, 1)
-		if err := writeMITMResponse(tlsConn, resp, keepAlive); err != nil {
+		// On an early response the transport may still be reading the request body
+		// from br, so reading the next request from it would race.
+		bodyDone := body == nil || body.eof.Load()
+		keepAlive := bodyDone && !req.Close && !resp.Close && req.ProtoAtLeast(1, 1)
+		if err := writeMITMResponse(tlsConn, req, resp, keepAlive); err != nil {
 			_ = resp.Body.Close()
 			return
 		}
 		_ = resp.Body.Close()
 		if !keepAlive {
+			return
+		}
+		// The watcher reads from br too, so it must be done before the next request is read.
+		<-watchDone
+		if connCtx.Err() != nil {
 			return
 		}
 	}
@@ -588,7 +714,7 @@ var hopHeaders = map[string]bool{
 	"Upgrade":             true,
 }
 
-func writeMITMResponse(dst io.Writer, resp *http.Response, keepAlive bool) error {
+func writeMITMResponse(dst io.Writer, req *http.Request, resp *http.Response, keepAlive bool) error {
 	var hdr strings.Builder
 	fmt.Fprintf(&hdr, "HTTP/1.1 %s\r\n", resp.Status)
 	for k, vals := range resp.Header {
@@ -602,7 +728,10 @@ func writeMITMResponse(dst io.Writer, resp *http.Response, keepAlive bool) error
 			fmt.Fprintf(&hdr, "%s: %s\r\n", k, v)
 		}
 	}
-	useChunked := resp.ContentLength < 0 && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified
+	noBody := resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified ||
+		req.Method == http.MethodHead
+	// HTTP/1.0 clients do not know chunked encoding; for them the close ends the body.
+	useChunked := resp.ContentLength < 0 && !noBody && req.ProtoAtLeast(1, 1)
 	if useChunked {
 		hdr.WriteString("Transfer-Encoding: chunked\r\n")
 	}
@@ -615,7 +744,7 @@ func writeMITMResponse(dst io.Writer, resp *http.Response, keepAlive bool) error
 	if _, err := io.WriteString(dst, hdr.String()); err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+	if noBody {
 		return nil
 	}
 
@@ -647,8 +776,18 @@ func writeMITMResponse(dst io.Writer, resp *http.Response, keepAlive bool) error
 
 func (p *Proxy) emit(ev model.Event) {
 	if p.opts.OnEvent != nil {
+		ev.Host = clamp(ev.Host, maxHostLen)
+		ev.Detail = clamp(ev.Detail, maxEventDetailLen)
 		p.opts.OnEvent(ev)
 	}
+}
+
+// clamp copies the kept prefix so a stored event does not pin the oversized original.
+func clamp(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.Clone(s[:n])
 }
 
 func grantLookupKey(sandbox, host string, port int) string {
@@ -671,6 +810,60 @@ type bufferedConn struct {
 }
 
 func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+// activityReader calls onData whenever data arrives.
+type activityReader struct {
+	r      io.Reader
+	onData func()
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.onData()
+	}
+	return n, err
+}
+
+// headerLimitReader fails reads past the limit between start and stop, because
+// http.ReadRequest itself accepts headers of any size.
+type headerLimitReader struct {
+	r         io.Reader
+	limiting  bool
+	remaining int
+	exceeded  bool
+}
+
+func (l *headerLimitReader) start(limit int) { l.limiting, l.remaining = true, limit }
+func (l *headerLimitReader) stop()           { l.limiting = false }
+
+func (l *headerLimitReader) Read(p []byte) (int, error) {
+	if !l.limiting {
+		return l.r.Read(p)
+	}
+	if l.remaining <= 0 {
+		l.exceeded = true
+		return 0, errors.New("request header too large")
+	}
+	n, err := l.r.Read(p[:min(len(p), l.remaining)])
+	l.remaining -= n
+	return n, err
+}
+
+// eofTracker records that a request body was read to its end and then calls onEOF once.
+type eofTracker struct {
+	io.ReadCloser
+	eof   atomic.Bool
+	onEOF func()
+}
+
+func (t *eofTracker) Read(p []byte) (int, error) {
+	n, err := t.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) && t.eof.CompareAndSwap(false, true) {
+		t.onEOF()
+	}
+	return n, err
+}
 
 type trackedUpstream struct {
 	net.Conn
