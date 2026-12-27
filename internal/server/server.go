@@ -105,6 +105,7 @@ type Server struct {
 	inboundTokens   map[string]*inboundTokenEntry // by sandbox name
 	tokenReloadSeq  uint64                        // last reload started
 	tokenAppliedSeq uint64                        // newest reload applied
+	tokenMissReload time.Time                     // last reload caused by an unknown token
 
 	purged bool // no orphan purge is due; used only by the reconcile goroutine
 
@@ -112,6 +113,7 @@ type Server struct {
 	owned        map[string]*ownedSandbox
 	pendingStop  map[string]bool
 	claiming     map[string]bool
+	logBoxes     map[string]bool // exited boxes kept for `cela logs`
 	backoffUntil map[string]time.Time
 	imageState   map[string]string // image -> "" | "pulling" | "ready"
 	imageRetry   map[string]time.Time
@@ -231,6 +233,7 @@ func Run(ctx context.Context, cfg Config) error {
 		owned:          make(map[string]*ownedSandbox),
 		pendingStop:    make(map[string]bool),
 		claiming:       make(map[string]bool),
+		logBoxes:       make(map[string]bool),
 		backoffUntil:   make(map[string]time.Time),
 		imageState:     make(map[string]string),
 		imageRetry:     make(map[string]time.Time),
@@ -254,6 +257,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := s.reloadInboundTokens(ctx); err != nil {
 		return err
 	}
+
+	state.CleanUnpackTempDirs(filepath.Join(cfg.DataDir, "state"))
 
 	go s.runEventWriter(ctx)
 	go s.runEventAggregator(ctx)
@@ -442,7 +447,13 @@ func (s *Server) runEventWriter(ctx context.Context) {
 	}
 }
 
-func (s *Server) reloadPolicy(ctx context.Context) error {
+func (s *Server) reloadPolicy(ctx context.Context) (err error) {
+	// Most callers can only wait for the next resync, so report the failure here.
+	defer func() {
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s policy reload failed: %v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+		}
+	}()
 	s.policyMu.Lock()
 	s.policyReloadSeq++
 	seq := s.policyReloadSeq
@@ -452,9 +463,15 @@ func (s *Server) reloadPolicy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	secrets, err := s.store.ListSecrets(ctx)
+	// The proxy refuses grants whose secret is missing, so an unreadable secret
+	// blocks only its own grants and not the revocation of others.
+	secrets, badKeys, err := s.store.ListSecretsBestEffort(ctx)
 	if err != nil {
 		return err
+	}
+	if len(badKeys) > 0 {
+		fmt.Fprintf(os.Stderr, "%s unreadable secrets skipped: %s\n",
+			time.Now().UTC().Format(time.RFC3339Nano), strings.Join(badKeys, ", "))
 	}
 
 	s.policyMu.Lock()
@@ -719,6 +736,7 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.owned, name)
 	}
+	delete(s.logBoxes, name)
 	s.mu.Unlock()
 	_ = s.sandboxd.Stop(r.Context(), name)
 	_ = os.RemoveAll(s.stateDir(name))
@@ -887,9 +905,12 @@ func (s *Server) handleRemoveGrant(w http.ResponseWriter, r *http.Request) {
 	sandbox := r.PathValue("name")
 	host := model.NormalizeHost(r.PathValue("host"))
 	port := 443
-	if ps := r.URL.Query().Get("port"); ps != "" {
-		if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 65535 {
-			port = n
+	if q := r.URL.Query(); q.Has("port") {
+		var err error
+		port, err = strconv.Atoi(q.Get("port"))
+		if err != nil || port < 1 || port > 65535 {
+			http.Error(w, fmt.Sprintf("invalid port %q", q.Get("port")), http.StatusBadRequest)
+			return
 		}
 	}
 	deleted, err := s.store.DeleteGrant(r.Context(), sandbox, host, port)

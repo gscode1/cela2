@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -331,7 +333,10 @@ func TestPeerURLWithHostname(t *testing.T) {
 func TestPeerListenURLs(t *testing.T) {
 	for advertised, want := range map[string]string{
 		"http://127.0.0.1:2380":      "http://127.0.0.1:2380",
+		"http://127.0.0.2:2380":      "http://127.0.0.2:2380",
 		"http://[::1]:2380":          "http://[::1]:2380",
+		"http://localhost:2380":      "http://127.0.0.1:2380",
+		"http://LocalHost:2380":      "http://127.0.0.1:2380",
 		"https://node-1.lan:2380":    "https://0.0.0.0:2380",
 		"https://203.0.113.7:2380":   "https://0.0.0.0:2380",
 		"https://[2001:db8::7]:2380": "https://[::]:2380",
@@ -485,5 +490,66 @@ func TestDeleteSecretDetectsConcurrentGrant(t *testing.T) {
 	}
 	if deleted, err := st.DeleteSecret(ctx, "key"); err != nil || !deleted {
 		t.Fatalf("delete with unrelated grant: deleted=%v err=%v", deleted, err)
+	}
+}
+
+func TestApplyManyGrants(t *testing.T) {
+	st, ctx := openTestStore(t)
+	m := model.SandboxManifest{Sandbox: "web", Image: "alpine:3.21"}
+	for i := range 300 {
+		m.Grants = append(m.Grants, model.GrantSpec{Host: fmt.Sprintf("h%d.example.com", i)})
+	}
+	sb, grants, err := model.ManifestToModel(m, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second apply deletes all of them in one transaction.
+	for _, want := range [][]model.Grant{grants, nil} {
+		if _, err := st.ApplySandbox(ctx, sb, want); err != nil {
+			t.Fatalf("apply %d grants: %v", len(want), err)
+		}
+		if got, err := st.ListGrantsForSandbox(ctx, "web"); err != nil || len(got) != len(want) {
+			t.Fatalf("stored %d grants, err=%v, want %d", len(got), err, len(want))
+		}
+	}
+}
+
+func TestListSecretsBestEffort(t *testing.T) {
+	st, ctx := openTestStore(t)
+	sealer, err := NewSealer(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.sealer = sealer
+	for _, name := range []string{"a", "b", "c"} {
+		if err := st.PutSecret(ctx, model.Secret{Name: name, Host: "example.com", Header: "X-Key", Value: "v-" + name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notJSON, err := sealer.Seal("/secrets/c", []byte("not json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, val := range map[string]string{"/secrets/a": "garbage", "/secrets/c": string(notJSON)} {
+		if _, err := st.client.Put(ctx, key, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	secrets, badKeys, err := st.ListSecretsBestEffort(ctx)
+	if err != nil || len(secrets) != 1 || secrets[0].Value != "v-b" {
+		t.Fatalf("secrets = %d, err = %v, want only b", len(secrets), err)
+	}
+	if want := []string{"/secrets/a", "/secrets/c"}; !slices.Equal(badKeys, want) {
+		t.Fatalf("badKeys = %v, want %v", badKeys, want)
+	}
+	if _, err := st.ListSecrets(ctx); err == nil {
+		t.Fatal("ListSecrets must still report unreadable records")
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := st.ListSecretsBestEffort(canceled); err == nil {
+		t.Fatal("expected a transport error")
 	}
 }

@@ -150,8 +150,17 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 	// Stop locally owned sandboxes that were deleted, finished, or updated to a newer spec generation.
 	for _, o := range s.snapshotOwned() {
 		sb, exists := sbByName[o.name]
-		if !exists || sb.DesiredState != model.DesiredRunning || sb.Generation > o.generation {
+		c, held := claimByName[o.name]
+		switch {
+		case exists && sb.DesiredState == model.DesiredFinished && sb.BoxID == o.boxID:
+			// Marked finished, but this node missed the reply or has not released it yet.
+			s.releaseFinished(ctx, o.name, o.claim)
+		case !exists || sb.DesiredState != model.DesiredRunning || sb.Generation > o.generation:
 			s.stopAndRelease(ctx, o.name, o.claim)
+		case !o.fencing && (!held || c.Revision != o.claim.Revision):
+			// Deleted and applied again, or claimed after the list above. The renewal
+			// checks the current claim and fences if it is lost.
+			go s.renewOne(ctx, o.name, o.claim)
 		}
 	}
 
@@ -170,10 +179,15 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			if s.isOwnedOrClaiming(st.Name) {
 				continue
 			}
-			_, exists := sbByName[st.Name]
-			c, held := claimByName[st.Name]
+			sb, exists := sbByName[st.Name]
+			lastNode := sb.Node
+			if c, held := claimByName[st.Name]; held {
+				lastNode = c.Node
+			}
 			// An exited box is kept for its logs until another node runs the sandbox.
-			if exists && st.Exited && (!held || c.Node == s.cfg.Name) {
+			keep := exists && st.Exited && lastNode == s.cfg.Name
+			s.setLogBox(st.Name, keep)
+			if keep {
 				continue
 			}
 			dctx, dcancel := context.WithTimeout(ctx, 3*time.Second)
@@ -183,8 +197,11 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 				_ = os.RemoveAll(s.stateDir(st.Name))
 			}
 		}
+		if s.dropLostLogBoxes(stByName) {
+			s.purged = false
+		}
 		for _, o := range ownedBefore {
-			if o.starting || s.isFencingOrGone(o.name, o.claim.Revision) {
+			if o.starting || o.finishing || s.isFencingOrGone(o.name, o.claim.Revision) {
 				continue
 			}
 			sb, exists := sbByName[o.name]
@@ -198,13 +215,23 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 				s.crashAndRelease(ctx, o, "box_missing")
 				s.purged = false
 			case !st.Exited:
+				// The update after start may have failed.
+				if sb.BoxID != o.boxID || sb.Status != model.StatusRunning {
+					_, _ = s.markRunning(ctx, o.name, o.claim, o.generation, o.boxID)
+				}
 				if sb.CrashCount > 0 && !o.startedAt.IsZero() && time.Since(o.startedAt) > 30*time.Second {
 					uctx, ucancel := context.WithTimeout(ctx, 3*time.Second)
 					_, _ = s.store.ResetCrashCountIfClaimed(uctx, o.name, o.claim.Revision, o.generation)
 					ucancel()
 				}
 			case st.ExitCode != nil && *st.ExitCode == 0:
-				s.finishExited(ctx, o, sb.StateLimitBytes, st)
+				// In the background, so that a slow S3 does not hold up the other sandboxes.
+				if s.tryMarkFinishing(o.name, o.claim.Revision) {
+					go func() {
+						defer s.clearFinishing(o.name, o.claim.Revision)
+						s.finishExited(ctx, o, sb.StateLimitBytes, st)
+					}()
+				}
 			case st.ExitCode != nil:
 				s.crashAndRelease(ctx, o, fmt.Sprintf("exit_code=%d", *st.ExitCode))
 			default:
@@ -291,11 +318,12 @@ func (s *Server) finishExited(ctx context.Context, o *ownedSandbox, stateLimitBy
 		}
 	}
 	if save {
-		saveCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, err = s.saveSandboxState(saveCtx, o.name, o.claim, stateLimitBytes, "")
+		// Derived from runCtx so that losing the claim aborts the save.
+		saveCtx, cancel := context.WithTimeout(o.runCtx, 60*time.Second)
+		key, err := s.saveSandboxState(saveCtx, o.name, o.claim, stateLimitBytes, "")
 		cancel()
 		switch {
-		case errors.Is(err, store.ErrClaimLost):
+		case errors.Is(err, store.ErrClaimLost), o.runCtx.Err() != nil:
 			return
 		case errors.Is(err, state.ErrStateLimitExceeded), errors.Is(err, state.ErrInvalidState):
 			s.finishUnsavable(ctx, o, st, err)
@@ -304,6 +332,7 @@ func (s *Server) finishExited(ctx context.Context, o *ownedSandbox, stateLimitBy
 			retryLater("exit-0 auto-save", err)
 			return
 		}
+		s.pruneSandboxStateArchives(o.name, key, maxStateSnapshots)
 	}
 
 	uctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -490,15 +519,7 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 	}
 	go s.runStateWatcher(runCtx, name, claim, sb.StateLimitBytes, stateStop, stateDone)
 
-	uCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	ok, uErr := s.store.UpdateSandboxStatusIfClaimed(uCtx, name, claim.Revision, sb.Generation, func(sb *model.Sandbox) {
-		sb.Node = s.cfg.Name
-		sb.BoxID = boxID
-		sb.Status = model.StatusRunning
-		sb.ExitCode = nil
-		sb.Error = ""
-	})
-	cancel()
+	ok, uErr := s.markRunning(ctx, name, claim, sb.Generation, boxID)
 	if uErr == nil && !ok {
 		s.dropRejected(ctx, name, claim, "after start")
 		return
@@ -509,6 +530,18 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 		Type:    model.EventSandboxStarted,
 		Sandbox: sb.Name,
 		Detail:  fmt.Sprintf("box_id=%s rev=%d", boxID, claim.Revision),
+	})
+}
+
+func (s *Server) markRunning(ctx context.Context, name string, claim model.Claim, generation int64, boxID string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return s.store.UpdateSandboxStatusIfClaimed(ctx, name, claim.Revision, generation, func(sb *model.Sandbox) {
+		sb.Node = s.cfg.Name
+		sb.BoxID = boxID
+		sb.Status = model.StatusRunning
+		sb.ExitCode = nil
+		sb.Error = ""
 	})
 }
 

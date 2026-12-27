@@ -167,7 +167,8 @@ func GenerateAdminKey() (string, error) {
 }
 
 func loadOrCreateCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
-	if certPEM, err := os.ReadFile(certPath); err == nil {
+	certPEM, err := os.ReadFile(certPath)
+	if err == nil {
 		keyPEM, err := os.ReadFile(keyPath)
 		if err != nil {
 			return nil, nil, nil, err
@@ -182,15 +183,20 @@ func loadOrCreateCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.Private
 		}
 		return cert, key, certPEM, nil
 	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil, err
+	}
 
 	cert, key, certPEM, keyPEM, err := GenerateCA()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	// The key goes first: a crash in between then leaves no cert, and the next start
+	// generates a new pair instead of failing on the missing key.
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return nil, nil, nil, err
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return nil, nil, nil, err
 	}
 	return cert, key, certPEM, nil
@@ -241,16 +247,22 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 }
 
 func loadOrCreateAdminKey(path string) (string, error) {
-	if data, err := os.ReadFile(path); err == nil {
-		if k := strings.TrimSpace(string(data)); k != "" {
-			return k, nil
+	data, err := os.ReadFile(path)
+	if err == nil {
+		k := strings.TrimSpace(string(data))
+		if raw, err := hex.DecodeString(k); err != nil || len(raw) != 32 {
+			return "", fmt.Errorf("%s must hold 64 hex characters", path)
 		}
+		return k, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	k, err := GenerateAdminKey()
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(k+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(path, []byte(k+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	return k, nil

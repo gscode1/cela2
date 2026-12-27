@@ -105,6 +105,7 @@ func Open(cfg Config) (*Store, error) {
 	ec.LogLevel = "warn"
 	ec.Logger = "zap"
 	ec.QuotaBackendBytes = 256 * 1024 * 1024 // 256 MiB
+	ec.MaxTxnOps = 1024                      // ApplySandbox writes all grants in one transaction; the default is 128
 	ec.AutoCompactionMode = "periodic"
 	ec.AutoCompactionRetention = "1h"
 
@@ -174,7 +175,9 @@ func peerListenURLs(advertised []url.URL) []url.URL {
 		u := &listen[i]
 		host := u.Hostname()
 		switch {
-		case host == "127.0.0.1" || host == "::1" || strings.HasPrefix(u.Scheme, "unix"):
+		case net.ParseIP(host).IsLoopback() || strings.HasPrefix(u.Scheme, "unix"):
+		case strings.EqualFold(host, "localhost"):
+			u.Host = net.JoinHostPort("127.0.0.1", u.Port())
 		case strings.Contains(host, ":"):
 			u.Host = net.JoinHostPort("::", u.Port())
 		default:
@@ -509,10 +512,13 @@ func (s *Store) GetSecret(ctx context.Context, name string) (model.Secret, error
 	if len(resp.Kvs) == 0 {
 		return model.Secret{}, model.ErrNotFound
 	}
-	raw := resp.Kvs[0].Value
+	return s.openSecret(key, resp.Kvs[0].Value)
+}
+
+func (s *Store) openSecret(key string, raw []byte) (model.Secret, error) {
 	if s.sealer != nil {
-		raw, err = s.sealer.Open(key, raw)
-		if err != nil {
+		var err error
+		if raw, err = s.sealer.Open(key, raw); err != nil {
 			return model.Secret{}, err
 		}
 	}
@@ -524,26 +530,33 @@ func (s *Store) GetSecret(ctx context.Context, name string) (model.Secret, error
 }
 
 func (s *Store) ListSecrets(ctx context.Context) ([]model.Secret, error) {
-	resp, err := s.client.Get(ctx, prefixSecrets, clientv3.WithPrefix())
+	secrets, badKeys, err := s.ListSecretsBestEffort(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]model.Secret, 0, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		raw := kv.Value
-		if s.sealer != nil {
-			raw, err = s.sealer.Open(string(kv.Key), raw)
-			if err != nil {
-				return nil, err
-			}
-		}
-		var sec model.Secret
-		if err := json.Unmarshal(raw, &sec); err != nil {
-			return nil, err
-		}
-		out = append(out, sec)
+	if len(badKeys) > 0 {
+		return nil, fmt.Errorf("unreadable secret records: %s", strings.Join(badKeys, ", "))
 	}
-	return out, nil
+	return secrets, nil
+}
+
+// ListSecretsBestEffort skips records that cannot be decrypted or decoded and returns
+// their etcd keys, so one bad secret does not hide the others.
+func (s *Store) ListSecretsBestEffort(ctx context.Context) (secrets []model.Secret, badKeys []string, err error) {
+	resp, err := s.client.Get(ctx, prefixSecrets, clientv3.WithPrefix())
+	if err != nil {
+		return nil, nil, err
+	}
+	secrets = make([]model.Secret, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		sec, err := s.openSecret(string(kv.Key), kv.Value)
+		if err != nil {
+			badKeys = append(badKeys, string(kv.Key))
+			continue
+		}
+		secrets = append(secrets, sec)
+	}
+	return secrets, badKeys, nil
 }
 
 // DeleteSecret refuses to delete a secret that any grant still references.

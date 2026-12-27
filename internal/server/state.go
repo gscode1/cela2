@@ -93,6 +93,7 @@ func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte
 		}
 		tmp := p + ".tmp." + randomStateHex4()
 		if err := os.WriteFile(tmp, archive, 0o600); err != nil {
+			_ = os.Remove(tmp)
 			return err
 		}
 		if err := os.Rename(tmp, p); err != nil {
@@ -346,8 +347,16 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 		Sandbox: name,
 		Detail:  detail,
 	})
-	s.pruneSandboxStateArchives(name, key, maxStateSnapshots)
 	return key, nil
+}
+
+// ackCommit tells the guest that its commit is saved. After losing the claim it must not:
+// the directory may already belong to the next run of the sandbox, which never saved val.
+func (s *Server) ackCommit(runCtx context.Context, name, val string) error {
+	if runCtx.Err() != nil || !s.isOwnedValid(name) {
+		return store.ErrClaimLost
+	}
+	return state.WriteCommittedFile(s.stateDir(name), val)
 }
 
 func (s *Server) runStateWatcher(saveCtx context.Context, name string, claim model.Claim, limitBytes int64, stopCh <-chan struct{}, doneCh chan<- struct{}) {
@@ -393,14 +402,20 @@ func (s *Server) runStateWatcher(saveCtx context.Context, name string, claim mod
 		}
 
 		callCtx, cancel := context.WithTimeout(saveCtx, 60*time.Second)
-		_, err = s.saveSandboxState(callCtx, name, claim, limitBytes, val)
+		key, err := s.saveSandboxState(callCtx, name, claim, limitBytes, val)
 		cancel()
 		if err == nil {
-			if werr := state.WriteCommittedFile(dir, val); werr == nil {
+			// The guest waits for the ack, so it goes before the slow pruning. A failed
+			// ack is retried below with a new upload, so it must not skip the pruning.
+			err = s.ackCommit(saveCtx, name, val)
+			if !errors.Is(err, store.ErrClaimLost) {
+				s.pruneSandboxStateArchives(name, key, maxStateSnapshots)
+			}
+			if err == nil {
 				lastCommitted = val
 				lastTransientVal = ""
+				continue
 			}
-			continue
 		}
 		if errors.Is(err, store.ErrClaimLost) || errors.Is(err, context.Canceled) {
 			return

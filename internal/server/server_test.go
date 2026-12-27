@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -107,9 +108,15 @@ func startFakeSandboxd(t *testing.T, sockPath string) *fakeSandboxd {
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(out)
 	})
-	mux.HandleFunc("POST /v1/purge", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /v1/purge", func(w http.ResponseWriter, r *http.Request) {
+		var req sandboxd.PurgeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		f.mu.Lock()
 		f.purges++
+		maps.DeleteFunc(f.boxes, func(name string, _ runtime.BoxStatus) bool { return !slices.Contains(req.Keep, name) })
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -184,6 +191,9 @@ type testServerHarness struct {
 	fake     *fakeSandboxd
 	s3Fail   atomic.Bool
 	s3PutErr atomic.Bool // PUT stores the object but still answers with an error
+	s3Hang   atomic.Bool // PUT blocks until the client gives up
+	s3Puts   atomic.Int32
+	s3Gone   chan struct{} // receives once per hung PUT that was given up
 	s3Mu     sync.Mutex
 	s3Objs   map[string][]byte
 	cancelFn context.CancelFunc
@@ -230,7 +240,7 @@ func newTestServer(t *testing.T, allowLocalState bool) *testServerHarness {
 	sdSock := filepath.Join(sockDir, "sd.sock")
 	fake := startFakeSandboxd(t, sdSock)
 
-	h := &testServerHarness{fake: fake, s3Objs: make(map[string][]byte)}
+	h := &testServerHarness{fake: fake, s3Objs: make(map[string][]byte), s3Gone: make(chan struct{}, 8)}
 	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.s3Fail.Load() {
 			http.Error(w, "injected S3 failure", http.StatusInternalServerError)
@@ -250,6 +260,12 @@ func newTestServer(t *testing.T, allowLocalState bool) *testServerHarness {
 				if rerr != nil {
 					break
 				}
+			}
+			h.s3Puts.Add(1)
+			if h.s3Hang.Load() {
+				<-r.Context().Done()
+				h.s3Gone <- struct{}{}
+				return
 			}
 			h.s3Mu.Lock()
 			h.s3Objs[r.URL.Path] = buf
@@ -339,6 +355,7 @@ func newTestNode(t *testing.T, cfg Config, bundle *pki.Bundle, st *store.Store, 
 		owned:          make(map[string]*ownedSandbox),
 		pendingStop:    make(map[string]bool),
 		claiming:       make(map[string]bool),
+		logBoxes:       make(map[string]bool),
 		backoffUntil:   make(map[string]time.Time),
 		imageState:     make(map[string]string),
 		imageRetry:     make(map[string]time.Time),
@@ -467,7 +484,7 @@ func TestExit0RetriesOnTransientS3Failure(t *testing.T) {
 
 	// Fail S3: reconcileOnce must NOT mark finished or release ownership.
 	h.s3Fail.Store(true)
-	h.srv.reconcileOnce(ctx)
+	reconcileAndFinish(t, h.srv)
 	got, _ := h.srv.store.GetSandbox(ctx, "job")
 	if got.DesiredState == model.DesiredFinished || got.Status == model.StatusFinished {
 		t.Fatalf("sandbox prematurely marked finished despite S3 error: %+v", got)
@@ -478,7 +495,7 @@ func TestExit0RetriesOnTransientS3Failure(t *testing.T) {
 
 	// Recover S3: next reconcileOnce saves and marks finished.
 	h.s3Fail.Store(false)
-	h.srv.reconcileOnce(ctx)
+	reconcileAndFinish(t, h.srv)
 	got, _ = h.srv.store.GetSandbox(ctx, "job")
 	if got.DesiredState != model.DesiredFinished || got.Status != model.StatusFinished || got.LatestStateKey == "" {
 		t.Fatalf("expected sandbox saved and finished after S3 recovery, got %+v", got)
@@ -633,6 +650,7 @@ func saveStates(t *testing.T, s *Server, name string, claim model.Claim, n int) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		s.pruneSandboxStateArchives(name, key, maxStateSnapshots)
 		keys = append(keys, key)
 	}
 	return keys
@@ -710,6 +728,24 @@ func getSandbox(t *testing.T, s *Server, name string) model.Sandbox {
 		t.Fatal(err)
 	}
 	return sb
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// reconcileAndFinish also waits for the exit-0 saves that reconcileOnce started.
+func reconcileAndFinish(t *testing.T, s *Server) {
+	t.Helper()
+	s.reconcileOnce(context.Background())
+	waitFor(t, "exit-0 saves", func() bool {
+		return !slices.ContainsFunc(s.snapshotOwned(), func(o *ownedSandbox) bool { return o.finishing })
+	})
 }
 
 func claimHeld(t *testing.T, s *Server, claim model.Claim) bool {
@@ -841,20 +877,27 @@ func TestReconcileRemovesStaleBoxes(t *testing.T) {
 	h := newTestServer(t, true)
 	ctx := context.Background()
 	skipImagePulls(h.srv)
-	for _, name := range []string{"orphan", "moved", "finished", "booting"} {
-		applySandbox(t, h.srv, name, 0)
+	for name, node := range map[string]string{
+		"orphan": "node-1", "moved": "node-1", "finished": "node-1", "booting": "node-1", "elsewhere": "node-2",
+	} {
+		sb := applySandbox(t, h.srv, name, 0)
+		sb.Node = node
+		if err := h.srv.store.PutSandbox(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
 		h.fake.addBox(runtime.BoxStatus{Name: name, Running: true})
 	}
 	h.fake.addBox(runtime.BoxStatus{Name: "deleted", Running: true})
 	h.fake.setExited("moved", 0)
 	h.fake.setExited("finished", 0)
+	h.fake.setExited("elsewhere", 0)
 	if _, err := h.srv.store.AcquireClaim(ctx, "moved", "node-2", 25); err != nil {
 		t.Fatal(err)
 	}
 	h.srv.tryMarkClaiming("booting")
 
 	h.srv.reconcileOnce(ctx)
-	for name, want := range map[string]int{"orphan": 1, "moved": 1, "deleted": 1, "finished": 0, "booting": 0} {
+	for name, want := range map[string]int{"orphan": 1, "moved": 1, "deleted": 1, "elsewhere": 1, "finished": 0, "booting": 0} {
 		if got := h.fake.stops(name); got != want {
 			t.Errorf("%s: %d stops, want %d", name, got, want)
 		}
@@ -872,7 +915,7 @@ func TestExit0RetriesOnS3ConfigError(t *testing.T) {
 	if _, err := h.srv.store.Client().Put(ctx, key, "garbage"); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.reconcileOnce(ctx)
+	reconcileAndFinish(t, h.srv)
 	if sb := getSandbox(t, h.srv, "job"); sb.DesiredState != model.DesiredRunning || !h.srv.isLocallyOwned("job") {
 		t.Fatalf("finished without saving its state: %+v", sb)
 	}
@@ -880,7 +923,7 @@ func TestExit0RetriesOnS3ConfigError(t *testing.T) {
 	if _, err := h.srv.store.Client().Delete(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.reconcileOnce(ctx)
+	reconcileAndFinish(t, h.srv)
 	if sb := getSandbox(t, h.srv, "job"); sb.Status != model.StatusFinished || sb.LatestStateKey == "" {
 		t.Fatalf("not saved and finished after recovery: %+v", sb)
 	}
@@ -893,7 +936,7 @@ func TestExit0InvalidStateFinishesWithError(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", filepath.Join(h.srv.stateDir("job"), "link")); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.reconcileOnce(context.Background())
+	reconcileAndFinish(t, h.srv)
 	sb := getSandbox(t, h.srv, "job")
 	if sb.DesiredState != model.DesiredFinished || sb.Status != model.StatusError || sb.Error == "" {
 		t.Fatalf("invalid state not reported: %+v", sb)
@@ -967,6 +1010,16 @@ func TestEnqueueEventClampsStrings(t *testing.T) {
 	}
 }
 
+// proxyAnswer returns the egress proxy's reply to a CONNECT from the sandbox with token "tok".
+func proxyAnswer(s *Server, host string) string {
+	req := httptest.NewRequest(http.MethodConnect, host+":443", nil)
+	req.SetBasicAuth("x", "tok")
+	req.Header.Set("Proxy-Authorization", req.Header.Get("Authorization"))
+	rec := httptest.NewRecorder()
+	s.proxy.ServeHTTP(rec, req)
+	return rec.Body.String()
+}
+
 func TestStalePolicyReloadIgnored(t *testing.T) {
 	h := newTestServer(t, true)
 	ctx := context.Background()
@@ -976,12 +1029,7 @@ func TestStalePolicyReloadIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	granted := func() bool {
-		req := httptest.NewRequest(http.MethodConnect, "granted.invalid:443", nil)
-		req.SetBasicAuth("x", "tok")
-		req.Header.Set("Proxy-Authorization", req.Header.Get("Authorization"))
-		rec := httptest.NewRecorder()
-		h.srv.proxy.ServeHTTP(rec, req)
-		return !strings.Contains(rec.Body.String(), "not allowed by grants")
+		return !strings.Contains(proxyAnswer(h.srv, "granted.invalid"), "not allowed by grants")
 	}
 
 	// As if a reload started later had already been applied, without the grant.
@@ -1015,15 +1063,7 @@ func TestWatchPolicyResyncsAfterWatchCloses(t *testing.T) {
 		defer h.srv.tokenMu.Unlock()
 		return policySeq, len(h.srv.inboundTokens)
 	}
-	waitFor := func(what string, cond func() bool) {
-		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(20 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", what)
-			}
-		}
-	}
-	waitFor("the first sync", func() bool { seq, _ := applied(); return seq > 0 })
+	waitFor(t, "the first sync", func() bool { seq, _ := applied(); return seq > 0 })
 
 	// Every watch channel is closed from here on, so only a resync can see the token.
 	if err := h.srv.store.Client().Watcher.Close(); err != nil {
@@ -1033,8 +1073,265 @@ func TestWatchPolicyResyncsAfterWatchCloses(t *testing.T) {
 	if err := h.srv.store.PutInboundTokenHash(ctx, "web", strings.Repeat("ab", 32)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor("a resync after the watch closed", func() bool {
+	waitFor(t, "a resync after the watch closed", func() bool {
 		seq, tokens := applied()
 		return seq > before && tokens == 1
 	})
+}
+
+func TestExit0SlowS3DoesNotBlockReconcile(t *testing.T) {
+	h := newTestServer(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	skipImagePulls(h.srv)
+	claim := runExited(t, h, "job")
+	h.s3Hang.Store(true)
+
+	start := time.Now()
+	h.srv.reconcileOnce(ctx)
+	waitFor(t, "the hung upload", func() bool { return h.s3Puts.Load() == 1 })
+
+	// A local OCI layout lets the second sandbox start without a registry.
+	image := t.TempDir()
+	for _, f := range []string{"oci-layout", "index.json"} {
+		if err := os.WriteFile(filepath.Join(image, f), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.srv.mu.Lock()
+	h.srv.imageState[image] = "ready"
+	h.srv.mu.Unlock()
+	next, _, err := model.ManifestToModel(model.SandboxManifest{Sandbox: "next", Image: image}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.store.ApplySandbox(ctx, next, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.markPendingStop("stuck", true)
+	h.srv.reconcileOnce(ctx)
+	if h.fake.stops("stuck") != 1 || h.srv.isPendingStop("stuck") {
+		t.Fatal("pending stop not retried during a slow save")
+	}
+	waitFor(t, "the second sandbox", func() bool { return getSandbox(t, h.srv, "next").Status == model.StatusRunning })
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("reconcile was held up for %v", d)
+	}
+	if n := h.s3Puts.Load(); n != 1 {
+		t.Fatalf("%d uploads, want only one save in flight", n)
+	}
+
+	// Losing the claim aborts the upload at once.
+	h.srv.fenceSandbox("job", claim.Revision, "test")
+	select {
+	case <-h.s3Gone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fencing did not cancel the exit-0 save")
+	}
+	if sb := getSandbox(t, h.srv, "job"); sb.DesiredState != model.DesiredRunning || sb.LatestStateKey != "" {
+		t.Fatalf("fenced sandbox was saved or finished: %+v", sb)
+	}
+}
+
+func TestExit0SavePrunesOldSnapshots(t *testing.T) {
+	h := newTestServer(t, false)
+	skipImagePulls(h.srv)
+	claim := runExited(t, h, "job")
+	saveStates(t, h.srv, "job", claim, maxStateSnapshots)
+	reconcileAndFinish(t, h.srv)
+	keys := h.s3Keys("")
+	if last := getSandbox(t, h.srv, "job").LatestStateKey; len(keys) != maxStateSnapshots || !slices.Contains(keys, last) {
+		t.Fatalf("bucket holds %v, want the %d newest including %s", keys, maxStateSnapshots, last)
+	}
+}
+
+func TestAckCommitSkippedAfterRestart(t *testing.T) {
+	h := newTestServer(t, true)
+	// This claim stands for the restarted sandbox, which is owned and valid.
+	runSandbox(t, h.srv, "job", 0)
+	dir := h.srv.stateDir("job")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldRun, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := h.srv.ackCommit(oldRun, "job", "v1"); !errors.Is(err, store.ErrClaimLost) {
+		t.Fatalf("ack of the old run: err = %v, want ErrClaimLost", err)
+	}
+	if err := h.srv.ackCommit(context.Background(), "not-owned", "v1"); !errors.Is(err, store.ErrClaimLost) {
+		t.Fatalf("ack without a claim: err = %v, want ErrClaimLost", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".committed")); !os.IsNotExist(err) {
+		t.Fatalf("stale ack written: %v", err)
+	}
+	if err := h.srv.ackCommit(context.Background(), "job", "v1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommittedWriteErrorBacksOff(t *testing.T) {
+	h := newTestServer(t, false)
+	claim := runSandbox(t, h.srv, "job", 0)
+	committed := filepath.Join(h.srv.stateDir("job"), ".committed")
+	// A file cannot be renamed over a directory.
+	if err := os.MkdirAll(committed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.srv.stateDir("job"), ".commit"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go h.srv.runStateWatcher(ctx, "job", claim, 1<<20, make(chan struct{}), done)
+	defer func() { cancel(); <-done }()
+
+	waitFor(t, "the first upload", func() bool { return h.s3Puts.Load() > 0 })
+	time.Sleep(900 * time.Millisecond)
+	// Without a backoff every 200 ms tick uploads again.
+	if n := h.s3Puts.Load(); n > 2 {
+		t.Fatalf("%d uploads within a second", n)
+	}
+	if err := os.Remove(committed); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the ack", func() bool {
+		data, _ := os.ReadFile(committed)
+		return string(data) == "v1\n"
+	})
+}
+
+func TestCorruptSecretDoesNotBlockRevocation(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	runSandbox(t, h.srv, "web", 0)
+	h.srv.proxy.RegisterSandbox("web", "tok")
+	if err := h.srv.store.PutSecret(ctx, model.Secret{Name: "key", Host: "secret.invalid", Header: "X-Key", Value: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []model.Grant{
+		{Sandbox: "web", Host: "revoked.invalid"},
+		{Sandbox: "web", Host: "secret.invalid", Secret: "key"},
+	} {
+		if err := h.srv.store.PutGrant(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.srv.reloadPolicy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := proxyAnswer(h.srv, "revoked.invalid"); strings.Contains(got, "not allowed by grants") {
+		t.Fatalf("grant not applied: %s", got)
+	}
+
+	if _, err := h.srv.store.Client().Put(ctx, "/secrets/key", "garbage"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.store.DeleteGrant(ctx, "web", "revoked.invalid", 443); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.reloadPolicy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := proxyAnswer(h.srv, "revoked.invalid"); !strings.Contains(got, "not allowed by grants") {
+		t.Fatalf("revoked grant still works: %s", got)
+	}
+	if got := proxyAnswer(h.srv, "secret.invalid"); !strings.Contains(got, "secret not found") {
+		t.Fatalf("grant with an unreadable secret did not fail closed: %s", got)
+	}
+}
+
+func TestRemoveGrantRejectsInvalidPort(t *testing.T) {
+	h := newTestServer(t, true)
+	ts := serveNode(t, h.srv)
+	ctx := context.Background()
+	applySandbox(t, h.srv, "web", 0)
+	if err := h.srv.store.PutGrant(ctx, model.Grant{Sandbox: "web", Host: "example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{"99999", "0", "-1", "abc", ""} {
+		url := ts.URL + "/v1/sandboxes/web/grants/example.com?port=" + port
+		wantStatus(t, do(t, ts, newRequest(t, h.srv, http.MethodDelete, url, nil)), http.StatusBadRequest)
+	}
+	if grants, err := h.srv.store.ListGrantsForSandbox(ctx, "web"); err != nil || len(grants) != 1 {
+		t.Fatalf("grants = %v, %v; want the grant on port 443 kept", grants, err)
+	}
+}
+
+func TestReconcileHealsMissedRunningStatus(t *testing.T) {
+	h := newTestServer(t, true)
+	skipImagePulls(h.srv)
+	runSandbox(t, h.srv, "web", 0)
+	h.fake.addBox(runtime.BoxStatus{Name: "web", BoxID: "box-web", Running: true})
+	if sb := getSandbox(t, h.srv, "web"); sb.Status != model.StatusPending {
+		t.Fatalf("status = %s, want pending", sb.Status)
+	}
+	h.srv.reconcileOnce(context.Background())
+	if sb := getSandbox(t, h.srv, "web"); sb.Status != model.StatusRunning || sb.BoxID != "box-web" || sb.Node != "node-1" {
+		t.Fatalf("status not healed: %+v", sb)
+	}
+}
+
+func TestAmbiguousFinishKeepsLogBox(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	skipImagePulls(h.srv)
+	claim := runExited(t, h, "job")
+	// The update was committed, but this node never saw the reply.
+	if ok, err := h.srv.store.FinishSandboxIfClaimed(ctx, "job", "node-1", "box-job", 0, claim.Revision, 1); err != nil || !ok {
+		t.Fatalf("finish: ok=%v err=%v", ok, err)
+	}
+	h.srv.reconcileOnce(ctx)
+	if h.srv.isLocallyOwned("job") || claimHeld(t, h.srv, claim) {
+		t.Fatal("finished sandbox not released")
+	}
+	if n := h.fake.stops("job"); n != 0 {
+		t.Fatal("exited box removed together with its logs")
+	}
+}
+
+func TestLogBoxSurvivesStatusError(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	skipImagePulls(h.srv)
+	runExited(t, h, "job")
+	h.srv.purgeOrphans(ctx)
+	reconcileAndFinish(t, h.srv)
+
+	hasBox := func() bool {
+		h.fake.mu.Lock()
+		defer h.fake.mu.Unlock()
+		_, ok := h.fake.boxes["job"]
+		return ok
+	}
+	h.fake.failStatus.Store(true)
+	h.srv.reconcileOnce(ctx)
+	h.srv.purgeOrphans(ctx)
+	if h.fake.purgeCount() != 2 || !hasBox() {
+		t.Fatalf("purges=%d box=%v, want the exited box kept by a second purge", h.fake.purgeCount(), hasBox())
+	}
+
+	// After a real sandboxd restart the logs are gone, so what is left must be purged.
+	h.fake.failStatus.Store(false)
+	h.fake.mu.Lock()
+	delete(h.fake.boxes, "job")
+	h.fake.mu.Unlock()
+	h.srv.reconcileOnce(ctx)
+	if h.srv.purged || slices.Contains(h.srv.purgeKeepNames(), "job") {
+		t.Fatal("lost box still protected from the purge")
+	}
+}
+
+func TestReconcileFencesReplacedClaim(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	skipImagePulls(h.srv)
+	runSandbox(t, h.srv, "web", 0)
+	h.fake.addBox(runtime.BoxStatus{Name: "web", BoxID: "box-web", Running: true})
+	if err := h.srv.store.DeleteSandbox(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	applySandbox(t, h.srv, "web", 0)
+	// The renewal ticker is not running, so only the reconciler can notice.
+	h.srv.reconcileOnce(ctx)
+	waitFor(t, "the old box to be fenced", func() bool { return !h.srv.isLocallyOwned("web") && h.fake.stops("web") > 0 })
 }

@@ -574,3 +574,151 @@ func TestS3EndpointPathPrefixIsSigned(t *testing.T) {
 		t.Fatalf("GetObject: got=%q err=%v", got, err)
 	}
 }
+
+func TestPackDirGrowingFile(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, make([]byte, 4<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer f.Close()
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			case <-time.After(100 * time.Microsecond):
+				if _, err := f.Write([]byte("line\n")); err != nil {
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	for range 5 {
+		archive, err := PackDir(dir, 64<<20)
+		if err != nil {
+			t.Fatalf("PackDir of a growing file: %v", err)
+		}
+		if err := UnpackDir(archive, filepath.Join(t.TempDir(), "out"), 64<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnpackRestoresExactModesAndOwner(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o022))
+
+	// PackDir records the modes and the owner.
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "shared"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(src, "shared"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := PackDir(src, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := tar.NewReader(gz).Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(src, "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if hdr.Mode != 0o666 || hdr.Uid != int(st.Uid) || hdr.Gid != int(st.Gid) {
+		t.Fatalf("header mode=%o uid=%d gid=%d, want 666 %d %d", hdr.Mode, hdr.Uid, hdr.Gid, st.Uid, st.Gid)
+	}
+
+	// Built by hand because only root can pack a 000 file.
+	uid, gid := os.Getuid(), os.Getgid()
+	if os.Geteuid() == 0 {
+		uid, gid = 1234, 5678
+	}
+	entries := []struct {
+		name string
+		mode int64
+	}{
+		{"open/", 0o777}, {"open/f", 0o666}, {"readonly/", 0o555}, {"readonly/sub/", 0o500},
+		{"readonly/sub/f", 0o400}, {"none", 0}, {"closed/", 0}, {"closed/f", 0o644},
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	for _, e := range entries {
+		typ := byte(tar.TypeReg)
+		if strings.HasSuffix(e.name, "/") {
+			typ = tar.TypeDir
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Typeflag: typ, Mode: e.mode, Uid: uid, Gid: gid}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), zw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "state")
+	if err := UnpackDir(buf.Bytes(), dst, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Let t.TempDir remove them.
+		for _, d := range []string{"readonly", "readonly/sub", "closed"} {
+			_ = os.Chmod(filepath.Join(dst, d), 0o755)
+		}
+	})
+	for _, e := range entries {
+		if e.name == "closed/f" && os.Geteuid() != 0 {
+			continue // its parent is not searchable
+		}
+		info, err := os.Lstat(filepath.Join(dst, e.name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if int64(info.Mode().Perm()) != e.mode || int(st.Uid) != uid || int(st.Gid) != gid {
+			t.Errorf("%s: mode=%o uid=%d gid=%d, want %o %d %d", e.name, info.Mode().Perm(), st.Uid, st.Gid, e.mode, uid, gid)
+		}
+	}
+}
+
+func TestCleanUnpackTempDirs(t *testing.T) {
+	parent := t.TempDir()
+	for _, d := range []string{".web.unpack.0a1b2c3d", ".web.old.0a1b2c3d", "web", "unpack", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(parent, d, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	CleanUnpackTempDirs(parent)
+	CleanUnpackTempDirs(filepath.Join(parent, "missing"))
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	if want := []string{".hidden", "unpack", "web"}; !slices.Equal(got, want) {
+		t.Fatalf("left %v, want %v", got, want)
+	}
+}

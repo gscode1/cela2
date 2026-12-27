@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -897,4 +899,37 @@ func TestInboundTokenRevokedOnPeerCutsStream(t *testing.T) {
 	sse := openSSERequest(t, ts, tokenRequest(t, h.srv, token, http.MethodGet, ts.URL+"/v1/sandboxes/web/http/sse"))
 	wantStatus(t, do(t, peerTS, newRequest(t, peer, http.MethodDelete, peerTS.URL+"/v1/sandboxes/web/token", nil)), http.StatusNoContent)
 	sse.wantCut(t)
+}
+
+func TestBadTokenReloadIsRateLimited(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	applySandbox(t, h.srv, "web", testPort)
+	reloads := func() uint64 {
+		h.srv.tokenMu.Lock()
+		defer h.srv.tokenMu.Unlock()
+		return h.srv.tokenReloadSeq
+	}
+	start := time.Now()
+	for range 50 {
+		if h.srv.matchInboundToken(ctx, "web", inboundTokenPrefix+"bad") != nil {
+			t.Fatal("bad token accepted")
+		}
+	}
+	if got, limit := reloads(), 1+uint64(time.Since(start)/time.Second); got < 1 || got > limit {
+		t.Fatalf("%d reloads for 50 bad tokens, want 1 to %d", got, limit)
+	}
+
+	// Once the second has passed, a token created on another node is found again.
+	const token = inboundTokenPrefix + "good"
+	sum := sha256.Sum256([]byte(token))
+	if err := h.srv.store.PutInboundTokenHash(ctx, "web", hex.EncodeToString(sum[:])); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.tokenMu.Lock()
+	h.srv.tokenMissReload = time.Now().Add(-time.Second)
+	h.srv.tokenMu.Unlock()
+	if h.srv.matchInboundToken(ctx, "web", token) == nil {
+		t.Fatal("new token not found after the limit expired")
+	}
 }

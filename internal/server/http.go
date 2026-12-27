@@ -101,6 +101,16 @@ func (s *Server) matchInboundToken(ctx context.Context, name, tok string) *inbou
 		return entry
 	}
 	// The token may have been created on another node moments ago, ahead of our watch.
+	// Limited, so that a client sending bad tokens cannot flood etcd with reads.
+	s.tokenMu.Lock()
+	limited := time.Since(s.tokenMissReload) < time.Second
+	if !limited {
+		s.tokenMissReload = time.Now()
+	}
+	s.tokenMu.Unlock()
+	if limited {
+		return nil
+	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	_ = s.reloadInboundTokens(rctx)

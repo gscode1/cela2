@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/gscode1/cela2/internal/clock"
 	"github.com/gscode1/cela2/internal/model"
+	"github.com/gscode1/cela2/internal/runtime"
 	"github.com/gscode1/cela2/internal/store"
 )
 
@@ -21,6 +24,7 @@ type ownedSandbox struct {
 	startedAt  time.Time
 	starting   bool
 	fencing    bool
+	finishing  bool // finishExited is running in its own goroutine
 	stateStop  chan struct{}
 	stateDone  chan struct{}
 	stopClosed bool
@@ -83,6 +87,50 @@ func (s *Server) isOwnedOrClaiming(name string) bool {
 	return owned || s.claiming[name]
 }
 
+// tryMarkFinishing reports whether the caller may start finishExited for this claim.
+func (s *Server) tryMarkFinishing(name string, rev int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.owned[name]
+	if !ok || o.claim.Revision != rev || o.fencing || o.finishing {
+		return false
+	}
+	o.finishing = true
+	return true
+}
+
+func (s *Server) clearFinishing(name string, rev int64) {
+	s.mu.Lock()
+	if o, ok := s.owned[name]; ok && o.claim.Revision == rev {
+		o.finishing = false
+	}
+	s.mu.Unlock()
+}
+
+// setLogBox records whether an exited box of a sandbox we do not own is kept for its logs.
+func (s *Server) setLogBox(name string, keep bool) {
+	s.mu.Lock()
+	if keep {
+		s.logBoxes[name] = true
+	} else {
+		delete(s.logBoxes, name)
+	}
+	s.mu.Unlock()
+}
+
+// dropLostLogBoxes forgets kept boxes that sandboxd no longer has. It reports whether
+// there were any: their logs are gone, but BoxLite may still store the boxes.
+func (s *Server) dropLostLogBoxes(statuses map[string]runtime.BoxStatus) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := len(s.logBoxes)
+	maps.DeleteFunc(s.logBoxes, func(name string, _ bool) bool {
+		_, ok := statuses[name]
+		return !ok
+	})
+	return len(s.logBoxes) < before
+}
+
 func (s *Server) setOwnedStarting(name string, claim model.Claim, sentAt time.Duration, generation int64, port int, runCtx context.Context, runCancel context.CancelFunc) {
 	s.mu.Lock()
 	s.owned[name] = &ownedSandbox{
@@ -95,6 +143,7 @@ func (s *Server) setOwnedStarting(name string, claim model.Claim, sentAt time.Du
 		runCtx:     runCtx,
 		runCancel:  runCancel,
 	}
+	delete(s.logBoxes, name) // the new box replaces the exited one
 	s.mu.Unlock()
 }
 
@@ -172,20 +221,18 @@ func (s *Server) deleteOwnedIfRev(name string, rev int64) {
 	s.mu.Unlock()
 }
 
-// purgeKeepNames includes sandboxes being claimed: one may start while a purge runs.
+// purgeKeepNames includes sandboxes being claimed, since one may start while a purge
+// runs, and exited boxes kept for their logs.
 func (s *Server) purgeKeepNames() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	names := make([]string, 0, len(s.owned)+len(s.claiming))
+	keep := make(map[string]bool, len(s.owned)+len(s.claiming)+len(s.logBoxes))
 	for name := range s.owned {
-		names = append(names, name)
+		keep[name] = true
 	}
-	for name := range s.claiming {
-		if _, owned := s.owned[name]; !owned {
-			names = append(names, name)
-		}
-	}
-	return names
+	maps.Copy(keep, s.claiming)
+	maps.Copy(keep, s.logBoxes)
+	return slices.Collect(maps.Keys(keep))
 }
 
 func (s *Server) snapshotOwned() []*ownedSandbox {
@@ -397,6 +444,7 @@ func (s *Server) releaseFinished(ctx context.Context, name string, claim model.C
 	}
 
 	// Keep the exited box registered in sandboxd so cross-node `cela logs` can read its final output.
+	s.setLogBox(name, true)
 	s.proxy.UnregisterSandbox(name)
 	relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	_ = s.store.ReleaseClaim(relCtx, name, claim)

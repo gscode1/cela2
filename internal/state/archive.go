@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -201,6 +202,7 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 				Typeflag: tar.TypeDir,
 				ModTime:  info.ModTime(),
 			}
+			setOwner(hdr, info)
 			return tw.WriteHeader(hdr)
 
 		case mode&os.ModeSymlink != 0:
@@ -222,6 +224,7 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 				Typeflag: tar.TypeSymlink,
 				ModTime:  info.ModTime(),
 			}
+			setOwner(hdr, info)
 			return tw.WriteHeader(hdr)
 
 		case mode.IsRegular():
@@ -247,16 +250,18 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 				Typeflag: tar.TypeReg,
 				ModTime:  st.ModTime(),
 			}
+			setOwner(hdr, st)
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
-			remaining := limit - totalBytes
-			n, err := io.Copy(tw, io.LimitReader(f, remaining+1))
+			// The guest may still append to the file, but the header has fixed its size.
+			n, err := io.CopyN(tw, f, st.Size())
+			if errors.Is(err, io.EOF) {
+				// Not ErrInvalidState: a retry packs the file at its new size.
+				return fmt.Errorf("file %q shrank while packing: %w", relSlash, io.ErrUnexpectedEOF)
+			}
 			if err != nil {
 				return err
-			}
-			if n > remaining {
-				return ErrStateLimitExceeded
 			}
 			totalBytes += n
 			return nil
@@ -281,6 +286,43 @@ func PackDir(dir string, limitBytes int64) ([]byte, error) {
 		return nil, ErrStateLimitExceeded
 	}
 	return buf.Bytes(), nil
+}
+
+func setOwner(hdr *tar.Header, info fs.FileInfo) {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		hdr.Uid, hdr.Gid = int(st.Uid), int(st.Gid)
+	}
+}
+
+// restoreOwner applies the saved owner, which only root may do.
+func restoreOwner(root *os.Root, rel string, hdr *tar.Header) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	return root.Lchown(rel, hdr.Uid, hdr.Gid)
+}
+
+// restoreMeta also applies the exact mode, which the umask masks out on creation.
+// The owner comes first so that a file is never open to the wrong user.
+func restoreMeta(root *os.Root, rel string, hdr *tar.Header) error {
+	if err := restoreOwner(root, rel, hdr); err != nil {
+		return err
+	}
+	return root.Chmod(rel, os.FileMode(hdr.Mode&0o777))
+}
+
+// CleanUnpackTempDirs removes what an UnpackDir interrupted by a crash left in stateParentDir.
+func CleanUnpackTempDirs(stateParentDir string) {
+	entries, err := os.ReadDir(stateParentDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") && (strings.Contains(name, ".unpack.") || strings.Contains(name, ".old.")) {
+			_ = os.RemoveAll(filepath.Join(stateParentDir, name))
+		}
+	}
 }
 
 // UnpackDir extracts a .tar.gz archive into a sibling temp directory and swaps
@@ -325,6 +367,7 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 
 	tr := tar.NewReader(gz)
 	var totalBytes int64
+	dirs := make(map[string]*tar.Header)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -347,13 +390,11 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			mode := os.FileMode(hdr.Mode & 0o777)
-			if mode == 0 {
-				mode = 0o755
-			}
-			if err := mkdirAllNoSymlink(root, relSlash, mode); err != nil {
+			// Stay writable until the children are extracted.
+			if err := mkdirAllNoSymlink(root, relSlash, os.FileMode(hdr.Mode&0o777)|0o700); err != nil {
 				return err
 			}
+			dirs[relSlash] = hdr
 
 		case tar.TypeReg, tar.TypeRegA:
 			if err := mkdirAllNoSymlink(root, path.Dir(relSlash), 0o755); err != nil {
@@ -362,12 +403,8 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 			if hdr.Size < 0 || totalBytes+hdr.Size > limit {
 				return ErrStateLimitExceeded
 			}
-			mode := os.FileMode(hdr.Mode & 0o777)
-			if mode == 0 {
-				mode = 0o644
-			}
 			// O_EXCL refuses to write through a symlink extracted under the same name.
-			f, err := root.OpenFile(relSlash, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
+			f, err := root.OpenFile(relSlash, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 			if err != nil {
 				return err
 			}
@@ -384,6 +421,9 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 				return ErrStateLimitExceeded
 			}
 			totalBytes += n
+			if err := restoreMeta(root, relSlash, hdr); err != nil {
+				return err
+			}
 
 		case tar.TypeSymlink:
 			if filepath.IsAbs(hdr.Linkname) {
@@ -399,9 +439,19 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 			if err := root.Symlink(hdr.Linkname, relSlash); err != nil {
 				return err
 			}
+			if err := restoreOwner(root, relSlash, hdr); err != nil {
+				return err
+			}
 
 		default:
 			return fmt.Errorf("disallowed tar entry type %q for %q", hdr.Typeflag, hdr.Name)
+		}
+	}
+
+	// In reverse order children come before their parent, which may become inaccessible.
+	for _, rel := range slices.Backward(slices.Sorted(maps.Keys(dirs))) {
+		if err := restoreMeta(root, rel, dirs[rel]); err != nil {
+			return err
 		}
 	}
 

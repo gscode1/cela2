@@ -1,8 +1,10 @@
 package model
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/netip"
 	"regexp"
@@ -289,7 +291,10 @@ func ParseSize(s string) (int64, error) {
 
 func ParseSandboxYAML(data []byte) (SandboxManifest, error) {
 	var m SandboxManifest
-	if err := yaml.Unmarshal(data, &m); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	// io.EOF means an empty document; validation below names the missing field.
+	if err := dec.Decode(&m); err != nil && !errors.Is(err, io.EOF) {
 		return m, fmt.Errorf("parse YAML: %w", err)
 	}
 	if _, _, err := ManifestToModel(m, time.Now().UTC()); err != nil {
@@ -305,17 +310,20 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 	if strings.TrimSpace(m.Image) == "" {
 		return Sandbox{}, nil, errors.New("image is required")
 	}
+	if math.IsNaN(m.CPU) || math.IsInf(m.CPU, 0) {
+		return Sandbox{}, nil, fmt.Errorf("cpu %v must be a finite number", m.CPU)
+	}
 	cpu := m.CPU
 	if cpu <= 0 {
 		cpu = 1
 	}
 	memMiB := 1024
 	if strings.TrimSpace(m.Memory) != "" {
-		bytes, err := ParseSize(m.Memory)
+		size, err := ParseSize(m.Memory)
 		if err != nil {
 			return Sandbox{}, nil, fmt.Errorf("memory: %w", err)
 		}
-		memMiB = int(bytes / (1024 * 1024))
+		memMiB = int(size / (1024 * 1024))
 		if memMiB < 64 {
 			return Sandbox{}, nil, fmt.Errorf("memory %q must be at least 64Mi", m.Memory)
 		}

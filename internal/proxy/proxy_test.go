@@ -32,6 +32,7 @@ type testEnv struct {
 	eventsMu   sync.Mutex
 	events     []model.Event
 	clientPool *x509.CertPool
+	hang       chan string // "started" and "canceled" from each /v1/hang request
 }
 
 func newTestEnv(t *testing.T, tweaks ...func(*Options)) *testEnv {
@@ -49,7 +50,7 @@ func newTestEnv(t *testing.T, tweaks ...func(*Options)) *testEnv {
 	if err != nil {
 		t.Fatalf("CertFor api.anthropic.com: %v", err)
 	}
-	env := &testEnv{}
+	env := &testEnv{hang: make(chan string, 8)}
 
 	env.apiSrv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -78,6 +79,17 @@ func newTestEnv(t *testing.T, tweaks ...func(*Options)) *testEnv {
 			if r.Method != http.MethodHead {
 				_, _ = io.WriteString(w, "chunked-ok")
 			}
+		case "/v1/hang":
+			_, _ = io.Copy(io.Discard, r.Body)
+			env.hang <- "started"
+			select {
+			case <-r.Context().Done():
+				env.hang <- "canceled"
+			case <-time.After(10 * time.Second): // let the server close if the proxy never cancels
+			}
+		case "/v1/echo":
+			body, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "expect=%q body=%s", r.Header.Get("Expect"), body)
 		case "/v1/early":
 			// Answer without reading the body or closing the connection, which
 			// net/http itself would not do.
@@ -551,8 +563,14 @@ func TestProxyConnectionCap(t *testing.T) {
 
 	// Closing the first connection frees its slot.
 	first.Close()
+	env.waitForSlot(t)
+}
+
+// waitForSlot waits until the proxy accepts another connection.
+func (e *testEnv) waitForSlot(t *testing.T) {
+	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, status := env.connect(t, "stream.example:443"); status == http.StatusOK {
+		if _, status := e.connect(t, "stream.example:443"); status == http.StatusOK {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -607,6 +625,175 @@ func TestTunnelHalfCloseTimeout(t *testing.T) {
 	}
 	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("expected EOF after half-close timeout, got %v", err)
+	}
+}
+
+func TestMITMAbandonedRequestCancelsUpstream(t *testing.T) {
+	for name, body := range map[string]string{
+		"no body":        "\r\n",
+		"content length": "Content-Length: 4\r\n\r\nbody",
+		"chunked":        "Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t, func(o *Options) { o.MaxConnsPerSandbox = 1 })
+			env.allowAll()
+			conn, _ := env.connectMITM(t)
+			if _, err := fmt.Fprintf(conn, "POST /v1/hang HTTP/1.1\r\nHost: %s\r\n%s", secretHost, body); err != nil {
+				t.Fatal(err)
+			}
+			wantHang := func(want string) {
+				t.Helper()
+				select {
+				case got := <-env.hang:
+					if got != want {
+						t.Fatalf("upstream request %s, want %s", got, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("upstream request not %s", want)
+				}
+			}
+			wantHang("started")
+			_ = conn.Close()
+			wantHang("canceled")
+			env.waitForSlot(t)
+		})
+	}
+}
+
+func TestMITMHeaderLimit(t *testing.T) {
+	env := newTestEnv(t)
+	env.allowAll()
+	conn, br := env.connectMITM(t)
+	send := func(headerBytes int, end string) *http.Response {
+		t.Helper()
+		start := fmt.Sprintf("GET /v1/echo HTTP/1.1\r\nHost: %s\r\nX-Pad: ", secretHost)
+		if _, err := io.WriteString(conn, start+strings.Repeat("a", headerBytes-len(start)-len(end))+end); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp
+	}
+	// The limit applies to each request, not to the connection.
+	for range 3 {
+		if resp := send(maxMITMHeaderBytes, "\r\n\r\n"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("header at the limit: status = %d", resp.StatusCode)
+		}
+	}
+	if resp := send(maxMITMHeaderBytes+100, ""); resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+		t.Fatalf("endless header: status = %d, want 431", resp.StatusCode)
+	}
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("expected the connection to be closed, got %v", err)
+	}
+}
+
+func TestMITMExpectContinue(t *testing.T) {
+	env := newTestEnv(t)
+	env.allowAll()
+	conn, br := env.connectMITM(t)
+	if _, err := fmt.Fprintf(conn, "POST /v1/echo HTTP/1.1\r\nHost: %s\r\nExpect: 100-Continue\r\nContent-Length: 4\r\n\r\n", secretHost); err != nil {
+		t.Fatal(err)
+	}
+	// The body is held back until the interim response arrives.
+	for _, want := range []string{"HTTP/1.1 100 Continue\r\n", "\r\n"} {
+		if line, err := br.ReadString('\n'); err != nil || line != want {
+			t.Fatalf("got %q, %v; want %q", line, err, want)
+		}
+	}
+	if _, err := io.WriteString(conn, "body"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := io.ReadAll(resp.Body); string(body) != `expect="" body=body` {
+		t.Fatalf("upstream saw %s", body)
+	}
+}
+
+func TestMITMHTTP10IsNotChunked(t *testing.T) {
+	env := newTestEnv(t)
+	env.allowAll()
+	conn, br := env.connectMITM(t)
+	if _, err := fmt.Fprintf(conn, "GET /v1/chunked HTTP/1.0\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", secretHost); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, body, _ := strings.Cut(string(raw), "\r\n\r\n")
+	if strings.Contains(head, "Transfer-Encoding") || !strings.Contains(head, "Connection: close") || body != "chunked-ok" {
+		t.Fatalf("response = %q", raw)
+	}
+}
+
+func TestMITMUpstreamHandshakeTimeout(t *testing.T) {
+	// This upstream accepts connections but never answers the ClientHello.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	env := newTestEnv(t, func(o *Options) {
+		o.HandshakeTimeout = time.Second
+		o.TestUpstreams[secretHost+":443"] = ln.Addr().String()
+	})
+	env.allowAll()
+	conn, br := env.connectMITM(t)
+	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", secretHost); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+}
+
+func TestTunnelActiveTransferOutlivesHalfCloseTimeout(t *testing.T) {
+	const ticks = 20
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c) // until the client's half-close
+		for range ticks {
+			if _, err := c.Write([]byte("x")); err != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	// The download takes about 1 s.
+	env := newTestEnv(t, func(o *Options) {
+		o.HalfCloseTimeout = 400 * time.Millisecond
+		o.TestUpstreams["silent.example:443"] = ln.Addr().String()
+	})
+	env.allowAll()
+	conn, status := env.connect(t, "silent.example:443")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", status)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(conn); err != nil || len(got) != ticks {
+		t.Fatalf("received %d of %d bytes, err=%v", len(got), ticks, err)
 	}
 }
 

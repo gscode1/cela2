@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,6 +65,23 @@ func TestManifestToModelDuplicateGrants(t *testing.T) {
 		_, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine:3.21", Grants: tc.grants}, time.Now().UTC())
 		if (err != nil) != tc.wantErr {
 			t.Errorf("%s: err = %v, wantErr %v", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func TestParseSandboxYAMLRejectsBadInput(t *testing.T) {
+	const base = "sandbox: web\nimage: alpine:3.21\n"
+	for yaml, wantErr := range map[string]string{
+		base + "cpu: .nan\n":  "finite",
+		base + "cpu: .inf\n":  "finite",
+		base + "cpu: -.inf\n": "finite",
+		base + "mem: 4Gi\n":   "mem",
+		base + "grants:\n  - host: a.com\n    allow-private: true\n": "allow-private",
+		"":              "sandbox:",
+		"# only this\n": "sandbox:",
+	} {
+		if _, err := ParseSandboxYAML([]byte(yaml)); err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("%q: err = %v, want it to mention %q", yaml, err, wantErr)
 		}
 	}
 }

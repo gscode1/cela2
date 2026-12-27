@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -173,5 +174,65 @@ func TestServerCertRenewal(t *testing.T) {
 				t.Fatalf("leftover temp files: %v", tmp)
 			}
 		})
+	}
+}
+
+func TestEnsurePKIKeepsUnreadableIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		breakFile  func(path string) error
+	}{
+		{"empty admin key", "admin.key", func(p string) error { return os.WriteFile(p, []byte("\n"), 0o600) }},
+		{"corrupt admin key", "admin.key", func(p string) error { return os.WriteFile(p, []byte("abc123"), 0o600) }},
+		{"corrupt CA cert", "ca.crt", func(p string) error { return os.WriteFile(p, nil, 0o600) }},
+		{"missing CA key", "ca.key", os.Remove},
+		// Reading a directory fails for root too, unlike a file without permissions.
+		{"unreadable admin key", "admin.key", func(p string) error { return errors.Join(os.Remove(p), os.Mkdir(p, 0o700)) }},
+		{"unreadable CA cert", "ca.crt", func(p string) error { return errors.Join(os.Remove(p), os.Mkdir(p, 0o700)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := EnsurePKI(dir, nil); err != nil {
+				t.Fatal(err)
+			}
+			read := func() []byte {
+				var all []byte
+				for _, f := range []string{"ca.crt", "ca.key", "admin.key"} {
+					data, _ := os.ReadFile(filepath.Join(dir, f))
+					all = append(append(all, data...), 0)
+				}
+				return all
+			}
+			if err := tc.breakFile(filepath.Join(dir, tc.file)); err != nil {
+				t.Fatal(err)
+			}
+			before := read()
+			if _, err := EnsurePKI(dir, nil); err == nil {
+				t.Fatal("expected an error")
+			}
+			if !bytes.Equal(read(), before) {
+				t.Fatal("identity files were rewritten")
+			}
+		})
+	}
+}
+
+func TestEnsurePKIRecoversFromInterruptedCA(t *testing.T) {
+	dir := t.TempDir()
+	// The key is written first, so a crash can leave it without a cert.
+	if err := os.WriteFile(filepath.Join(dir, "ca.key"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := EnsurePKI(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.CAKey.PublicKey.Equal(b.CACert.PublicKey) {
+		t.Fatal("CA key does not match the cert")
+	}
+	for name, want := range map[string]os.FileMode{"ca.crt": 0o644, "ca.key": 0o600, "admin.key": 0o600} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: info=%v err=%v, want mode %v", name, info, err, want)
+		}
 	}
 }
