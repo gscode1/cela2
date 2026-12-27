@@ -41,14 +41,14 @@ func TestSudoPrefix(t *testing.T) {
 }
 
 func TestWriteFileCommand(t *testing.T) {
-	if got := writeFileCommand("/etc/x", "0600", true); !strings.HasPrefix(got, "sudo -n sh -c ") {
+	if got := writeFileCommand("/etc/x", "0600", 1, true); !strings.HasPrefix(got, "sudo -n sh -c ") {
 		t.Errorf("sudo command = %q", got)
 	}
 
 	// Run it through a real shell, as sshd would, with a path that breaks naive quoting.
 	dir := t.TempDir()
 	path := filepath.Join(dir, `a'b "$(touch pwned)" c`)
-	cmd := exec.Command("sh", "-c", writeFileCommand(path, "0640", false))
+	cmd := exec.Command("sh", "-c", writeFileCommand(path, "0640", len("secret\n"), false))
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader("secret\n")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -66,6 +66,85 @@ func TestWriteFileCommand(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "pwned")); err == nil {
 		t.Error("path was evaluated by the shell")
+	}
+
+	// A dropped connection ends stdin early, which must not damage the existing file.
+	cmd = exec.Command("sh", "-c", writeFileCommand(path, "0600", len("new secret\n"), false))
+	cmd.Stdin = strings.NewReader("new se")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "cut short") {
+		t.Errorf("short write = %q, %v; want an error", out, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "secret\n" {
+		t.Errorf("content after short write = %q, %v", data, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("files left behind: %v, %v", entries, err)
+	}
+}
+
+func TestStageBinaryCommand(t *testing.T) {
+	if got := stageBinaryCommand("/tmp/a", "/usr/local/bin/b", true); !strings.HasPrefix(got, "sudo -n sh -c ") {
+		t.Errorf("sudo command = %q", got)
+	}
+	// Tests do not run as root, so chown is replaced by a stub.
+	stubs := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stubs, "chown"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, binary string
+		ok           bool
+	}{
+		// Like the real command, it prints its flags to stderr and exits with 1.
+		{"runs", "#!/bin/sh\n[ \"$*\" = 'server -h' ] && echo '  -advertise-url string' >&2\nexit 1\n", true},
+		{"glibc mismatch", "#!/bin/sh\necho \"version 'GLIBC_2.38' not found\" >&2\nexit 1\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			uploaded, staged := filepath.Join(dir, "uploaded"), filepath.Join(dir, "staged")
+			if err := os.WriteFile(uploaded, []byte(tt.binary), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sh", "-c", stageBinaryCommand(uploaded, staged, false))
+			cmd.Env = append(os.Environ(), "PATH="+stubs+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if _, statErr := os.Stat(uploaded); statErr == nil {
+				t.Error("uploaded file left behind")
+			}
+			st, statErr := os.Stat(staged)
+			if tt.ok {
+				if err != nil || statErr != nil || st.Mode().Perm() != 0o755 {
+					t.Errorf("run = %q, %v; staged = %v, %v", out, err, st, statErr)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(string(out), "GLIBC_2.38") {
+				t.Errorf("run = %q, %v; want the loader error", out, err)
+			}
+			if statErr == nil {
+				t.Error("broken binary left behind")
+			}
+		})
+	}
+}
+
+func TestWritePrivateFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(path, []byte("admin_key: x\n")); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "admin_key: x\n" {
+		t.Errorf("content = %q, %v", data, err)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, %v; want 600", st.Mode(), err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("files left behind: %v, %v", entries, err)
 	}
 }
 

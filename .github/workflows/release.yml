@@ -64,9 +64,10 @@ jobs:
     strategy:
       matrix:
         include:
-          # BoxLite names its amd64 asset "x64".
-          - { arch: amd64, boxlite_arch: x64, runner: ubuntu-24.04 }
-          - { arch: arm64, boxlite_arch: arm64, runner: ubuntu-24.04-arm }
+          # The oldest runners, because a binary needs at least the glibc symbols it was linked
+          # against. BoxLite names its amd64 asset "x64".
+          - { arch: amd64, boxlite_arch: x64, runner: ubuntu-22.04 }
+          - { arch: arm64, boxlite_arch: arm64, runner: ubuntu-22.04-arm }
     env:
       BOXLITE_REPO: boxlite-ai/boxlite
       BOXLITE_VERSION: v0.18.0
@@ -104,6 +105,8 @@ jobs:
           # Embedded LLVM bitcode is only needed for LTO and bloats the binary.
           objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
             "$RUNNER_TEMP/boxlite/lib/libboxlite.a" "$dir/libboxlite.a"
+      - run: go test -race ./internal/... ./cmd/cela
+      - run: go vet ./internal/... ./cmd/cela
       - run: go build -ldflags="-s -w -X github.com/gscode1/cela2/internal/cli.defaultVersion=${TAG}" -o cela-linux-${{ matrix.arch }} ./cmd/cela
         env:
           CGO_ENABLED: '1'

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -188,7 +189,7 @@ func TestRunFollowWaitsForStart(t *testing.T) {
 				http:      &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}},
 			}
 			var out strings.Builder
-			err := followNewSandbox(c, model.Sandbox{Name: "box", Status: model.StatusPending}, &out)
+			err := followNewSandbox(c, model.Sandbox{Name: "box", Status: model.StatusPending}, "", &out)
 			if tt.err == "" && err != nil || tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)) {
 				t.Errorf("err = %v, want %q", err, tt.err)
 			}
@@ -197,6 +198,73 @@ func TestRunFollowWaitsForStart(t *testing.T) {
 			}
 			if logs != tt.wantLogs {
 				t.Errorf("logs requested %d times, want %d", logs, tt.wantLogs)
+			}
+		})
+	}
+}
+
+// TestRunFollowSkipsReplacedBox re-applies a sandbox whose old box "b1" still has logs.
+func TestRunFollowSkipsReplacedBox(t *testing.T) {
+	const old = `"status":"running","box_id":"b1","generation":1`
+	tests := []struct {
+		name  string
+		prev  string   // state before the apply, empty if the sandbox is new
+		apply string   // response to the apply
+		polls []string // later states, the last one repeats
+		box   string   // box whose logs must be streamed
+		err   string
+	}{
+		{name: "new sandbox", apply: `"status":"running","box_id":"b2","generation":1`, box: "b2"},
+		{name: "unchanged spec keeps the box", prev: old, apply: old, box: "b1"},
+		{name: "changed spec", prev: old, apply: `"status":"running","box_id":"b1","generation":2`,
+			polls: []string{`"status":"running","box_id":"b1","generation":2`, `"status":"running","box_id":"b2","generation":2`}, box: "b2"},
+		{name: "pending with old box", prev: old, apply: `"status":"pending","box_id":"b1","generation":2`,
+			polls: []string{`"status":"pending","box_id":"b1","generation":2`, `"status":"finished","box_id":"b2","generation":2`}, box: "b2"},
+		{name: "re-run of a finished sandbox", prev: `"status":"finished","box_id":"b1","generation":1`, apply: `"status":"pending","box_id":"b1","generation":2`,
+			// Until the new box starts, the owner node may report the exited one.
+			polls: []string{`"status":"finished","box_id":"b1","generation":2`, `"status":"running","box_id":"b2","generation":2`}, box: "b2"},
+		{name: "new box fails to start", prev: old, apply: `"status":"error","box_id":"b1","generation":2`,
+			polls: []string{`"status":"error","box_id":"b1","generation":2,"error":"pull failed"`}, err: "pull failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			applied, polls := false, tt.polls
+			current := tt.prev
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.RequestURI() {
+				case "POST /v1/sandboxes":
+					applied, current = true, tt.apply
+					fmt.Fprintf(w, `{"name":"box",%s}`, current)
+				case "GET /v1/sandboxes":
+					if applied && len(polls) > 0 {
+						current, polls = polls[0], polls[1:]
+					}
+					if current == "" {
+						fmt.Fprint(w, `[]`)
+						return
+					}
+					fmt.Fprintf(w, `[{"name":"box",%s}]`, current)
+				case "GET /v1/sandboxes/box/logs?follow=1":
+					var sb model.Sandbox
+					if err := json.Unmarshal([]byte("{"+current+"}"), &sb); err != nil {
+						t.Error(err)
+					}
+					fmt.Fprintf(w, "logs of %s\n", sb.BoxID)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+			}))
+			defer srv.Close()
+			c := &apiClient{endpoints: []string{srv.URL}, http: srv.Client()}
+			out, err := captureStdout(t, func() error { return cmdRun(c, []string{"box", "--image", "alpine", "-f"}) })
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) || strings.Contains(out, "logs of") {
+					t.Errorf("output = %q, err = %v, want only error %q", out, err, tt.err)
+				}
+				return
+			}
+			if err != nil || !strings.HasSuffix(out, "\nlogs of "+tt.box+"\n") {
+				t.Errorf("output = %q, err = %v, want logs of %s", out, err, tt.box)
 			}
 		})
 	}

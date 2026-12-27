@@ -39,6 +39,8 @@ cela logs researcher
 cela delete researcher
 ```
 
+Applying a finished sandbox again re-runs it. Unknown YAML fields are rejected.
+
 ## Setup
 
 On the laptop:
@@ -73,9 +75,9 @@ machine 1          machine 2          machine 3
 | Part | Choice |
 |---|---|
 | Program | One Go binary on every machine, run as two systemd units: `cela` (API, embedded etcd, egress proxy, image puller) and `cela-sandbox` (BoxLite microVMs in `PrivateNetwork=yes`, bridged to the proxy over a Unix socket) |
-| Records | etcd, built into `cela`. Client API binds to a `0600` Unix domain socket (never TCP); only mTLS peer traffic and the Cela API listen on the LAN |
+| Records | etcd, built into `cela`. Client API binds to a `0600` Unix domain socket (never TCP); only mTLS peer traffic and the Cela API listen on the LAN. The peer port listens on all interfaces unless the peer URL is `127.0.0.1` or `::1` |
 | MicroVMs | BoxLite `v0.18.0` (`BOXLITE_TELEMETRY=off`). `cela` pulls OCI images on the host network (pre-pulled on all three machines on `apply`) and passes local OCI bundles to `cela-sandbox` via `WithRootfsPath`. On CentOS Stream 10 aarch64, `cela-sandbox` boots the raw ARM64 `KERNEL_BUNDLE` extracted from `libkrunfw.so.5` via `custom-kernel` / `SetKernelPath` (avoiding BoxLite's static glibc-2.28 `dlopen` bug) |
-| Network | Kernel-enforced isolation via systemd `PrivateNetwork=yes` on `cela-sandbox`: private `lo` only (no default route, no DNS, no host `127.0.0.1` or LAN, no `nftables`). A small TCP-to-Unix-socket bridge on `cela-sandbox`'s `lo` forwards to `cela`'s egress proxy. The proxy reuses Cela's rule-evaluation and tunnel-tracking design (reading grants from etcd instead of Postgres) plus selective TLS MITM for secret-bearing hosts. Sandboxes receive `HTTP_PROXY`/`HTTPS_PROXY` with a per-sandbox random token |
+| Network | Kernel-enforced isolation via systemd `PrivateNetwork=yes` on `cela-sandbox`: private `lo` only (no default route, no DNS, no host `127.0.0.1` or LAN, no `nftables`). A small TCP-to-Unix-socket bridge on `cela-sandbox`'s `lo` forwards to `cela`'s egress proxy. The proxy reuses Cela's rule-evaluation and tunnel-tracking design (reading grants from etcd instead of Postgres) plus selective TLS MITM for secret-bearing hosts, with at most 256 concurrent connections per sandbox. Sandboxes receive `HTTP_PROXY`/`HTTPS_PROXY` with a per-sandbox random token |
 | State | One `.tar.gz` copy of `/state` per save in any S3-compatible bucket. etcd records which object name is the latest |
 | Access | One admin key for the CLI, plus an optional token per sandbox that opens only its `/v1/sandboxes/<name>/http/...` route. Machine-to-machine mTLS certificates made by `init` also forward `cela logs` to whichever machine currently owns the sandbox |
 | Secrets | Stored in etcd, sent only over TLS, added to requests by the proxy |
@@ -93,6 +95,8 @@ machine 1          machine 2          machine 3
 **Secrets.** Each secret is tied to one host when it is set. The proxy checks this, so a grant cannot send `anthropic-key` anywhere except `api.anthropic.com`. No command shows a value: `cela secret list` prints only name, host, header and update time. `cela secret delete` is refused with `409` while an active grant references the secret. Whole `/secrets/*` and `/config/s3` records are sealed at rest in etcd with AES-256-GCM (`/etc/cela/secrets.key`, etcd key as AAD) to protect snapshots/WAL/backups; because every node must decrypt values in RAM to inject headers, live node root still exposes them. Use test keys with a low spending limit until the PoC is security-reviewed. The `secret set` command stays the same.
 
 **Inbound tokens.** `cela token create <sandbox>` prints a random token once; etcd stores only its SHA-256 hash. Creating a new token or running `cela token revoke` immediately closes live streams opened with the old one. The token is stripped before the request reaches the sandbox, and is deleted with the sandbox.
+
+**Inbound HTTP.** Cookies set by a sandbox are scoped to `/v1/sandboxes/<name>/http/`, because all sandboxes share the API host; `cela port-forward` strips that prefix again. Go's `ServeMux` redirects paths containing `//` to the cleaned path.
 
 **Memory.** BoxLite's `WithMemory` caps KVM guest RAM only; `cela-sandbox` writes host cgroup v2 `memory.max` on `/sys/fs/cgroup/boxlite/<id>` (and an aggregate cap on `/sys/fs/cgroup/boxlite/memory.max`), separate from `cela.service`. `cela.service` sets `OOMScoreAdjust=-500`, so a sandbox that uses too much memory cannot take etcd down with it.
 

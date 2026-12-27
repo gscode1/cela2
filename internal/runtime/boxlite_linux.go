@@ -23,6 +23,9 @@ const (
 	hostAlias             = "192.168.127.254"
 	hostCgroupOverheadMiB = 256
 	maxLogBytes           = 256 * 1024
+	followerBacklog       = 64 // log chunks queued for a slow follower before dropping
+	maxExecOutputBytes    = 1 << 20
+	execTruncatedMarker   = "\n[cela: output truncated at 1 MiB]\n"
 )
 
 type BoxLiteConfig struct {
@@ -151,10 +154,7 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 		return "", fmt.Errorf("boxlite Create: %w", err)
 	}
 	if err := box.Start(ctx); err != nil {
-		clean, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = r.rt.ForceRemove(clean, box.ID())
-		cancel()
-		_ = box.Close()
+		r.discard(box)
 		return "", fmt.Errorf("boxlite Start: %w", err)
 	}
 
@@ -163,10 +163,7 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 	}
 	perBoxLimit := int64(memMiB+hostCgroupOverheadMiB) * 1024 * 1024
 	if err := applyBoxCgroupMemoryMax(box.ID(), perBoxLimit); err != nil {
-		clean, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = r.rt.ForceRemove(clean, box.ID())
-		cancel()
-		_ = box.Close()
+		r.discard(box)
 		return "", fmt.Errorf("apply cgroup memory.max: %w", err)
 	}
 
@@ -180,11 +177,27 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 		done:    make(chan struct{}),
 	}
 	r.mu.Lock()
+	// Checked under the lock: a caller that cancels and then stops finds either no box
+	// here or one that Stop can see, never one registered after Stop returned.
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		r.discard(box)
+		return "", err
+	}
 	r.boxes[req.Name] = mb
 	r.mu.Unlock()
 
 	go r.attachMain(mb)
-	return box.ID(), nil
+	return mb.id, nil
+}
+
+// discard removes a box that was never registered. It ignores the caller's context,
+// which may be the reason for the cleanup.
+func (r *BoxLiteRuntime) discard(box *boxlite.Box) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = r.rt.ForceRemove(ctx, box.ID())
+	_ = box.Close()
 }
 
 // attachMain streams the main execution's output into mb.logs and records its exit.
@@ -301,16 +314,49 @@ func (r *BoxLiteRuntime) Exec(ctx context.Context, name string, cmd string, args
 	if !ok {
 		return ExecResult{}, fmt.Errorf("sandbox %q not running", name)
 	}
-	// Unlike Box.Exec, Cmd.Exec closes stdin, so commands like `cat` see EOF instead of hanging.
-	res, err := mb.box.Command(cmd, args...).Exec(ctx)
+	// Not Command().Exec: it buffers unlimited output, and its bounded Sync mode has a
+	// 30 s default timeout and leaves the process running when ctx is cancelled.
+	var stdout, stderr cappedBuffer
+	ex, err := mb.box.StartExecution(ctx, cmd, args, &boxlite.ExecutionOptions{Stdout: &stdout, Stderr: &stderr})
 	if err != nil {
 		return ExecResult{}, err
 	}
-	return ExecResult{
-		ExitCode: res.ExitCode,
-		Stdout:   res.Stdout,
-		Stderr:   res.Stderr,
-	}, nil
+	defer ex.Close()
+	// Commands like `cat` must see EOF instead of hanging.
+	err = ex.Stdin.Close()
+	var code int
+	if err == nil {
+		code, err = ex.Wait(ctx)
+	}
+	if err != nil {
+		// Closing the handle does not promise to end the guest process.
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ex.Kill(kctx)
+		return ExecResult{}, err
+	}
+	return ExecResult{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+// cappedBuffer keeps the first maxExecOutputBytes and discards the rest, so that a
+// command with endless output can finish without exhausting host memory.
+type cappedBuffer struct {
+	buf       []byte
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	keep := min(len(p), maxExecOutputBytes-len(b.buf))
+	b.buf = append(b.buf, p[:keep]...)
+	b.truncated = b.truncated || keep < len(p)
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	if b.truncated {
+		return string(b.buf) + execTruncatedMarker
+	}
+	return string(b.buf)
 }
 
 func (r *BoxLiteRuntime) Logs(ctx context.Context, name string, follow bool, w io.Writer) error {
@@ -494,13 +540,13 @@ func applyAggregateCgroupMemoryMax() error {
 type logBuffer struct {
 	mu     sync.Mutex
 	max    int
-	buf    []byte
-	subs   map[chan []byte]struct{}
+	buf    []byte              // up to 2*max bytes, so that trimming is amortized O(1)
+	subs   map[chan []byte]int // chunks dropped since the follower last had room
 	closed bool
 }
 
 func newLogBuffer(max int) *logBuffer {
-	return &logBuffer{max: max, subs: make(map[chan []byte]struct{})}
+	return &logBuffer{max: max, subs: make(map[chan []byte]int)}
 }
 
 func (l *logBuffer) Write(p []byte) (int, error) {
@@ -510,35 +556,54 @@ func (l *logBuffer) Write(p []byte) (int, error) {
 	cp := append([]byte(nil), p...)
 	l.mu.Lock()
 	l.buf = append(l.buf, cp...)
-	if len(l.buf) > l.max {
-		l.buf = append([]byte(nil), l.buf[len(l.buf)-l.max:]...)
+	if len(l.buf) > 2*l.max {
+		l.buf = l.buf[:copy(l.buf, l.tail())]
 	}
-	for ch := range l.subs {
-		select {
-		case ch <- cp:
-		default:
+	for ch, dropped := range l.subs {
+		// Senders hold the lock, so free slots cannot disappear.
+		// The last slot is reserved for a notice from closeSubscribers.
+		free := cap(ch) - 1 - len(ch)
+		if dropped > 0 && free >= 2 {
+			ch <- droppedNotice(dropped)
+			dropped = 0
+			free--
 		}
+		if dropped > 0 || free == 0 {
+			dropped++
+		} else {
+			ch <- cp
+		}
+		l.subs[ch] = dropped
 	}
 	l.mu.Unlock()
 	return len(p), nil
 }
 
+func droppedNotice(n int) []byte {
+	return fmt.Appendf(nil, "[cela] dropped %d log chunks\n", n)
+}
+
+// tail returns the last max bytes. It aliases buf, so callers must hold mu and copy it.
+func (l *logBuffer) tail() []byte {
+	return l.buf[max(0, len(l.buf)-l.max):]
+}
+
 func (l *logBuffer) snapshot() []byte {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]byte(nil), l.buf...)
+	return append([]byte(nil), l.tail()...)
 }
 
 func (l *logBuffer) subscribe() ([]byte, <-chan []byte, func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	snap := append([]byte(nil), l.buf...)
-	ch := make(chan []byte, 64)
+	snap := append([]byte(nil), l.tail()...)
+	ch := make(chan []byte, followerBacklog+1)
 	if l.closed {
 		close(ch)
 		return snap, ch, func() {}
 	}
-	l.subs[ch] = struct{}{}
+	l.subs[ch] = 0
 	return snap, ch, func() {
 		l.mu.Lock()
 		if _, ok := l.subs[ch]; ok {
@@ -556,8 +621,11 @@ func (l *logBuffer) closeSubscribers() {
 		return
 	}
 	l.closed = true
-	for ch := range l.subs {
+	for ch, dropped := range l.subs {
+		if dropped > 0 {
+			ch <- droppedNotice(dropped)
+		}
 		close(ch)
 	}
-	l.subs = make(map[chan []byte]struct{})
+	l.subs = make(map[chan []byte]int)
 }

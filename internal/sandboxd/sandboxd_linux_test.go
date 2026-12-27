@@ -74,3 +74,55 @@ func TestServeBridgeSurvivesAcceptErrors(t *testing.T) {
 		t.Error("bridge kept running after its listener closed")
 	}
 }
+
+// tcpPair returns both ends of a loopback connection.
+func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	a, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close(); b.Close() })
+	return a.(*net.TCPConn), b.(*net.TCPConn)
+}
+
+func TestRelayHalfCloseTimeoutIsIdle(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	client, relayClient := tcpPair(t)
+	server, relayServer := tcpPair(t)
+	done := make(chan struct{})
+	go func() {
+		relay(relayClient, relayServer, idle)
+		close(done)
+	}()
+
+	// The client ends its request, then downloads for three times the timeout.
+	_ = client.CloseWrite()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	const chunks = 30
+	go func() {
+		for range chunks {
+			time.Sleep(idle / 10)
+			_, _ = server.Write([]byte("x"))
+		}
+		// The connection now stays open but idle, so only the timeout can end it.
+	}()
+	got, err := io.ReadAll(client)
+	if err != nil || len(got) != chunks {
+		t.Errorf("downloaded %d of %d bytes, %v", len(got), chunks, err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Error("idle half-closed connection was never closed")
+	}
+}

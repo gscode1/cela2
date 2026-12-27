@@ -7,9 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // deadEndpoint returns a URL whose port refuses connections.
@@ -55,6 +57,92 @@ func TestExecRetriesOnlyDialErrors(t *testing.T) {
 	}
 	if got := strings.Join(*requests, ", "); got != "POST /v1/sandboxes/box/exec" {
 		t.Errorf("requests = %q", got)
+	}
+}
+
+// hungEndpoint returns a URL that accepts connections but never answers the TLS handshake,
+// like a node that is frozen or out of memory.
+func hungEndpoint(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return "https://" + ln.Addr().String()
+}
+
+func TestExecFailsOverHungTLSHandshake(t *testing.T) {
+	c, requests := startAPI(t, http.StatusOK, `{"exit_code":0}`)
+	c.http.Transport.(*http.Transport).TLSHandshakeTimeout = 100 * time.Millisecond
+	c.endpoints = append([]string{hungEndpoint(t)}, c.endpoints...)
+	if err := cmdExec(c, []string{"box", "true"}); err != nil {
+		t.Errorf("exec did not fail over: %v", err)
+	}
+	if len(*requests) != 1 {
+		t.Errorf("requests = %q, want one", *requests)
+	}
+}
+
+func TestGetFailsOverServerErrors(t *testing.T) {
+	c, healthy := startAPI(t, http.StatusOK, "{}")
+	c.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	good := c.endpoints[0]
+	c500, broken := startAPI(t, http.StatusInternalServerError, "etcd is down")
+	c404, missing := startAPI(t, http.StatusNotFound, "no such thing")
+	bad, notFound := c500.endpoints[0], c404.endpoints[0]
+
+	get := func() error { return c.doJSON(context.Background(), http.MethodGet, "/v1/s3", nil, nil) }
+	stream := func() error {
+		resp, err := c.doStream(context.Background(), "/v1/events")
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	post := func() error { return c.doJSON(context.Background(), http.MethodPost, "/v1/s3", nil, nil) }
+
+	for _, tt := range []struct {
+		name                     string
+		call                     func() error
+		endpoints                []string
+		err                      string
+		broken, missing, healthy int
+	}{
+		{"get", get, []string{bad, good}, "", 1, 0, 1},
+		{"stream", stream, []string{bad, good}, "", 1, 0, 1},
+		{"all fail", get, []string{bad, bad}, "HTTP 500: etcd is down", 2, 0, 0},
+		{"answer beats dial error", stream, []string{bad, deadEndpoint(t)}, "HTTP 500: etcd is down", 1, 0, 0},
+		{"4xx is final", get, []string{notFound, good}, "HTTP 404", 0, 1, 0},
+		{"post is not repeated", post, []string{bad, good}, "HTTP 500", 1, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			*healthy, *broken, *missing = nil, nil, nil
+			c.endpoints = tt.endpoints
+			err := tt.call()
+			if tt.err == "" && err != nil || tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)) {
+				t.Errorf("err = %v, want %q", err, tt.err)
+			}
+			if len(*broken) != tt.broken || len(*missing) != tt.missing || len(*healthy) != tt.healthy {
+				t.Errorf("requests: broken %d, missing %d, healthy %d", len(*broken), len(*missing), len(*healthy))
+			}
+		})
+	}
+}
+
+func TestUsageNeedsNoConfig(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "none.yaml")
+	for _, arg := range []string{"-h", "--help", "help"} {
+		out, err := captureStdout(t, func() error { return Run([]string{"--config", missing, arg}) })
+		if err != nil || !strings.HasPrefix(out, "usage: cela") {
+			t.Errorf("%s = %q, %v", arg, out, err)
+		}
+	}
+	if err := Run([]string{"--config", missing, "nope"}); err == nil || !strings.HasPrefix(err.Error(), "usage: cela") {
+		t.Errorf("unknown command: err = %v, want usage", err)
+	}
+	if err := Run([]string{"--config", missing, "list"}); err == nil || !strings.Contains(err.Error(), "load config") {
+		t.Errorf("list: err = %v, want a config error", err)
 	}
 }
 

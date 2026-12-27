@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gscode1/cela2/internal/runtime"
@@ -198,29 +199,41 @@ func serveBridge(ln net.Listener, proxySocket string) {
 				return
 			}
 			defer up.Close()
-			relay(client, up)
+			relay(client, up, halfCloseTimeout)
 		}()
 	}
 }
 
-// relay copies both ways until each side is done. After one side ends, the other gets
-// halfCloseTimeout to finish, so abandoned connections do not linger forever.
-func relay(a, b net.Conn) {
+// relay copies both ways until each side is done. After one side ends, the other may go
+// on while bytes flow but is cut off once idle for idleTimeout, so abandoned connections
+// do not linger forever.
+func relay(a, b net.Conn, idleTimeout time.Duration) {
+	var halfClosed atomic.Bool
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(b, a)
-		closeWrite(b)
-		_ = b.SetReadDeadline(time.Now().Add(halfCloseTimeout))
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(a, b)
-		closeWrite(a)
-		_ = a.SetReadDeadline(time.Now().Add(halfCloseTimeout))
-	}()
+	copyHalf := func(dst, src net.Conn) {
+		_, _ = io.Copy(dst, &halfCloseReader{Conn: src, halfClosed: &halfClosed, idleTimeout: idleTimeout})
+		closeWrite(dst)
+		halfClosed.Store(true)
+		// The other direction may already be blocked in a read without a deadline.
+		_ = dst.SetReadDeadline(time.Now().Add(idleTimeout))
+	}
+	wg.Go(func() { copyHalf(b, a) })
+	wg.Go(func() { copyHalf(a, b) })
 	wg.Wait()
+}
+
+// halfCloseReader renews the read deadline before each read once the other direction ended.
+type halfCloseReader struct {
+	net.Conn
+	halfClosed  *atomic.Bool
+	idleTimeout time.Duration
+}
+
+func (r *halfCloseReader) Read(p []byte) (int, error) {
+	if r.halfClosed.Load() {
+		_ = r.SetReadDeadline(time.Now().Add(r.idleTimeout))
+	}
+	return r.Conn.Read(p)
 }
 
 func closeWrite(c net.Conn) {

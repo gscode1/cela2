@@ -189,7 +189,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*cfgPath, cfgRaw, 0o600); err != nil {
+	if err := writePrivateFile(*cfgPath, cfgRaw); err != nil {
 		return err
 	}
 
@@ -199,6 +199,24 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		fmt.Printf("cluster ready (%s)\nconfig written to %s\n", strings.Join(endpoints, ", "), *cfgPath)
 	}
 	return nil
+}
+
+// writePrivateFile replaces path in one step. Unlike os.WriteFile, it never keeps the
+// permissions of an existing file, which may be readable by others.
+func writePrivateFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = f.Chmod(0o600)
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 type clusterKeys struct {
@@ -369,25 +387,26 @@ printf '%s %s %s\n' "$(hostname -s)" "$(uname -m)" "$uid"`
 
 func installNode(n initNode, keys *clusterKeys, initialCluster string, singleNode, reset bool) error {
 	sudo := sudoPrefix(n.useSudo)
-	prep := sudo + "systemctl stop cela-sandbox.service cela.service 2>/dev/null || true"
-	if reset {
-		prep += "; " + sudo + "rm -rf /var/lib/cela /run/cela /etc/cela/secrets.key"
-	}
-	prep += "; " + sudo + "mkdir -p /var/lib/cela/pki /etc/cela && " + sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela"
-	if err := sshRun(n.target, prep, nil); err != nil {
-		return fmt.Errorf("prepare dirs: %w", err)
-	}
 
 	// Upload to /tmp because a non-root SSH user cannot write to /usr/local/bin.
 	tmpBin := fmt.Sprintf("/tmp/cela.new.%d", os.Getpid())
+	stagedBin := fmt.Sprintf("/usr/local/bin/.cela.new.%d", os.Getpid())
 	scpArgs := append(append([]string(nil), sshBaseArgs...), n.binPath, scpTarget(n.target)+":"+tmpBin)
 	if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
 		return fmt.Errorf("scp binary: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	// mv keeps the uploader's ownership; systemd runs this file as root, so only root may own it.
-	install := fmt.Sprintf("%[1]smv %[2]s /usr/local/bin/cela && %[1]schown root:root /usr/local/bin/cela && %[1]schmod 0755 /usr/local/bin/cela", sudo, tmpBin)
-	if err := sshRun(n.target, install, nil); err != nil {
-		return fmt.Errorf("install binary: %w", err)
+	// Before stopping anything: a binary that cannot run here must not replace a working node.
+	if err := sshRun(n.target, stageBinaryCommand(tmpBin, stagedBin, n.useSudo), nil); err != nil {
+		return fmt.Errorf("check binary: %w", err)
+	}
+
+	prep := sudo + "systemctl stop cela-sandbox.service cela.service 2>/dev/null || true"
+	if reset {
+		prep += "; " + sudo + "rm -rf /var/lib/cela /run/cela /etc/cela/secrets.key"
+	}
+	prep += "; " + sudo + "mkdir -p /var/lib/cela/pki /etc/cela && " + sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela && " + sudo + "mv -f " + stagedBin + " /usr/local/bin/cela"
+	if err := sshRun(n.target, prep, nil); err != nil {
+		return fmt.Errorf("prepare dirs and install binary: %w", err)
 	}
 
 	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.crt", keys.caCertPEM, "0644", n.useSudo); err != nil {
@@ -544,14 +563,38 @@ func sshOutput(target, script string) (string, error) {
 }
 
 func sshWriteFile(target, remotePath string, data []byte, mode string, useSudo bool) error {
-	// Stream file content over stdin so secrets never appear in process arguments or temp files.
-	return sshRun(target, writeFileCommand(remotePath, mode, useSudo), data)
+	// Stream file content over stdin so secrets never appear in process arguments.
+	return sshRun(target, writeFileCommand(remotePath, mode, len(data), useSudo), data)
 }
 
-func writeFileCommand(remotePath, mode string, useSudo bool) string {
+// writeFileCommand replaces remotePath with size bytes from stdin, or leaves it untouched.
+// A dropped SSH connection looks like a normal end of input, hence the size check.
+func writeFileCommand(remotePath, mode string, size int, useSudo bool) string {
 	// The redirect must run inside the sudo'd shell; outside it would use the SSH user's permissions.
-	return fmt.Sprintf(`%ssh -c 'umask 077 && cat > "$1" && chmod "$2" "$1"' _ %s %s`,
-		sudoPrefix(useSudo), shellQuote(remotePath), shellQuote(mode))
+	const script = `umask 077
+tmp="$1.tmp.$$"
+cat > "$tmp" && [ $(wc -c < "$tmp") -eq "$3" ] && chmod "$2" "$tmp" && mv -f "$tmp" "$1" && exit 0
+rm -f "$tmp"
+echo "writing $1 failed or was cut short" >&2
+exit 1`
+	return fmt.Sprintf("%ssh -c %s _ %s %s %d",
+		sudoPrefix(useSudo), shellQuote(script), shellQuote(remotePath), shellQuote(mode), size)
+}
+
+// stageBinaryCommand moves an uploaded binary to staged and checks that it runs there,
+// removing it if it does not, for example because the node's glibc is too old.
+func stageBinaryCommand(uploaded, staged string, useSudo bool) string {
+	// mv keeps the uploader's ownership; systemd runs this file as root, so only root may own it.
+	// "server -h" always exits with 1, so only its flag list proves that the binary started.
+	const script = `if mv -f "$1" "$2" && chown root:root "$2" && chmod 0755 "$2"; then
+  restorecon -q "$2" 2>/dev/null
+  out=$("$2" server -h 2>&1)
+  case "$out" in *-advertise-url*) exit 0 ;; esac
+  echo "the new binary does not run on this node: $out" >&2
+fi
+rm -f "$1" "$2"
+exit 1`
+	return fmt.Sprintf("%ssh -c %s _ %s %s", sudoPrefix(useSudo), shellQuote(script), shellQuote(uploaded), shellQuote(staged))
 }
 
 func sudoPrefix(useSudo bool) string {
