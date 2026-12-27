@@ -7,10 +7,7 @@ on:
 
 jobs:
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     env:
       BOXLITE_REPO: boxlite-ai/boxlite
       BOXLITE_VERSION: v0.18.0
@@ -19,10 +16,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
-          # The Linux BoxLite steps modify the module cache, so skip caching there.
-          cache: ${{ runner.os != 'Linux' }}
+          # The BoxLite steps modify the module cache, so skip caching.
+          cache: false
       - name: Download and verify BoxLite
-        if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: boxlite-c-${{ env.BOXLITE_VERSION }}-linux-x64-gnu
@@ -40,7 +36,6 @@ jobs:
           mkdir "$RUNNER_TEMP/boxlite"
           tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/boxlite" --strip-components=1
       - name: Install BoxLite into the Go module cache
-        if: runner.os == 'Linux'
         run: |
           go mod download
           dir="$(go env GOMODCACHE)/github.com/boxlite-ai/boxlite/sdks/go@$BOXLITE_VERSION"
@@ -51,6 +46,15 @@ jobs:
             "$RUNNER_TEMP/boxlite/lib/libboxlite.a" "$dir/libboxlite.a"
       - run: go test -race ./internal/... ./cmd/cela
       - run: go vet ./internal/... ./cmd/cela
-      - run: CGO_ENABLED=0 go build -o cela ./cmd/cela
-      - name: Ensure pure-Go CLI has no etcd dependencies
-        run: test "$(CGO_ENABLED=0 go list -deps ./cmd/cela | grep -c etcd || true)" -eq 0
+      - name: Build pure-Go CLI (linux + darwin cross-compile)
+        run: |
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/cela
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/cela
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/cela
+      - name: Ensure pure-Go CLI has no etcd or BoxLite dependencies
+        run: |
+          deps="$(CGO_ENABLED=0 go list -deps ./cmd/cela)"
+          if grep -Eq 'etcd|boxlite' <<<"$deps"; then
+            echo "pure-Go CLI unexpectedly depends on etcd or boxlite" >&2
+            exit 1
+          fi
