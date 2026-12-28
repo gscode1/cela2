@@ -28,6 +28,20 @@ func (k kvFlags) Set(v string) error {
 	return nil
 }
 
+func parseEtcdEndpoints(raw string) ([]string, error) {
+	var out []string
+	for ep := range strings.SplitSeq(raw, ",") {
+		if ep = strings.TrimSpace(ep); ep != "" {
+			out = append(out, ep)
+		}
+	}
+	// Without endpoints the node would silently start its own etcd.
+	if raw != "" && len(out) == 0 {
+		return nil, fmt.Errorf("--etcd-endpoints %q contains no URL", raw)
+	}
+	return out, nil
+}
+
 func runNodeCommand(cmd string, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -41,6 +55,9 @@ func runNodeCommand(cmd string, args []string) error {
 		peerURL := fs.String("peer-url", "", "embedded etcd peer URL (e.g. https://192.168.7.69:2380)")
 		initialCluster := fs.String("initial-cluster", "", "embedded etcd initial-cluster string")
 		peerTLS := fs.Bool("peer-tls", false, "enable mTLS for embedded etcd peer traffic")
+		etcdClientURL := fs.String("etcd-client-url", "", "embedded etcd mTLS client listener URL for worker nodes (e.g. https://192.168.7.69:2379)")
+		etcdEndpoints := fs.String("etcd-endpoints", "", "comma-separated etcd client URLs of the control nodes; runs this node as a worker without embedded etcd")
+		controlOnly := fs.Bool("control-only", false, "run etcd and the API without running sandboxes")
 		secretsKey := fs.String("secrets-key", "/etc/cela/secrets.key", "path to 32-byte hex key for etcd secret sealing")
 		allowLocalState := fs.Bool("allow-local-state", false, "allow local disk state saves when S3 is not configured (single-node mode)")
 		renewInterval := fs.Duration("renew-interval", 3*time.Second, "claim lease renewal interval")
@@ -55,6 +72,10 @@ func runNodeCommand(cmd string, args []string) error {
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
+		endpoints, err := parseEtcdEndpoints(*etcdEndpoints)
+		if err != nil {
+			return err
+		}
 		var up map[string]string
 		if len(testUpstreams) > 0 {
 			up = map[string]string(testUpstreams)
@@ -66,6 +87,9 @@ func runNodeCommand(cmd string, args []string) error {
 			PeerURL:          *peerURL,
 			InitialCluster:   *initialCluster,
 			PeerTLS:          *peerTLS,
+			EtcdClientURL:    *etcdClientURL,
+			EtcdEndpoints:    endpoints,
+			ControlOnly:      *controlOnly,
 			SecretsKeyFile:   *secretsKey,
 			AllowLocalState:  *allowLocalState,
 			RenewInterval:    *renewInterval,

@@ -36,6 +36,9 @@ type Config struct {
 	PeerURL          string // e.g. https://192.168.7.69:2380
 	InitialCluster   string // e.g. cela-1=https://...,cela-2=https://...,cela-3=https://...
 	PeerTLS          bool
+	EtcdClientURL    string   // also serve etcd to workers over mTLS, e.g. https://192.168.7.69:2379
+	EtcdEndpoints    []string // worker mode: use the etcd of these control nodes instead of running one
+	ControlOnly      bool     // run etcd and the API, but no sandboxes
 	SecretsKeyFile   string
 	AllowLocalState  bool
 	DataDir          string // e.g. /var/lib/cela
@@ -77,12 +80,46 @@ type aggKey struct {
 	detail  string
 }
 
+// validate reports options that contradict worker mode, by their flag names.
+func (c Config) validate() error {
+	if len(c.EtcdEndpoints) == 0 {
+		return nil
+	}
+	for _, o := range []struct {
+		flag string
+		set  bool
+	}{
+		{"--peer-url", c.PeerURL != ""},
+		{"--initial-cluster", c.InitialCluster != ""},
+		{"--etcd-client-url", c.EtcdClientURL != ""},
+		{"--control-only", c.ControlOnly},
+		{"--allow-local-state", c.AllowLocalState},
+	} {
+		if o.set {
+			return fmt.Errorf("--etcd-endpoints cannot be combined with %s", o.flag)
+		}
+	}
+	return nil
+}
+
+// role is the value published in model.NodeRecord.Role.
+func (c Config) role() string {
+	switch {
+	case len(c.EtcdEndpoints) > 0:
+		return "worker"
+	case c.ControlOnly:
+		return "control-only"
+	default:
+		return "control"
+	}
+}
+
 type Server struct {
 	cfg            Config
 	pki            *pki.Bundle
 	store          *store.Store
-	proxy          *proxy.Proxy
-	sandboxd       *sandboxd.Client
+	proxy          *proxy.Proxy     // nil on control-only nodes
+	sandboxd       *sandboxd.Client // nil on control-only nodes
 	nodeHTTPClient *http.Client
 	certDir        string
 
@@ -121,6 +158,9 @@ type Server struct {
 }
 
 func Run(ctx context.Context, cfg Config) error {
+	if err := cfg.validate(); err != nil {
+		return err
+	}
 	if cfg.Name == "" {
 		h, _ := os.Hostname()
 		if h == "" {
@@ -154,6 +194,17 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if err := os.MkdirAll(cfg.RunDir, 0o755); err != nil {
 		return err
+	}
+
+	var sbClient *sandboxd.Client
+	if !cfg.ControlOnly {
+		sbClient = sandboxd.NewClient(filepath.Join(cfg.RunDir, "sandboxd.sock"))
+		// Nothing fences boxes left from before a restart, and while etcd is unreachable
+		// store.Open keeps failing. Best effort: sandboxd may not be up yet, and
+		// runReconcile purges again.
+		purgeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = sbClient.Purge(purgeCtx, nil)
+		cancel()
 	}
 
 	sans := append([]string(nil), cfg.HostSANs...)
@@ -193,17 +244,22 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("build sandbox cert dir: %w", err)
 	}
 
-	kernelPath := filepath.Join(cfg.DataDir, "krunfw-Image-arm64")
-	if err := runtime.EnsureKernelImage(ctx, kernelPath); err != nil {
-		return fmt.Errorf("ensure kernel image: %w", err)
+	if !cfg.ControlOnly {
+		kernelPath := filepath.Join(cfg.DataDir, "krunfw-Image-arm64")
+		if err := runtime.EnsureKernelImage(ctx, kernelPath); err != nil {
+			return fmt.Errorf("ensure kernel image: %w", err)
+		}
 	}
 
 	stCfg := store.Config{
-		Name:             cfg.Name,
-		DataDir:          cfg.DataDir,
-		ClientSocketPath: filepath.Join(cfg.RunDir, "etcd.sock"),
-		InitialCluster:   cfg.InitialCluster,
-		SecretsKeyFile:   cfg.SecretsKeyFile,
+		Name:              cfg.Name,
+		DataDir:           cfg.DataDir,
+		ClientSocketPath:  filepath.Join(cfg.RunDir, "etcd.sock"),
+		InitialCluster:    cfg.InitialCluster,
+		SecretsKeyFile:    cfg.SecretsKeyFile,
+		ClientURL:         cfg.EtcdClientURL,
+		Endpoints:         cfg.EtcdEndpoints,
+		RequireSecretsKey: len(cfg.EtcdEndpoints) > 0,
 	}
 	if cfg.PeerURL != "" {
 		stCfg.PeerURLs = []string{cfg.PeerURL}
@@ -212,6 +268,12 @@ func Run(ctx context.Context, cfg Config) error {
 		stCfg.PeerCAFile = filepath.Join(pkiDir, "ca.crt")
 		stCfg.PeerCertFile = filepath.Join(pkiDir, "server.crt")
 		stCfg.PeerKeyFile = filepath.Join(pkiDir, "server.key")
+	}
+	// Independent of PeerTLS: a single control node has no peers but may have workers.
+	if cfg.EtcdClientURL != "" || len(cfg.EtcdEndpoints) > 0 {
+		stCfg.ClientCAFile = filepath.Join(pkiDir, "ca.crt")
+		stCfg.ClientCertFile = filepath.Join(pkiDir, "server.crt")
+		stCfg.ClientKeyFile = filepath.Join(pkiDir, "server.key")
 	}
 	st, err := store.Open(stCfg)
 	if err != nil {
@@ -223,7 +285,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg:            cfg,
 		pki:            bundle,
 		store:          st,
-		sandboxd:       sandboxd.NewClient(filepath.Join(cfg.RunDir, "sandboxd.sock")),
+		sandboxd:       sbClient,
 		nodeHTTPClient: &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
 		certDir:        certDir,
 		eventCh:        make(chan model.Event, 512),
@@ -240,17 +302,18 @@ func Run(ctx context.Context, cfg Config) error {
 		imageRetry:     make(map[string]time.Time),
 	}
 
-	px, err := proxy.New(proxy.Options{
-		Minter:          pki.NewCertMinter(bundle.CACert, bundle.CAKey),
-		OnEvent:         s.enqueueEvent,
-		OwnerCheck:      s.isOwnedValid,
-		TestUpstreams:   cfg.TestUpstreams,
-		TestUpstreamCAs: testUpstreamPool,
-	})
-	if err != nil {
-		return err
+	if !cfg.ControlOnly {
+		s.proxy, err = proxy.New(proxy.Options{
+			Minter:          pki.NewCertMinter(bundle.CACert, bundle.CAKey),
+			OnEvent:         s.enqueueEvent,
+			OwnerCheck:      s.isOwnedValid,
+			TestUpstreams:   cfg.TestUpstreams,
+			TestUpstreamCAs: testUpstreamPool,
+		})
+		if err != nil {
+			return err
+		}
 	}
-	s.proxy = px
 
 	if err := s.reloadPolicy(ctx); err != nil {
 		return err
@@ -259,34 +322,37 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	state.CleanUnpackTempDirs(filepath.Join(cfg.DataDir, "state"))
-
 	go s.runEventWriter(ctx)
 	go s.runEventAggregator(ctx)
 	go s.watchPolicy(ctx)
 	go s.runNodeHeartbeat(ctx)
-	go s.runRenewalLoop(ctx)
-	go s.runWatchdog(ctx)
-	go s.watchCluster(ctx)
-	go s.runReconcile(ctx)
 
-	proxySock := filepath.Join(cfg.RunDir, "proxy.sock")
-	_ = os.Remove(proxySock)
-	proxyLn, err := net.Listen("unix", proxySock)
-	if err != nil {
-		return fmt.Errorf("listen proxy socket: %w", err)
-	}
-	if err := os.Chmod(proxySock, 0o600); err != nil {
-		proxyLn.Close()
-		return err
-	}
-	proxySrv := &http.Server{Handler: px, ReadHeaderTimeout: 15 * time.Second}
 	errCh := make(chan error, 2)
-	go func() {
-		if err := proxySrv.Serve(proxyLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("proxy server: %w", err)
+	proxySock := filepath.Join(cfg.RunDir, "proxy.sock")
+	proxySrv := &http.Server{Handler: s.proxy, ReadHeaderTimeout: 15 * time.Second}
+	if !cfg.ControlOnly {
+		state.CleanUnpackTempDirs(filepath.Join(cfg.DataDir, "state"))
+
+		go s.runRenewalLoop(ctx)
+		go s.runWatchdog(ctx)
+		go s.watchCluster(ctx)
+		go s.runReconcile(ctx)
+
+		_ = os.Remove(proxySock)
+		proxyLn, err := net.Listen("unix", proxySock)
+		if err != nil {
+			return fmt.Errorf("listen proxy socket: %w", err)
 		}
-	}()
+		if err := os.Chmod(proxySock, 0o600); err != nil {
+			proxyLn.Close()
+			return err
+		}
+		go func() {
+			if err := proxySrv.Serve(proxyLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("proxy server: %w", err)
+			}
+		}()
+	}
 
 	apiLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -305,8 +371,18 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}()
 
-	fmt.Fprintf(os.Stderr, "cela server %q listening on https://%s (proxy=%s, etcd=unix://%s)\n",
-		cfg.Name, cfg.ListenAddr, proxySock, filepath.Join(cfg.RunDir, "etcd.sock"))
+	etcdDesc := "unix://" + stCfg.ClientSocketPath
+	if len(cfg.EtcdEndpoints) > 0 {
+		etcdDesc = fmt.Sprintf("remote(%s)", strings.Join(cfg.EtcdEndpoints, ","))
+	}
+	if cfg.EtcdClientURL != "" {
+		etcdDesc += ", client=" + cfg.EtcdClientURL
+	}
+	if !cfg.ControlOnly {
+		etcdDesc += ", proxy=" + proxySock
+	}
+	fmt.Fprintf(os.Stderr, "cela server %q listening on https://%s (role=%s, etcd=%s)\n",
+		cfg.Name, cfg.ListenAddr, cfg.role(), etcdDesc)
 
 	select {
 	case err := <-errCh:
@@ -449,6 +525,9 @@ func (s *Server) runEventWriter(ctx context.Context) {
 }
 
 func (s *Server) reloadPolicy(ctx context.Context) (err error) {
+	if s.proxy == nil {
+		return nil
+	}
 	// Most callers can only wait for the next resync, so report the failure here.
 	defer func() {
 		if err != nil {
@@ -603,6 +682,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/s3", s.auth(s.handleSetS3))
 	mux.HandleFunc("GET /v1/s3", s.auth(s.handleGetS3))
 	mux.HandleFunc("GET /v1/events", s.auth(s.handleEvents))
+	mux.HandleFunc("GET /v1/nodes", s.auth(s.handleListNodes))
 	return mux
 }
 
@@ -686,7 +766,10 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 	for _, c := range claims {
 		claimByName[c.Sandbox] = c
 	}
-	statuses, _ := s.sandboxd.Status(r.Context())
+	var statuses []runtime.BoxStatus
+	if s.sandboxd != nil {
+		statuses, _ = s.sandboxd.Status(r.Context())
+	}
 	byName := make(map[string]runtime.BoxStatus, len(statuses))
 	for _, st := range statuses {
 		byName[st.Name] = st
@@ -725,7 +808,9 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.reloadInboundTokens(r.Context())
-	s.proxy.UnregisterSandbox(name)
+	if s.proxy != nil {
+		s.proxy.UnregisterSandbox(name)
+	}
 	s.mu.Lock()
 	if o, ok := s.owned[name]; ok {
 		if o.stateStop != nil && !o.stopClosed {
@@ -739,7 +824,9 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	delete(s.logBoxes, name)
 	s.mu.Unlock()
-	_ = s.sandboxd.Stop(r.Context(), name)
+	if s.sandboxd != nil {
+		_ = s.sandboxd.Stop(r.Context(), name)
+	}
 	_ = os.RemoveAll(s.stateDir(name))
 	s.deleteSandboxStateArchives(name)
 	s.wakeReconcile()
@@ -761,14 +848,19 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	logs, err := s.sandboxd.OpenLogs(r.Context(), name, r.URL.Query().Get("follow") == "1")
-	if errors.Is(err, runtime.ErrBoxNotFound) {
-		if !forwarded {
-			if target := s.resolveOwnerNode(r.Context(), name); target != "" && target != s.cfg.Name {
-				s.forwardToNode(w, r, target)
-				return
-			}
+	var logs io.ReadCloser
+	err := runtime.ErrBoxNotFound
+	if s.sandboxd != nil {
+		logs, err = s.sandboxd.OpenLogs(r.Context(), name, r.URL.Query().Get("follow") == "1")
+	}
+	// The last node to run the sandbox may still have its logs, also when sandboxd is down here.
+	if err != nil && !forwarded {
+		if target := s.resolveOwnerNode(r.Context(), name); target != "" && target != s.cfg.Name {
+			s.forwardToNode(w, r, target)
+			return
 		}
+	}
+	if errors.Is(err, runtime.ErrBoxNotFound) {
 		http.Error(w, fmt.Sprintf("sandbox %q not found on this node", name), http.StatusNotFound)
 		return
 	}
@@ -811,6 +903,9 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resolveOwnerNode(ctx context.Context, name string) string {
+	// A worker cut off from etcd would otherwise wait until the client gives up.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	if c, err := s.store.GetClaim(ctx, name); err == nil && c.Node != "" {
 		return c.Node
 	}
@@ -1073,6 +1168,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.store.ListNodes(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, nodes)
 }
 
 func writeStoreError(w http.ResponseWriter, err error) {
