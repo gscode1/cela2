@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type Config struct {
 	EtcdClientURL    string   // also serve etcd to workers over mTLS, e.g. https://192.168.7.69:2379
 	EtcdEndpoints    []string // worker mode: use the etcd of these control nodes instead of running one
 	ControlOnly      bool     // run etcd and the API, but no sandboxes
+	MemoryBudgetMiB  int      // RAM all sandboxes may use together; 0 derives it from the host
 	SecretsKeyFile   string
 	AllowLocalState  bool
 	DataDir          string // e.g. /var/lib/cela
@@ -80,8 +82,14 @@ type aggKey struct {
 	detail  string
 }
 
-// validate reports options that contradict worker mode, by their flag names.
+// validate reports invalid or contradicting options by their flag names.
 func (c Config) validate() error {
+	if c.MemoryBudgetMiB < 0 {
+		return errors.New("--memory-budget-mib must be non-negative")
+	}
+	if c.ControlOnly && c.MemoryBudgetMiB > 0 {
+		return errors.New("--control-only cannot be combined with --memory-budget-mib")
+	}
 	if len(c.EtcdEndpoints) == 0 {
 		return nil
 	}
@@ -122,6 +130,8 @@ type Server struct {
 	sandboxd       *sandboxd.Client // nil on control-only nodes
 	nodeHTTPClient *http.Client
 	certDir        string
+	memBudgetMiB   int           // 0 on control-only nodes
+	applyWait      time.Duration // how long an apply waits for the sandbox to start
 
 	transportOnce      sync.Once
 	nodeProxyTransport *http.Transport
@@ -149,8 +159,8 @@ type Server struct {
 
 	mu           sync.Mutex
 	owned        map[string]*ownedSandbox
-	pendingStop  map[string]bool
-	claiming     map[string]bool
+	pendingStop  map[string]int  // boxes whose stop must be retried -> RAM charge in MiB
+	claiming     map[string]int  // claims in progress -> RAM charge in MiB
 	logBoxes     map[string]bool // exited boxes kept for `cela logs`
 	backoffUntil map[string]time.Time
 	imageState   map[string]string // image -> "" | "pulling" | "ready"
@@ -197,6 +207,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	var sbClient *sandboxd.Client
+	var memBudgetMiB int
 	if !cfg.ControlOnly {
 		sbClient = sandboxd.NewClient(filepath.Join(cfg.RunDir, "sandboxd.sock"))
 		// Nothing fences boxes left from before a restart, and while etcd is unreachable
@@ -205,6 +216,14 @@ func Run(ctx context.Context, cfg Config) error {
 		purgeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		_ = sbClient.Purge(purgeCtx, nil)
 		cancel()
+
+		memBudgetMiB = cfg.MemoryBudgetMiB
+		if memBudgetMiB == 0 {
+			var err error
+			if memBudgetMiB, err = runtime.ReadHostMemoryBudgetMiB(); err != nil {
+				return fmt.Errorf("read host memory budget: %w", err)
+			}
+		}
 	}
 
 	sans := append([]string(nil), cfg.HostSANs...)
@@ -288,14 +307,16 @@ func Run(ctx context.Context, cfg Config) error {
 		sandboxd:       sbClient,
 		nodeHTTPClient: &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
 		certDir:        certDir,
+		memBudgetMiB:   memBudgetMiB,
+		applyWait:      15 * time.Second,
 		eventCh:        make(chan model.Event, 512),
 		reconcileCh:    make(chan struct{}, 1),
 		aggSeen:        make(map[aggKey]struct{}),
 		aggCounts:      make(map[aggKey]int),
 		inboundTokens:  make(map[string]*inboundTokenEntry),
 		owned:          make(map[string]*ownedSandbox),
-		pendingStop:    make(map[string]bool),
-		claiming:       make(map[string]bool),
+		pendingStop:    make(map[string]int),
+		claiming:       make(map[string]int),
 		logBoxes:       make(map[string]bool),
 		backoffUntil:   make(map[string]time.Time),
 		imageState:     make(map[string]string),
@@ -726,12 +747,13 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Even an unchanged spec needs a new box here: it finished before, or nobody runs it.
 	oldBoxID := ""
-	if prevErr == nil && specChanged {
+	if prevErr == nil {
 		oldBoxID = prev.BoxID
 	}
 
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(s.applyWait)
 	for time.Now().Before(deadline) {
 		cur, err := s.store.GetSandbox(r.Context(), sb.Name)
 		if err == nil {
@@ -752,7 +774,80 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		sb = cur
 	}
+	if sb.DesiredState == model.DesiredRunning {
+		if _, err := s.store.GetClaim(r.Context(), sb.Name); errors.Is(err, model.ErrNotFound) {
+			// The record may still describe a box that is gone.
+			sb.Status = model.StatusPending
+			sb.Node = ""
+			sb.BoxID = ""
+			if sb.Error == "" {
+				sb.Error = s.lookupPendingReason(r.Context(), sb)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, sb)
+}
+
+// lookupPendingReason is best effort: without the cluster state there is no reason to give.
+func (s *Server) lookupPendingReason(ctx context.Context, sb model.Sandbox) string {
+	nodes, nodesErr := s.store.ListNodes(ctx)
+	claims, claimsErr := s.store.ListClaims(ctx)
+	sandboxes, sandboxesErr := s.store.ListSandboxes(ctx)
+	if nodesErr != nil || claimsErr != nil || sandboxesErr != nil {
+		return ""
+	}
+	return pendingMemoryReason(sb, nodes, claims, sandboxes)
+}
+
+// overlayNodeUsage fills in what the claimed sandboxes of each node reserve.
+func overlayNodeUsage(nodes []model.NodeRecord, claims []model.Claim, sandboxes []model.Sandbox) []model.NodeRecord {
+	charges := make(map[string]int, len(sandboxes))
+	for _, sb := range sandboxes {
+		charges[sb.Name] = runtime.SandboxMemoryChargeMiB(sb.MemoryMiB)
+	}
+	count := make(map[string]int, len(nodes))
+	reserved := make(map[string]int, len(nodes))
+	for _, c := range claims {
+		if charge, ok := charges[c.Sandbox]; ok {
+			count[c.Node]++
+			reserved[c.Node] += charge
+		}
+	}
+	out := slices.Clone(nodes)
+	for i := range out {
+		out[i].Sandboxes = count[out[i].Name]
+		out[i].MemReservedMiB = reserved[out[i].Name]
+	}
+	return out
+}
+
+// pendingMemoryReason explains why no node has room for sb. It returns "" when memory is
+// not the reason, or when an older node does not publish its budget.
+func pendingMemoryReason(sb model.Sandbox, nodes []model.NodeRecord, claims []model.Claim, sandboxes []model.Sandbox) string {
+	need := runtime.SandboxMemoryChargeMiB(sb.MemoryMiB)
+	maxBudget, bestFree, bestNode := 0, 0, ""
+	for _, n := range overlayNodeUsage(nodes, claims, sandboxes) {
+		if n.Role == "control-only" {
+			continue
+		}
+		if n.MemBudgetMiB <= 0 {
+			return ""
+		}
+		maxBudget = max(maxBudget, n.MemBudgetMiB)
+		free := max(n.MemBudgetMiB-n.MemReservedMiB, 0)
+		if bestNode == "" || free > bestFree || free == bestFree && n.Name < bestNode {
+			bestFree, bestNode = free, n.Name
+		}
+	}
+	switch {
+	case bestNode == "":
+		return "waiting for a worker node"
+	case need > maxBudget:
+		return fmt.Sprintf("needs %d MiB of memory; the largest node offers %d MiB", need, maxBudget)
+	case need > bestFree:
+		return fmt.Sprintf("waiting for memory: needs %d MiB; the most free is %d MiB on %s", need, bestFree, bestNode)
+	}
+	return ""
 }
 
 func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
@@ -761,7 +856,7 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	claims, _ := s.store.ListClaims(r.Context())
+	claims, claimsErr := s.store.ListClaims(r.Context())
 	claimByName := make(map[string]model.Claim, len(claims))
 	for _, c := range claims {
 		claimByName[c.Sandbox] = c
@@ -774,12 +869,18 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 	for _, st := range statuses {
 		byName[st.Name] = st
 	}
+	listNodes := sync.OnceValues(func() ([]model.NodeRecord, error) { return s.store.ListNodes(r.Context()) })
 	for i := range list {
 		sb := &list[i]
 		if c, ok := claimByName[sb.Name]; ok {
 			sb.Node = c.Node
 		} else if sb.DesiredState == model.DesiredRunning {
 			sb.Status = model.StatusPending
+			if sb.Error == "" && claimsErr == nil {
+				if nodes, err := listNodes(); err == nil {
+					sb.Error = pendingMemoryReason(*sb, nodes, claims, list)
+				}
+			}
 		}
 		if s.isLocallyOwned(sb.Name) {
 			if st, ok := byName[sb.Name]; ok {
@@ -812,7 +913,8 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		s.proxy.UnregisterSandbox(name)
 	}
 	s.mu.Lock()
-	if o, ok := s.owned[name]; ok {
+	o, wasOwned := s.owned[name]
+	if wasOwned {
 		if o.stateStop != nil && !o.stopClosed {
 			close(o.stateStop)
 			o.stopClosed = true
@@ -821,11 +923,22 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 			o.runCancel()
 		}
 		delete(s.owned, name)
+		if s.sandboxd != nil {
+			// Under the same lock, so the RAM stays reserved until the box is gone.
+			s.pendingStop[name] = o.memMiB
+		}
 	}
 	delete(s.logBoxes, name)
 	s.mu.Unlock()
 	if s.sandboxd != nil {
-		_ = s.sandboxd.Stop(r.Context(), name)
+		// A client that disconnects must not abort the stop.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopErr := s.sandboxd.Stop(stopCtx, name)
+		cancel()
+		// After a failure reconcileOnce retries.
+		if stopErr == nil && wasOwned {
+			s.clearPendingStop(name)
+		}
 	}
 	_ = os.RemoveAll(s.stateDir(name))
 	s.deleteSandboxStateArchives(name)
@@ -1182,7 +1295,17 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, nodes)
+	claims, err := s.store.ListClaims(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	sandboxes, err := s.store.ListSandboxes(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, overlayNodeUsage(nodes, claims, sandboxes))
 }
 
 func writeStoreError(w http.ResponseWriter, err error) {

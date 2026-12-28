@@ -45,10 +45,11 @@ func (s *Server) publishNode(ctx context.Context) {
 	wctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	_ = s.store.PutNode(wctx, model.NodeRecord{
-		Name:      s.cfg.Name,
-		APIURL:    s.cfg.AdvertiseURL,
-		Role:      s.cfg.role(),
-		UpdatedAt: time.Now().UTC(),
+		Name:         s.cfg.Name,
+		APIURL:       s.cfg.AdvertiseURL,
+		Role:         s.cfg.role(),
+		UpdatedAt:    time.Now().UTC(),
+		MemBudgetMiB: s.memBudgetMiB,
 	})
 }
 
@@ -116,7 +117,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 		err := s.sandboxd.Stop(dctx, name)
 		dcancel()
 		if err == nil {
-			s.markPendingStop(name, false)
+			s.clearPendingStop(name)
 		}
 	}
 
@@ -141,11 +142,16 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 		claimByName[c.Sandbox] = c
 	}
 
-	// Pre-pull images on every node for all desired-running sandboxes.
+	// Pre-pull images on every node for all desired-running sandboxes. A node that is only
+	// full for now may still get the sandbox later; one that is too small never will.
 	for _, sb := range sandboxes {
-		if sb.DesiredState == model.DesiredRunning {
-			s.ensureImageAsync(ctx, sb.Image)
+		if sb.DesiredState != model.DesiredRunning {
+			continue
 		}
+		if s.memBudgetMiB > 0 && runtime.SandboxMemoryChargeMiB(sb.MemoryMiB) > s.memBudgetMiB {
+			continue
+		}
+		s.ensureImageAsync(ctx, sb.Image)
 	}
 
 	// Stop locally owned sandboxes that were deleted, finished, or updated to a newer spec generation.
@@ -270,7 +276,8 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 		if !s.isImageReady(sb.Image) {
 			continue
 		}
-		if !s.tryMarkClaiming(sb.Name) {
+		charge := runtime.SandboxMemoryChargeMiB(sb.MemoryMiB)
+		if !s.tryMarkClaiming(sb.Name, charge) {
 			continue
 		}
 		go s.claimAndStart(ctx, sb.Name)
@@ -381,22 +388,15 @@ func (s *Server) finishUnsavable(ctx context.Context, o *ownedSandbox, st runtim
 	s.releaseFinished(ctx, o.name, o.claim)
 }
 
-// claimJitter spreads claim attempts across the nodes and lets less loaded ones go first.
-func claimJitter(load int) time.Duration {
-	bias := min(time.Duration(load)*50*time.Millisecond, 500*time.Millisecond)
-	return 50*time.Millisecond + rand.N(200*time.Millisecond) + bias
-}
-
-// localLoad counts the sandboxes this node owns or is claiming, apart from the claim in
-// progress for name. One that is still starting is in both maps and counts twice.
-func (s *Server) localLoad(name string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	load := len(s.owned) + len(s.claiming)
-	if s.claiming[name] {
-		load--
+// claimJitter spreads claims and lets nodes with lower post-claim memory use go first.
+// used already includes the sandbox being claimed.
+func claimJitter(used, budget int) time.Duration {
+	var frac float64
+	if budget > 0 {
+		frac = min(max(float64(used)/float64(budget), 0), 1)
 	}
-	return load
+	bias := time.Duration(frac * float64(500*time.Millisecond))
+	return 50*time.Millisecond + rand.N(200*time.Millisecond) + bias
 }
 
 func (s *Server) claimAndStart(ctx context.Context, name string) {
@@ -405,7 +405,7 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(claimJitter(s.localLoad(name))):
+	case <-time.After(claimJitter(s.reservedMiB(), s.memBudgetMiB)):
 	}
 
 	// AcquireClaim creates and revokes an etcd lease even when it loses, so look first.
@@ -420,6 +420,9 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 	sb, err := s.store.GetSandbox(sbCtx, name)
 	cancel()
 	if err != nil || sb.DesiredState != model.DesiredRunning {
+		return
+	}
+	if !s.updateClaimingCharge(name, runtime.SandboxMemoryChargeMiB(sb.MemoryMiB)) {
 		return
 	}
 
@@ -448,7 +451,14 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 
 	// Register ownership immediately so lease renewal runs during slow image/S3 restores.
 	runCtx, runCancel := context.WithCancel(ctx)
-	s.setOwnedStarting(name, claim, sentAt, sb.Generation, sb.Port, runCtx, runCancel)
+	charge := runtime.SandboxMemoryChargeMiB(sb.MemoryMiB)
+	if !s.trySetOwnedStarting(name, claim, sentAt, sb.Generation, sb.Port, charge, runCtx, runCancel) {
+		runCancel()
+		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.store.ReleaseClaim(rctx, name, claim)
+		rcancel()
+		return
+	}
 
 	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	_ = s.reloadPolicy(pCtx)
@@ -539,7 +549,7 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 	stateStop := make(chan struct{})
 	stateDone := make(chan struct{})
 	if err != nil || !s.markOwnedStarted(name, claim.Revision, boxID, stateStop, stateDone) {
-		s.abortStart(name, claim, sb.Generation, runCancel, err)
+		s.abortStart(name, claim, sb.Generation, charge, runCancel, err)
 		return
 	}
 	go s.runStateWatcher(runCtx, name, claim, sb.StateLimitBytes, stateStop, stateDone)
@@ -573,7 +583,7 @@ func (s *Server) markRunning(ctx context.Context, name string, claim model.Claim
 // abortStart cleans up after a Start that failed (startErr) or finished too late to be
 // owned. Even a failed Start may have left a box, so the claim is released only after a
 // successful stop.
-func (s *Server) abortStart(name string, claim model.Claim, generation int64, runCancel context.CancelFunc, startErr error) {
+func (s *Server) abortStart(name string, claim model.Claim, generation int64, memMiB int, runCancel context.CancelFunc, startErr error) {
 	lost := s.isFencingOrGone(name, claim.Revision)
 	runCancel()
 	s.proxy.UnregisterSandbox(name)
@@ -581,7 +591,7 @@ func (s *Server) abortStart(name string, claim model.Claim, generation int64, ru
 	stopErr := s.sandboxd.Stop(stopCtx, name)
 	cancel()
 	if stopErr != nil {
-		s.markPendingStop(name, true)
+		s.markPendingStop(name, memMiB)
 		fmt.Fprintf(os.Stderr, "%s stop failed sandbox=%s rev=%d err=%v (will retry)\n",
 			time.Now().UTC().Format(time.RFC3339Nano), name, claim.Revision, stopErr)
 	}
@@ -649,13 +659,27 @@ func (s *Server) isImageReady(image string) bool {
 	return s.imageState[image] == "ready"
 }
 
-func (s *Server) tryMarkClaiming(name string) bool {
+// tryMarkClaiming admits a sandbox: it reserves charge MiB, or reports false when the
+// sandbox is already held here or does not fit.
+func (s *Server) tryMarkClaiming(name string, charge int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.claiming[name] {
+	if _, held := s.heldLocked()[name]; held || !s.fitsLocked(name, charge) {
 		return false
 	}
-	s.claiming[name] = true
+	s.claiming[name] = charge
+	return true
+}
+
+// updateClaimingCharge applies a memory change made since tryMarkClaiming. It reports
+// false when the sandbox no longer fits.
+func (s *Server) updateClaimingCharge(name string, charge int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.fitsLocked(name, charge) {
+		return false
+	}
+	s.claiming[name] = charge
 	return true
 }
 
