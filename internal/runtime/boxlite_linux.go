@@ -99,7 +99,7 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 	}
 	memMiB := req.MemoryMiB
 	if memMiB < 64 {
-		memMiB = 512
+		memMiB = DefaultSandboxMemoryMiB
 	}
 
 	// Remove any previous instance with the same name so starts are clean.
@@ -512,28 +512,11 @@ func applyBoxCgroupMemoryMax(boxID string, limitBytes int64) error {
 }
 
 func applyAggregateCgroupMemoryMax() error {
-	data, err := os.ReadFile("/proc/meminfo")
+	budgetMiB, err := ReadHostMemoryBudgetMiB()
 	if err != nil {
 		return err
 	}
-	var totalKB int64
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "MemTotal:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				totalKB, _ = strconv.ParseInt(fields[1], 10, 64)
-			}
-			break
-		}
-	}
-	if totalKB <= 0 {
-		return nil
-	}
-	// Reserve 768 MiB for OS + cela + embedded etcd.
-	limitBytes := (totalKB * 1024) - (768 * 1024 * 1024)
-	if limitBytes < 512*1024*1024 {
-		limitBytes = 512 * 1024 * 1024
-	}
+	limitBytes := int64(budgetMiB) * 1024 * 1024
 	return os.WriteFile("/sys/fs/cgroup/boxlite/memory.max", []byte(strconv.FormatInt(limitBytes, 10)), 0o644)
 }
 
