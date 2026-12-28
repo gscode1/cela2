@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,20 @@ func ParseSecretsKey(raw string) ([]byte, error) {
 	key, err := hex.DecodeString(strings.TrimSpace(raw))
 	if err != nil || len(key) != 32 {
 		return nil, errors.New("secrets key must be 32 bytes (64 hex chars)")
+	}
+	return key, nil
+}
+
+// LoadSecretsKey reads a 32-byte hex key from path and never creates it: a node joining an
+// existing cluster could not decrypt anything with a new key.
+func LoadSecretsKey(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := ParseSecretsKey(string(data))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return key, nil
 }

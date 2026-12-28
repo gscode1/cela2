@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,6 +23,8 @@ import (
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 )
 
 const (
@@ -32,8 +37,12 @@ const (
 	prefixInboundTokens = "/inbound-tokens/"
 	keyS3Config         = "/config/s3"
 	maxEvents           = 2000
+
+	defaultNodeLeaseTTLSeconds = 60
 )
 
+// Config selects one of two modes: control nodes run embedded etcd, while workers set
+// Endpoints and only connect to it.
 type Config struct {
 	Name             string
 	DataDir          string
@@ -45,16 +54,97 @@ type Config struct {
 	PeerKeyFile      string
 	SecretsKeyFile   string
 	StartupTimeout   time.Duration
+
+	ClientURL      string   // control only: also serve clients over mTLS, e.g. https://192.168.7.69:2379
+	Endpoints      []string // worker only: https client URLs of the control nodes
+	ClientCAFile   string   // the Client*File fields are required with ClientURL or Endpoints
+	ClientCertFile string
+	ClientKeyFile  string
+
+	RequireSecretsKey   bool  // fail instead of creating a missing SecretsKeyFile; always on for workers
+	NodeLeaseTTLSeconds int64 // defaults to 60
 }
 
 type Store struct {
-	etcd     *embed.Etcd
+	etcd     *embed.Etcd // nil on workers
 	client   *clientv3.Client
 	sealer   *Sealer
 	eventSeq atomic.Uint64
+
+	nodeLeaseMu  sync.Mutex
+	nodeLeaseID  clientv3.LeaseID
+	nodeLeaseTTL int64
 }
 
 func Open(cfg Config) (*Store, error) {
+	if cfg.NodeLeaseTTLSeconds <= 0 {
+		cfg.NodeLeaseTTLSeconds = defaultNodeLeaseTTLSeconds
+	}
+	if len(cfg.Endpoints) > 0 {
+		return openWorker(cfg)
+	}
+	return openControl(cfg)
+}
+
+// openWorker connects to the etcd of the control nodes without running a local one.
+func openWorker(cfg Config) (*Store, error) {
+	if len(cfg.PeerURLs) > 0 || cfg.InitialCluster != "" || cfg.ClientURL != "" {
+		return nil, errors.New("store: Endpoints cannot be combined with PeerURLs, InitialCluster, or ClientURL")
+	}
+	for _, ep := range cfg.Endpoints {
+		// clientv3 silently ignores the TLS config for http:// endpoints.
+		if _, err := parseClientURL(ep); err != nil {
+			return nil, fmt.Errorf("etcd endpoint: %w", err)
+		}
+	}
+	tlsCfg, err := loadClientTLS(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.RequireSecretsKey = true
+	sealer, err := openSealer(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.StartupTimeout == 0 {
+		cfg.StartupTimeout = 15 * time.Second
+	}
+
+	// AutoSync stays off: it would replace Endpoints with the advertised URLs, which
+	// may not be reachable from this node.
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:            cfg.Endpoints,
+		DialTimeout:          5 * time.Second,
+		DialKeepAliveTime:    10 * time.Second,
+		DialKeepAliveTimeout: 3 * time.Second,
+		TLS:                  tlsCfg,
+		// The default backoff grows to 2 minutes, far longer than a claim lease lasts.
+		DialOptions: []grpc.DialOption{grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  250 * time.Millisecond,
+				Multiplier: 1.6,
+				Jitter:     0.2,
+				MaxDelay:   2 * time.Second,
+			},
+			MinConnectTimeout: 3 * time.Second,
+		})},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("connect etcd at %s: %w", strings.Join(cfg.Endpoints, ", "), err)
+	}
+	// clientv3.New does not wait for a connection, so bad certs would only surface later.
+	probeCtx, cancel := context.WithTimeout(context.Background(), cfg.StartupTimeout)
+	defer cancel()
+	if _, err := cli.Get(probeCtx, prefixNodes, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1)); err != nil {
+		_ = cli.Close()
+		return nil, fmt.Errorf("connect etcd at %s (check the TLS certs and CA, and that port :2379 is reachable): %w",
+			strings.Join(cfg.Endpoints, ", "), err)
+	}
+	return &Store{client: cli, sealer: sealer, nodeLeaseTTL: cfg.NodeLeaseTTLSeconds}, nil
+}
+
+// openControl starts embedded etcd and connects to it over its Unix socket.
+func openControl(cfg Config) (*Store, error) {
 	if cfg.DataDir == "" {
 		return nil, errors.New("store: DataDir is required")
 	}
@@ -71,16 +161,20 @@ func Open(cfg Config) (*Store, error) {
 			cfg.StartupTimeout = 30 * time.Second
 		}
 	}
-	var sealer *Sealer
-	if cfg.SecretsKeyFile != "" {
-		key, err := LoadOrCreateSecretsKey(cfg.SecretsKeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("load secrets key: %w", err)
+	var advertisedClient []url.URL
+	if cfg.ClientURL != "" {
+		var err error
+		if advertisedClient, err = parseClientURL(cfg.ClientURL); err != nil {
+			return nil, fmt.Errorf("etcd client URL: %w", err)
 		}
-		sealer, err = NewSealer(key)
-		if err != nil {
-			return nil, fmt.Errorf("init secrets sealer: %w", err)
+		// Embedded etcd loads these files only after startup and does not report a failure.
+		if _, err := loadClientTLS(cfg); err != nil {
+			return nil, err
 		}
+	}
+	sealer, err := openSealer(cfg)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
@@ -108,6 +202,8 @@ func Open(cfg Config) (*Store, error) {
 	ec.MaxTxnOps = 1024                      // ApplySandbox writes all grants in one transaction; the default is 128
 	ec.AutoCompactionMode = "periodic"
 	ec.AutoCompactionRetention = "1h"
+	// Nothing uses the REST gateway, so do not expose it on the client listeners.
+	ec.EnableGRPCGateway = false
 
 	clientURL, err := url.Parse("unix://" + cfg.ClientSocketPath)
 	if err != nil {
@@ -118,6 +214,15 @@ func Open(cfg Config) (*Store, error) {
 	advClientURL, _ := url.Parse("http://127.0.0.1:1")
 	ec.ListenClientUrls = []url.URL{*clientURL}
 	ec.AdvertiseClientUrls = []url.URL{*advClientURL}
+	if cfg.ClientURL != "" {
+		ec.ListenClientUrls = append(ec.ListenClientUrls, peerListenURLs(advertisedClient)...)
+		ec.AdvertiseClientUrls = advertisedClient
+		// etcd applies these only to the https listener; the Unix socket stays plaintext.
+		ec.ClientTLSInfo.CertFile = cfg.ClientCertFile
+		ec.ClientTLSInfo.KeyFile = cfg.ClientKeyFile
+		ec.ClientTLSInfo.TrustedCAFile = cfg.ClientCAFile
+		ec.ClientTLSInfo.ClientCertAuth = true
+	}
 
 	parsedPeers, err := types.NewURLs(peerURLs)
 	if err != nil {
@@ -164,10 +269,67 @@ func Open(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("connect embedded etcd: %w", err)
 	}
 
-	return &Store{etcd: e, client: cli, sealer: sealer}, nil
+	return &Store{etcd: e, client: cli, sealer: sealer, nodeLeaseTTL: cfg.NodeLeaseTTLSeconds}, nil
 }
 
-// peerListenURLs derives bind addresses from the advertised peer URLs. etcd only binds
+// openSealer returns nil if no key file is configured and none is required.
+func openSealer(cfg Config) (*Sealer, error) {
+	load := LoadOrCreateSecretsKey
+	if cfg.RequireSecretsKey {
+		load = LoadSecretsKey
+	}
+	if cfg.SecretsKeyFile == "" {
+		if cfg.RequireSecretsKey {
+			return nil, errors.New("store: SecretsKeyFile is required")
+		}
+		return nil, nil
+	}
+	key, err := load(cfg.SecretsKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load secrets key: %w", err)
+	}
+	sealer, err := NewSealer(key)
+	if err != nil {
+		return nil, fmt.Errorf("init secrets sealer: %w", err)
+	}
+	return sealer, nil
+}
+
+func parseClientURL(raw string) ([]url.URL, error) {
+	urls, err := types.NewURLs([]string{raw})
+	if err != nil {
+		return nil, err
+	}
+	if u := urls[0]; u.Scheme != "https" || u.Hostname() == "" || u.Port() == "" {
+		return nil, fmt.Errorf("%q must have the form https://host:port", raw)
+	}
+	return urls, nil
+}
+
+func loadClientTLS(cfg Config) (*tls.Config, error) {
+	if cfg.ClientCAFile == "" || cfg.ClientCertFile == "" || cfg.ClientKeyFile == "" {
+		return nil, errors.New("store: ClientCAFile, ClientCertFile, and ClientKeyFile are required")
+	}
+	caPEM, err := os.ReadFile(cfg.ClientCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("load etcd client CA: %w", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("load etcd client CA: no certificate in %s", cfg.ClientCAFile)
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load etcd client cert: %w", err)
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		RootCAs:      roots,
+		Certificates: []tls.Certificate{cert},
+	}, nil
+}
+
+// peerListenURLs derives bind addresses from advertised peer or client URLs. etcd only binds
 // IP addresses, and behind NAT the advertised one is not on any local interface.
 func peerListenURLs(advertised []url.URL) []url.URL {
 	listen := slices.Clone(advertised)
@@ -188,6 +350,16 @@ func peerListenURLs(advertised []url.URL) []url.URL {
 }
 
 func (s *Store) Close() error {
+	// If a PutNode is still in flight, let its lease expire rather than block shutdown on it.
+	if s.nodeLeaseMu.TryLock() {
+		defer s.nodeLeaseMu.Unlock()
+		if s.nodeLeaseID != 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_, _ = s.client.Revoke(ctx, s.nodeLeaseID)
+			cancel()
+			s.nodeLeaseID = 0
+		}
+	}
 	var err error
 	if s.client != nil {
 		err = s.client.Close()
@@ -722,6 +894,8 @@ func (s *Store) WatchPrefix(ctx context.Context, prefix string) clientv3.WatchCh
 	return s.client.Watch(ctx, prefix, clientv3.WithPrefix())
 }
 
+// PutNode stores the record under a lease that each call renews, so a node that stops
+// calling it drops out of ListNodes.
 func (s *Store) PutNode(ctx context.Context, rec model.NodeRecord) error {
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = time.Now().UTC()
@@ -730,7 +904,21 @@ func (s *Store) PutNode(ctx context.Context, rec model.NodeRecord) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.client.Put(ctx, prefixNodes+rec.Name, string(raw))
+	s.nodeLeaseMu.Lock()
+	defer s.nodeLeaseMu.Unlock()
+	renewed := false
+	if s.nodeLeaseID != 0 {
+		_, err := s.client.KeepAliveOnce(ctx, s.nodeLeaseID)
+		renewed = err == nil
+	}
+	if !renewed {
+		lease, err := s.client.Grant(ctx, s.nodeLeaseTTL)
+		if err != nil {
+			return err
+		}
+		s.nodeLeaseID = lease.ID
+	}
+	_, err = s.client.Put(ctx, prefixNodes+rec.Name, string(raw), clientv3.WithLease(s.nodeLeaseID))
 	return err
 }
 
