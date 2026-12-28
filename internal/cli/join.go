@@ -220,7 +220,7 @@ func checkClusterCA(cfg Config, keys *clusterKeys) error {
 	return nil
 }
 
-// checkWorkers inspects every worker before any is changed. existing maps the names of the
+// checkWorkers inspects every worker before Cela is installed on any. existing maps the names of the
 // cluster's nodes to their API URLs.
 func checkWorkers(
 	targets []string,

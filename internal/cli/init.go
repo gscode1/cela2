@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,8 @@ var sshBaseArgs = []string{
 
 // etcdDir exists only on control nodes; workers never run etcd.
 const etcdDir = "/var/lib/cela/etcd"
+
+const celaUnitPath = "/etc/systemd/system/cela.service"
 
 func (n initNode) apiURL() string {
 	return "https://" + formatURLHost(n.host) + ":8443"
@@ -140,11 +143,24 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		fmt.Printf("checked %s (name=%s arch=%s)\n", target, name, arch)
 	}
 
+	clusterParts := make([]string, 0, len(nodes))
+	endpoints := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if !singleNode {
+			clusterParts = append(clusterParts, fmt.Sprintf("%s=https://%s:2380", n.name, formatURLHost(n.host)))
+		}
+		endpoints = append(endpoints, n.apiURL())
+	}
+	initialCluster := strings.Join(clusterParts, ",")
+
 	hasExistingEtcd := false
 	if !*reset {
 		var err error
 		hasExistingEtcd, err = checkExistingEtcd(nodes, remotePathExists)
 		if err != nil {
+			return err
+		}
+		if err := checkExistingUnits(nodes, initialCluster, hasExistingEtcd, readRemoteFile); err != nil {
 			return err
 		}
 	}
@@ -180,18 +196,11 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		}
 	}
 
-	clusterParts := make([]string, 0, len(nodes))
-	endpoints := make([]string, 0, len(nodes))
 	for i := range nodes {
 		if err := nodes[i].issueCert(keys); err != nil {
 			return err
 		}
-		if !singleNode {
-			clusterParts = append(clusterParts, fmt.Sprintf("%s=https://%s:2380", nodes[i].name, formatURLHost(nodes[i].host)))
-		}
-		endpoints = append(endpoints, nodes[i].apiURL())
 	}
-	initialCluster := strings.Join(clusterParts, ",")
 
 	// Install binary, PKI, and systemd units on each node. Without --reset, running services are not touched yet.
 	for _, n := range nodes {
@@ -214,10 +223,19 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		}); err != nil {
 			return fmt.Errorf("start cela.service: %w", err)
 		}
-		if err := rollingRestart(nodes, keys.caCertPEM, !*controlOnly); err != nil {
+		if singleNode {
+			err = rollingRestart(nodes, keys.caCertPEM, !*controlOnly)
+		} else {
+			err = restartControlNodes(nodes, func(nodes []initNode, timeout time.Duration) error {
+				return waitClusterHealth(nodes, keys.caCertPEM, timeout)
+			}, func(n initNode) error {
+				return restartNode(n, keys.caCertPEM, !*controlOnly)
+			})
+		}
+		if err != nil {
 			return err
 		}
-	} else if err := startAll(nodes, endpoints, keys.caCertPEM, !*controlOnly); err != nil {
+	} else if err := startAll(nodes, keys.caCertPEM, !*controlOnly); err != nil {
 		return err
 	}
 
@@ -280,6 +298,53 @@ func checkExistingEtcd(nodes []initNode, exists func(n initNode, path string) (b
 			strings.Join(with, ", "), strings.Join(without, ", "))
 	}
 	return len(with) > 0, nil
+}
+
+// checkExistingUnits refuses to turn a worker into a control node, and to change the members
+// of a cluster that has etcd data. Nodes without data may have a unit from an interrupted init.
+func checkExistingUnits(nodes []initNode, initialCluster string, hasEtcd bool, read func(n initNode, path string) (data string, found bool, err error)) error {
+	for _, n := range nodes {
+		unit, found, err := read(n, celaUnitPath)
+		if err != nil {
+			return fmt.Errorf("read %s on %s: %w", celaUnitPath, n.target, err)
+		}
+		if !found {
+			continue
+		}
+		if strings.Contains(unit, "--etcd-endpoints") {
+			return fmt.Errorf("%s is already configured as a worker node (use 'cela join' to upgrade workers, or pass --reset to repurpose it as a control node)", n.target)
+		}
+		if !hasEtcd {
+			continue
+		}
+		if existing := unitInitialCluster(unit); !sameMembers(existing, initialCluster) {
+			return fmt.Errorf("%s belongs to a different cluster (%s) than requested (%s); pass all existing control nodes to upgrade, or pass --reset to rebuild",
+				n.target, describeCluster(existing), describeCluster(initialCluster))
+		}
+	}
+	return nil
+}
+
+// unitInitialCluster returns the --initial-cluster value of a cela.service unit, empty for a
+// single-node cluster.
+func unitInitialCluster(unit string) string {
+	fields := strings.Fields(unit)
+	if i := slices.Index(fields, "--initial-cluster"); i >= 0 && i+1 < len(fields) {
+		return fields[i+1]
+	}
+	return ""
+}
+
+// sameMembers compares two --initial-cluster values, ignoring the order of their members.
+func sameMembers(a, b string) bool {
+	return slices.Equal(slices.Sorted(strings.SplitSeq(a, ",")), slices.Sorted(strings.SplitSeq(b, ",")))
+}
+
+func describeCluster(initialCluster string) string {
+	if initialCluster == "" {
+		return "single node"
+	}
+	return initialCluster
 }
 
 func (n *initNode) issueCert(keys *clusterKeys) error {
@@ -616,7 +681,7 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 `
-	if err := sshWriteFile(n.target, "/etc/systemd/system/cela.service", []byte(celaUnit), "0644", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, celaUnitPath, []byte(celaUnit), "0644", n.useSudo); err != nil {
 		return err
 	}
 	units := "cela.service"
@@ -651,47 +716,96 @@ func restartCelaCommand(sandbox, useSudo bool) string {
 	return sudo + "systemctl disable --now cela-sandbox.service 2>/dev/null || true; " + restart
 }
 
+// startSandboxCommand also checks that the service keeps running, because systemctl start
+// succeeds even if the process exits right away. A crashed service stays down for RestartSec=2,
+// so checking every second cannot miss a crash.
+func startSandboxCommand(useSudo bool) string {
+	const script = `systemctl start cela-sandbox.service || exit 1
+for i in 1 2 3; do
+  sleep 1
+  systemctl is-active --quiet cela-sandbox.service || { echo "the service did not stay active (see journalctl -u cela-sandbox.service there)" >&2; exit 1; }
+done`
+	return sudoPrefix(useSudo) + "sh -c " + shellQuote(script)
+}
+
+func startSandbox(n initNode) error {
+	if err := sshRun(n.target, startSandboxCommand(n.useSudo), nil); err != nil {
+		return fmt.Errorf("start cela-sandbox.service on %s: %w", n.target, err)
+	}
+	return nil
+}
+
 // startAll starts new nodes together, because etcd needs a quorum before any of them is healthy.
-func startAll(nodes []initNode, endpoints []string, caCertPEM []byte, sandbox bool) error {
-	// restart rather than start: a former worker may still run cela.service with its old flags.
+func startAll(nodes []initNode, caCertPEM []byte, sandbox bool) error {
+	// restart rather than start: an interrupted init may have left cela.service running with old flags.
 	if err := runParallelNodes(nodes, func(n initNode) error { return restartCela(n, sandbox) }); err != nil {
 		return fmt.Errorf("start cela.service: %w", err)
 	}
 	// /healthz answers only once the node is connected to a working etcd.
-	if err := waitClusterHealth(endpoints, caCertPEM, 60*time.Second); err != nil {
+	if err := waitClusterHealth(nodes, caCertPEM, 60*time.Second); err != nil {
 		return err
+	}
+	for _, n := range nodes {
+		fmt.Printf("healthy %s\n", n.apiURL())
 	}
 	if !sandbox {
 		return nil
 	}
-	if err := runParallelNodes(nodes, func(n initNode) error {
-		return systemctl(n, "start cela-sandbox.service")
-	}); err != nil {
-		return fmt.Errorf("start cela-sandbox.service: %w", err)
-	}
-	return nil
+	return runParallelNodes(nodes, startSandbox)
 }
 
 // rollingRestart restarts one node at a time and stops at the first one that does not become
 // healthy, so that a bad upgrade never takes down more than one node.
 func rollingRestart(nodes []initNode, caCertPEM []byte, sandbox bool) error {
 	for _, n := range nodes {
-		if err := restartCela(n, sandbox); err != nil {
-			return fmt.Errorf("restart cela.service on %s: %w", n.target, err)
-		}
-		if err := waitClusterHealth([]string{n.apiURL()}, caCertPEM, 60*time.Second); err != nil {
-			return fmt.Errorf("%s after restart (see journalctl -u cela.service there): %w", n.target, err)
-		}
-		if sandbox {
-			if err := systemctl(n, "restart cela-sandbox.service"); err != nil {
-				return fmt.Errorf("restart cela-sandbox.service on %s: %w", n.target, err)
-			}
+		if err := restartNode(n, caCertPEM, sandbox); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func waitClusterHealth(endpoints []string, caCertPEM []byte, timeout time.Duration) error {
+// restartControlNodes is rollingRestart for nodes that form an etcd quorum. Nodes that are down
+// go first, and a healthy node is restarted only while all others are healthy.
+func restartControlNodes(nodes []initNode, waitHealthy func(nodes []initNode, timeout time.Duration) error, restart func(initNode) error) error {
+	remaining := slices.Clone(nodes)
+	for len(remaining) > 0 {
+		// Checked again for each restart, because one restart can bring back the quorum for other nodes.
+		next := slices.IndexFunc(remaining, func(n initNode) bool {
+			return waitHealthy([]initNode{n}, 10*time.Second) != nil
+		})
+		if next < 0 {
+			next = 0
+			others := slices.DeleteFunc(slices.Clone(nodes), func(n initNode) bool { return n.target == remaining[0].target })
+			if err := waitHealthy(others, 15*time.Second); err != nil {
+				return fmt.Errorf("not restarting %s, because another control node is down and etcd could lose its quorum: %w", remaining[0].target, err)
+			}
+		}
+		if err := restart(remaining[next]); err != nil {
+			return err
+		}
+		remaining = slices.Delete(remaining, next, next+1)
+	}
+	return nil
+}
+
+func restartNode(n initNode, caCertPEM []byte, sandbox bool) error {
+	if err := restartCela(n, sandbox); err != nil {
+		return fmt.Errorf("restart cela.service on %s: %w", n.target, err)
+	}
+	if err := waitClusterHealth([]initNode{n}, caCertPEM, 60*time.Second); err != nil {
+		return fmt.Errorf("%s after restart (see journalctl -u cela.service there): %w", n.target, err)
+	}
+	fmt.Printf("healthy %s\n", n.apiURL())
+	if sandbox {
+		// start rather than restart: through Requires=, restarting cela.service already
+		// restarted a running cela-sandbox.service.
+		return startSandbox(n)
+	}
+	return nil
+}
+
+func waitClusterHealth(nodes []initNode, caCertPEM []byte, timeout time.Duration) error {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caCertPEM)
 	hc := &http.Client{
@@ -702,9 +816,9 @@ func waitClusterHealth(endpoints []string, caCertPEM []byte, timeout time.Durati
 		},
 	}
 	deadline := time.Now().Add(timeout)
-	pending := make(map[string]bool, len(endpoints))
-	for _, ep := range endpoints {
-		pending[ep] = true
+	pending := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		pending[n.apiURL()] = true
 	}
 	var lastErr error
 	for len(pending) > 0 && time.Now().Before(deadline) {
@@ -717,7 +831,6 @@ func waitClusterHealth(endpoints []string, caCertPEM []byte, timeout time.Durati
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				delete(pending, ep)
-				fmt.Printf("healthy %s\n", ep)
 			} else {
 				lastErr = fmt.Errorf("%s: HTTP %d", ep, resp.StatusCode)
 			}

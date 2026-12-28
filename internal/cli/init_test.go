@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestArchFromUname(t *testing.T) {
@@ -433,6 +434,177 @@ func TestCheckExistingEtcd(t *testing.T) {
 		return false, errors.New("ssh failed")
 	}); err == nil || !strings.Contains(err.Error(), "ssh failed") {
 		t.Errorf("failed check: err = %v", err)
+	}
+}
+
+func TestCheckExistingUnits(t *testing.T) {
+	const (
+		m1 = "cela-1=https://10.0.0.1:2380"
+		m2 = "cela-2=https://10.0.0.2:2380"
+		m3 = "cela-3=https://10.0.0.3:2380"
+	)
+	n := initNode{name: "cela-1", host: "10.0.0.1"}
+	control := func(initialCluster string) string {
+		return "[Service]\nExecStart=" + controlExecStart(n, initialCluster, false) + "\nOOMScoreAdjust=-500\n"
+	}
+	worker := "[Service]\nExecStart=" + workerExecStart(n, []string{"https://10.0.0.9:2379"}) + "\nOOMScoreAdjust=-500\n"
+	single, three := control(""), control(m1+","+m2+","+m3)
+
+	for _, tt := range []struct {
+		name   string
+		units  []string // per node, empty for a missing file
+		target string
+		noEtcd bool
+		err    []string
+	}{
+		{name: "missing unit", units: []string{""}},
+		{name: "missing unit without etcd", units: []string{""}, noEtcd: true},
+		{name: "worker", units: []string{worker}, noEtcd: true, err: []string{"n1 is already configured as a worker node", "cela join", "--reset"}},
+		{name: "worker as third node", units: []string{"", "", worker}, target: m1 + "," + m2 + "," + m3, noEtcd: true, err: []string{"n3 is already configured as a worker node"}},
+		{name: "1 node", units: []string{single}},
+		{name: "3 nodes", units: []string{three, three, three}, target: m1 + "," + m2 + "," + m3},
+		{name: "3 nodes in another order", units: []string{three, three, three}, target: m3 + "," + m1 + "," + m2},
+		{name: "one unit missing", units: []string{three, "", three}, target: m1 + "," + m2 + "," + m3},
+		{name: "3 to 1", units: []string{three}, err: []string{"n1 belongs to a different cluster (" + m1 + "," + m2 + "," + m3 + ") than requested (single node)", "--reset"}},
+		{name: "separate single nodes to 3", units: []string{single, single, single}, target: m1 + "," + m2 + "," + m3, err: []string{"n1 belongs to a different cluster (single node)"}},
+		{name: "other address", units: []string{three, three, three}, target: m1 + "," + m2 + ",cela-3=https://10.0.0.4:2380", err: []string{"n1 belongs to a different cluster"}},
+		{name: "other name", units: []string{three, three, three}, target: m1 + "," + m2 + ",cela-4=https://10.0.0.3:2380", err: []string{"n1 belongs to a different cluster"}},
+		{name: "one node of another cluster", units: []string{three, three, control(m3)}, target: m1 + "," + m2 + "," + m3, err: []string{"n3 belongs to a different cluster"}},
+		{name: "interrupted init with other hosts", units: []string{three}, noEtcd: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes := []initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}[:len(tt.units)]
+			units := make(map[string]string)
+			for i, unit := range tt.units {
+				units[nodes[i].target] = unit
+			}
+			err := checkExistingUnits(nodes, tt.target, !tt.noEtcd, func(n initNode, path string) (string, bool, error) {
+				if path != "/etc/systemd/system/cela.service" {
+					t.Errorf("read %s", path)
+				}
+				return units[n.target], units[n.target] != "", nil
+			})
+			if len(tt.err) == 0 && err != nil {
+				t.Errorf("err = %v", err)
+			}
+			for _, want := range tt.err {
+				wantErr(t, err, want)
+			}
+		})
+	}
+	wantErr(t, checkExistingUnits([]initNode{{target: "n1"}}, "", true, func(initNode, string) (string, bool, error) {
+		return "", false, errors.New("ssh failed")
+	}), "ssh failed")
+}
+
+func TestRestartControlNodes(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		down   string // nodes that are down until restarted
+		broken string // nodes that fail to restart
+		dies   string // node that goes down once n1 was restarted
+		quorum bool   // n1's restart brings all others up
+		want   string // restart order
+		err    string
+	}{
+		{name: "all healthy", want: "n1 n2 n3"},
+		{name: "down node first", down: "n3", want: "n3 n1 n2"},
+		{name: "two down", down: "n2 n3", want: "n2 n3 n1"},
+		{name: "all down", down: "n1 n2 n3", want: "n1 n2 n3"},
+		{name: "first restart brings back the quorum", down: "n1 n2 n3", quorum: true, want: "n1 n2 n3"},
+		{name: "down node stays down", down: "n2", broken: "n2", want: "n2", err: "restart n2 failed"},
+		{name: "bad upgrade", broken: "n1", want: "n1", err: "restart n1 failed"},
+		{name: "restarted node dies later", dies: "n1", want: "n1", err: "not restarting n2"},
+		{name: "waiting node dies later", dies: "n3", want: "n1 n3 n2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes := []initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}
+			down := make(map[string]bool)
+			for _, n := range strings.Fields(tt.down) {
+				down[n] = true
+			}
+			var order []string
+			err := restartControlNodes(nodes, func(nodes []initNode, _ time.Duration) error {
+				for _, n := range nodes {
+					if down[n.target] {
+						return fmt.Errorf("%s is down", n.target)
+					}
+				}
+				return nil
+			}, func(n initNode) error {
+				if !down[n.target] && len(down) > 0 {
+					t.Errorf("restarted healthy %s while %v down", n.target, down)
+				}
+				order = append(order, n.target)
+				if strings.Contains(tt.broken, n.target) {
+					return fmt.Errorf("restart %s failed", n.target)
+				}
+				delete(down, n.target)
+				if n.target == "n1" {
+					if tt.quorum {
+						clear(down)
+					}
+					if tt.dies != "" {
+						down[tt.dies] = true
+					}
+				}
+				return nil
+			})
+			if got := strings.Join(order, " "); got != tt.want {
+				t.Errorf("order = %q, want %q", got, tt.want)
+			}
+			if tt.err != "" {
+				wantErr(t, err, tt.err)
+			} else if err != nil {
+				t.Error(err)
+			}
+			if nodes[0].target != "n1" || nodes[1].target != "n2" || nodes[2].target != "n3" {
+				t.Errorf("caller's nodes changed: %v", nodes)
+			}
+		})
+	}
+}
+
+func TestStartSandboxCommand(t *testing.T) {
+	if got := startSandboxCommand(true); !strings.HasPrefix(got, "sudo -n sh -c ") {
+		t.Errorf("sudo command = %q", got)
+	}
+	for _, tt := range []struct {
+		name, systemctl string
+		calls           int
+		err             string
+	}{
+		{"stays active", "exit 0", 4, ""},
+		{"start fails", "echo no such unit >&2; exit 5", 1, "no such unit"},
+		// Active at the first check, then waiting for its next restart.
+		{"crash loop", `[ $(wc -l < "$CELA_TEST_LOG") -lt 3 ]`, 3, "did not stay active"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "log")
+			for name, script := range map[string]string{
+				"systemctl": "#!/bin/sh\necho \"$*\" >> \"$CELA_TEST_LOG\"\n" + tt.systemctl + "\n",
+				"sleep":     "#!/bin/sh\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("sh", "-c", startSandboxCommand(false))
+			cmd.Env = append(os.Environ(), "CELA_TEST_LOG="+logPath, "PATH="+dir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != (tt.err != "") || !strings.Contains(string(out), tt.err) {
+				t.Errorf("run = %q, %v; want error %q", out, err, tt.err)
+			}
+			log, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "start cela-sandbox.service\n" + strings.Repeat("is-active --quiet cela-sandbox.service\n", tt.calls-1)
+			if string(log) != want {
+				t.Errorf("systemctl calls = %q, want %q", log, want)
+			}
+		})
 	}
 }
 

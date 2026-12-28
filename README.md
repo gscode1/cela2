@@ -85,8 +85,8 @@ cela demo
 - `cela init` downloads the node binary from the release. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64` for a local build. `--binary` is required until releases are published.
 - It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs both units, starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`).
 - The etcd ports `:2379` and `:2380` listen on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps them on loopback. Clients and peers need a certificate from the cluster CA.
-- Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's.
-- Re-running it is also how you upgrade. It writes all files first, then restarts one node at a time and waits for each to become healthy. Sandboxes on a restarting node restart from their last save.
+- Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's. It also refuses a worker node, and a host list that differs from the cluster's existing control nodes.
+- Re-running it is also how you upgrade. It writes all files first, then restarts one node at a time and waits for each to become healthy. With 3 nodes, it restarts nodes that are down first, and a healthy one only while the other two are healthy. Sandboxes on a restarting node restart from their last save.
 - Each node renews its own certificate on startup when it has 30 days or less left, so restart `cela.service` at least once in that window.
 - `secret set` and `s3 set` prompt without echoing so credentials stay out of shell history.
 - `cela secret list` shows each secret's name, host, header, and update time, never its value. `cela secret delete <name>` is refused with `409` while an active grant references the secret.
@@ -108,7 +108,7 @@ cela nodes                                  # name, role, API URL, last heartbea
 ```
 
 - `--from` names any control node. `cela join` copies the cluster keys from it over SSH and stops if its CA differs from the one in your config.
-- It checks every worker before changing any. It refuses a control node (one with `/var/lib/cela/etcd`), a different CPU architecture, and a hostname already used by another node.
+- It checks every worker before changing any Cela files or services; only `bwrap` may be installed during these checks. It refuses a control node (one with `/var/lib/cela/etcd`), a different CPU architecture, and a hostname already used by another node. Offline nodes drop out of this check after 60 seconds, so do not reuse the hostname of a node that is only temporarily offline.
 - With `--control-only`, control nodes need no `/dev/kvm` or `bwrap`. Pass the flag again whenever you re-run `cela init`; without it, they become normal nodes.
 - **Upgrade:** upgrade the control nodes first by re-running `cela init` with the same hosts and without `--reset`, then re-run `cela join` with the same workers. Both restart one node at a time.
 - After `cela init --reset`, run `cela s3 set` and `cela join` again, because the old workers have the old keys.
