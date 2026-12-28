@@ -51,6 +51,7 @@ type BoxLiteRuntime struct {
 	kernelPath string
 	mu         sync.Mutex
 	boxes      map[string]*managedBox
+	starting   map[string]chan struct{} // closed once Start has registered or discarded its box
 }
 
 func NewBoxLite(cfg BoxLiteConfig) (*BoxLiteRuntime, error) {
@@ -73,6 +74,7 @@ func NewBoxLite(cfg BoxLiteConfig) (*BoxLiteRuntime, error) {
 		rt:         rt,
 		kernelPath: cfg.KernelPath,
 		boxes:      make(map[string]*managedBox),
+		starting:   make(map[string]chan struct{}),
 	}, nil
 }
 
@@ -102,8 +104,29 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 		memMiB = DefaultSandboxMemoryMiB
 	}
 
+	startDone := make(chan struct{})
+	for registered := false; !registered; {
+		if err := r.waitStarting(ctx, req.Name); err != nil {
+			return "", err
+		}
+		r.mu.Lock()
+		// Another Start may have registered since the wait.
+		if _, busy := r.starting[req.Name]; !busy {
+			r.starting[req.Name] = startDone
+			registered = true
+		}
+		r.mu.Unlock()
+	}
+	defer func() {
+		r.mu.Lock()
+		delete(r.starting, req.Name)
+		r.mu.Unlock()
+		close(startDone)
+	}()
+
 	// Remove any previous instance with the same name so starts are clean.
-	_ = r.Stop(ctx, req.Name)
+	// Not Stop, which would wait for this very start.
+	_ = r.stopTracked(ctx, req.Name)
 	_ = r.rt.ForceRemove(ctx, req.Name)
 
 	network := boxlite.NetworkSpec{
@@ -154,7 +177,7 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 		return "", fmt.Errorf("boxlite Create: %w", err)
 	}
 	if err := box.Start(ctx); err != nil {
-		r.discard(box)
+		r.discard(req.Name, box)
 		return "", fmt.Errorf("boxlite Start: %w", err)
 	}
 
@@ -163,7 +186,7 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 	}
 	perBoxLimit := int64(memMiB+hostCgroupOverheadMiB) * 1024 * 1024
 	if err := applyBoxCgroupMemoryMax(box.ID(), perBoxLimit); err != nil {
-		r.discard(box)
+		r.discard(req.Name, box)
 		return "", fmt.Errorf("apply cgroup memory.max: %w", err)
 	}
 
@@ -177,11 +200,9 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 		done:    make(chan struct{}),
 	}
 	r.mu.Lock()
-	// Checked under the lock: a caller that cancels and then stops finds either no box
-	// here or one that Stop can see, never one registered after Stop returned.
 	if err := ctx.Err(); err != nil {
 		r.mu.Unlock()
-		r.discard(box)
+		r.discard(req.Name, box)
 		return "", err
 	}
 	r.boxes[req.Name] = mb
@@ -191,13 +212,50 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 	return mb.id, nil
 }
 
+// waitStarting waits until no Start of name is in flight.
+func (r *BoxLiteRuntime) waitStarting(ctx context.Context, name string) error {
+	for {
+		r.mu.Lock()
+		ch, ok := r.starting[name]
+		r.mu.Unlock()
+		if !ok {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // discard removes a box that was never registered. It ignores the caller's context,
-// which may be the reason for the cleanup.
-func (r *BoxLiteRuntime) discard(box *boxlite.Box) {
+// which may be the reason for the cleanup. If the removal fails the VM may still run,
+// so the box is registered after all, for Stop to retry.
+func (r *BoxLiteRuntime) discard(name string, box *boxlite.Box) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = r.rt.ForceRemove(ctx, box.ID())
-	_ = box.Close()
+	if isRemoved(r.rt.ForceRemove(ctx, box.ID())) {
+		_ = box.Close()
+		return
+	}
+	mb := &managedBox{
+		name:    name,
+		box:     box,
+		id:      box.ID(),
+		logs:    newLogBuffer(maxLogBytes),
+		running: true,
+		done:    make(chan struct{}),
+	}
+	close(mb.done) // attachMain does not run for this box
+	r.mu.Lock()
+	r.boxes[name] = mb
+	r.mu.Unlock()
+}
+
+// isRemoved reports whether a ForceRemove that returned err left no box behind.
+func isRemoved(err error) bool {
+	return err == nil || boxlite.IsNotFound(err) || strings.Contains(strings.ToLower(err.Error()), "not found")
 }
 
 // attachMain streams the main execution's output into mb.logs and records its exit.
@@ -284,7 +342,16 @@ func (mb *managedBox) markExited(code *int) {
 	mb.logs.closeSubscribers()
 }
 
+// Stop removes the box of name. It first waits for a Start in flight, whose box is not
+// tracked yet: returning early would report a box as gone that may still run.
 func (r *BoxLiteRuntime) Stop(ctx context.Context, name string) error {
+	if err := r.waitStarting(ctx, name); err != nil {
+		return err
+	}
+	return r.stopTracked(ctx, name)
+}
+
+func (r *BoxLiteRuntime) stopTracked(ctx context.Context, name string) error {
 	r.mu.Lock()
 	mb, ok := r.boxes[name]
 	r.mu.Unlock()
@@ -292,8 +359,7 @@ func (r *BoxLiteRuntime) Stop(ctx context.Context, name string) error {
 		return nil
 	}
 	// Keep the handle tracked until ForceRemove succeeds so failed stops can be retried.
-	err := r.rt.ForceRemove(ctx, mb.id)
-	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
+	if err := r.rt.ForceRemove(ctx, mb.id); !isRemoved(err) {
 		return err
 	}
 	r.mu.Lock()

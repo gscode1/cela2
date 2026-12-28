@@ -77,8 +77,8 @@ func (s *Server) runReconcile(ctx context.Context) {
 	defer t.Stop()
 
 	for {
-		// Only the startup purge must succeed first. Later ones must not block failover
-		// when a single box cannot be removed.
+		// Only the startup purge must succeed first. While a later one is due,
+		// reconcileOnce claims nothing but still looks after the sandboxes owned here.
 		if s.purgeOrphans(ctx) {
 			ready = true
 		}
@@ -206,6 +206,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 		}
 		if s.dropLostLogBoxes(stByName) {
 			s.purged = false
+			s.wakeReconcile()
 		}
 		for _, o := range ownedBefore {
 			if o.starting || o.finishing || s.isFencingOrGone(o.name, o.claim.Revision) {
@@ -221,6 +222,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			case !ok:
 				s.crashAndRelease(ctx, o, "box_missing")
 				s.purged = false
+				s.wakeReconcile()
 			case !st.Exited:
 				// The update after start may have failed.
 				if sb.BoxID != o.boxID || sb.Status != model.StatusRunning {
@@ -257,6 +259,11 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 				_ = os.RemoveAll(s.stateDir(e.Name()))
 			}
 		}
+	}
+
+	// Boxes left by an earlier sandboxd run may still use RAM that is not reserved here.
+	if !s.purged {
+		return
 	}
 
 	// Claim and start unclaimed desired-running sandboxes.
@@ -459,6 +466,7 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 		rcancel()
 		return
 	}
+	_, _ = s.markStarting(ctx, name, claim, sb.Generation)
 
 	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	_ = s.reloadPolicy(pCtx)
@@ -565,6 +573,18 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 		Type:    model.EventSandboxStarted,
 		Sandbox: sb.Name,
 		Detail:  fmt.Sprintf("box_id=%s rev=%d", boxID, claim.Revision),
+	})
+}
+
+// markStarting replaces the status of the previous box, which is gone by now.
+func (s *Server) markStarting(ctx context.Context, name string, claim model.Claim, generation int64) (bool, error) {
+	uctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return s.store.UpdateSandboxStatusIfClaimed(uctx, name, claim.Revision, generation, func(sb *model.Sandbox) {
+		sb.Node = s.cfg.Name
+		sb.BoxID = ""
+		sb.Status = model.StatusPending
+		sb.Error = ""
 	})
 }
 

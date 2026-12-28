@@ -64,6 +64,9 @@ const (
 	maxWatchBackoff      = 5 * time.Second
 )
 
+// nodeStaleTimeout is three missed heartbeats.
+const nodeStaleTimeout = 30 * time.Second
+
 const inboundTokenPrefix = "cela_sb_"
 
 // inboundTokenEntry is one sandbox's scoped token. ctx is canceled when the token
@@ -742,7 +745,8 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 	// Grant-only updates on an already running sandbox return immediately without restarting.
 	specChanged := prevErr == nil && prev.Generation != sb.Generation
 	if !specChanged && sb.Status == model.StatusRunning && sb.BoxID != "" {
-		if _, err := s.store.GetClaim(r.Context(), sb.Name); err == nil {
+		// A claim by another node means that sb still describes the previous box.
+		if c, err := s.store.GetClaim(r.Context(), sb.Name); err == nil && c.Node == sb.Node {
 			writeJSON(w, http.StatusOK, sb)
 			return
 		}
@@ -775,7 +779,9 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 		sb = cur
 	}
 	if sb.DesiredState == model.DesiredRunning {
-		if _, err := s.store.GetClaim(r.Context(), sb.Name); errors.Is(err, model.ErrNotFound) {
+		c, err := s.store.GetClaim(r.Context(), sb.Name)
+		switch {
+		case errors.Is(err, model.ErrNotFound):
 			// The record may still describe a box that is gone.
 			sb.Status = model.StatusPending
 			sb.Node = ""
@@ -783,6 +789,14 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 			if sb.Error == "" {
 				sb.Error = s.lookupPendingReason(r.Context(), sb)
 			}
+		case err == nil && sb.Status == model.StatusRunning && sb.BoxID == oldBoxID:
+			// Claimed by a node that has not started the replacement box yet.
+			sb.Status = model.StatusPending
+			sb.Node = c.Node
+			sb.BoxID = ""
+		case err == nil && sb.Status != model.StatusRunning:
+			sb.Node = c.Node
+			sb.BoxID = ""
 		}
 	}
 	writeJSON(w, http.StatusOK, sb)
@@ -796,7 +810,7 @@ func (s *Server) lookupPendingReason(ctx context.Context, sb model.Sandbox) stri
 	if nodesErr != nil || claimsErr != nil || sandboxesErr != nil {
 		return ""
 	}
-	return pendingMemoryReason(sb, nodes, claims, sandboxes)
+	return pendingMemoryReason(sb, nodes, claims, sandboxes, time.Now())
 }
 
 // overlayNodeUsage fills in what the claimed sandboxes of each node reserve.
@@ -822,11 +836,16 @@ func overlayNodeUsage(nodes []model.NodeRecord, claims []model.Claim, sandboxes 
 }
 
 // pendingMemoryReason explains why no node has room for sb. It returns "" when memory is
-// not the reason, or when an older node does not publish its budget.
-func pendingMemoryReason(sb model.Sandbox, nodes []model.NodeRecord, claims []model.Claim, sandboxes []model.Sandbox) string {
+// not the reason, or when it cannot tell: an older node does not publish its budget, or no
+// node has a recent heartbeat (a node without an advertise URL never registers).
+func pendingMemoryReason(sb model.Sandbox, nodes []model.NodeRecord, claims []model.Claim, sandboxes []model.Sandbox, now time.Time) string {
 	need := runtime.SandboxMemoryChargeMiB(sb.MemoryMiB)
-	maxBudget, bestFree, bestNode := 0, 0, ""
+	liveNodes, maxBudget, bestFree, bestNode := 0, 0, 0, ""
 	for _, n := range overlayNodeUsage(nodes, claims, sandboxes) {
+		if !n.UpdatedAt.IsZero() && now.Sub(n.UpdatedAt) > nodeStaleTimeout {
+			continue
+		}
+		liveNodes++
 		if n.Role == "control-only" {
 			continue
 		}
@@ -840,6 +859,8 @@ func pendingMemoryReason(sb model.Sandbox, nodes []model.NodeRecord, claims []mo
 		}
 	}
 	switch {
+	case liveNodes == 0:
+		return ""
 	case bestNode == "":
 		return "waiting for a worker node"
 	case need > maxBudget:
@@ -873,12 +894,19 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 	for i := range list {
 		sb := &list[i]
 		if c, ok := claimByName[sb.Name]; ok {
+			if sb.Node != c.Node {
+				// Claimed by a node that has not started its box yet.
+				sb.Status = model.StatusPending
+				sb.BoxID = ""
+			}
 			sb.Node = c.Node
-		} else if sb.DesiredState == model.DesiredRunning {
+		} else if claimsErr == nil && sb.DesiredState == model.DesiredRunning {
 			sb.Status = model.StatusPending
-			if sb.Error == "" && claimsErr == nil {
+			sb.Node = ""
+			sb.BoxID = ""
+			if sb.Error == "" {
 				if nodes, err := listNodes(); err == nil {
-					sb.Error = pendingMemoryReason(*sb, nodes, claims, list)
+					sb.Error = pendingMemoryReason(*sb, nodes, claims, list, time.Now())
 				}
 			}
 		}

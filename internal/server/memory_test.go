@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gscode1/cela2/internal/clock"
 	"github.com/gscode1/cela2/internal/model"
 	"github.com/gscode1/cela2/internal/runtime"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -30,6 +31,7 @@ func newMemoryServer(t *testing.T, budgetMiB int) *testServerHarness {
 	h.srv.applyWait = 300 * time.Millisecond
 	h.srv.cfg.AdvertiseURL = "https://127.0.0.1:1"
 	h.srv.publishNode(context.Background())
+	h.srv.purged = true // as after the startup purge
 	return h
 }
 
@@ -371,6 +373,70 @@ func TestMemoryRaisedDuringClaim(t *testing.T) {
 	}
 }
 
+func TestMemoryRaisedChargeKeptAfterDelete(t *testing.T) {
+	t.Parallel()
+	h := newMemoryServer(t, 1200)
+	s := h.srv
+	image := localImage(t)
+	applyMemory(t, s, "web", image, 512)
+	if !s.tryMarkClaiming("web", defaultCharge) || !s.updateClaimingCharge("web", defaultCharge) {
+		t.Fatal("not admitted")
+	}
+	sb := applyMemory(t, s, "web", image, 800)
+	if !s.trySetOwnedStarting("web", model.Claim{}, clock.BootNow(), sb.Generation, 0, 864, context.Background(), func() {}) {
+		t.Fatal("raised memory does not fit")
+	}
+	callAPI(t, s, http.MethodDelete, "/v1/sandboxes/web", "", nil)
+	if s.isLocallyOwned("web") || s.isPendingStop("web") {
+		t.Fatal("want only the claim in progress")
+	}
+	// The start has not returned yet, so its box may still exist.
+	wantReserved(t, s, 864)
+	s.unmarkClaiming("web")
+	wantReserved(t, s, 0)
+}
+
+func TestNoClaimsWhilePurgeIsDue(t *testing.T) {
+	t.Parallel()
+	h := newMemoryServer(t, 1200)
+	s := h.srv
+	ctx := context.Background()
+	runDefault(t, h, "old")
+	h.fake.mu.Lock()
+	delete(h.fake.boxes, "old")
+	h.fake.mu.Unlock()
+	image := localImage(t)
+	applyMemory(t, s, "next", image, 512)
+	s.mu.Lock()
+	s.imageState[image] = "ready"
+	s.mu.Unlock()
+
+	s.reconcileOnce(ctx)
+	if s.isLocallyOwned("old") || s.purged {
+		t.Fatal("missing box not noticed")
+	}
+	select {
+	case <-s.reconcileCh:
+	default:
+		t.Error("the purge waits for the next tick")
+	}
+	failed, cancel := context.WithCancel(ctx)
+	cancel()
+	if s.purgeOrphans(failed) {
+		t.Fatal("purge did not fail")
+	}
+	s.reconcileOnce(ctx)
+	if s.isOwnedOrClaiming("next") {
+		t.Fatal("claimed a sandbox while an old VM may still run")
+	}
+
+	if !s.purgeOrphans(ctx) {
+		t.Fatal("purge failed")
+	}
+	s.reconcileOnce(ctx)
+	waitFor(t, "next", func() bool { return getSandbox(t, s, "next").Status == model.StatusRunning })
+}
+
 func TestMemoryPrePull(t *testing.T) {
 	t.Parallel()
 	h := newMemoryServer(t, 600)
@@ -445,6 +511,11 @@ func TestPendingMemoryReason(t *testing.T) {
 	node := func(name string, budget int) model.NodeRecord {
 		return model.NodeRecord{Name: name, Role: "worker", MemBudgetMiB: budget}
 	}
+	now := time.Now()
+	seen := func(n model.NodeRecord, ago time.Duration) model.NodeRecord {
+		n.UpdatedAt = now.Add(-ago)
+		return n
+	}
 	controlOnly := model.NodeRecord{Name: "a-ctl", Role: "control-only"}
 	sandboxes := []model.Sandbox{{Name: "x", MemoryMiB: 1000}, {Name: "y", MemoryMiB: 1000}} // 1064 MiB each
 	on := func(sandbox, node string) model.Claim { return model.Claim{Sandbox: sandbox, Node: node} }
@@ -459,7 +530,14 @@ func TestPendingMemoryReason(t *testing.T) {
 		{"fits", 512, []model.NodeRecord{controlOnly, node("n1", 576)}, nil, ""},
 		{"fits on another node", 512, []model.NodeRecord{node("n1", 1100), node("n2", 1100)}, []model.Claim{on("x", "n1")}, ""},
 		{"older node", 9000, []model.NodeRecord{node("n1", 1000), node("n2", 0)}, nil, ""},
-		{"no nodes", 512, nil, nil, "waiting for a worker node"},
+		{"no nodes", 512, nil, nil, ""},
+		{"only stale nodes", 512, []model.NodeRecord{seen(node("n1", 100), time.Minute), seen(controlOnly, time.Minute)}, nil, ""},
+		{"live control-only node", 512, []model.NodeRecord{seen(node("n1", 4000), time.Minute), seen(controlOnly, 10*time.Second)}, nil,
+			"waiting for a worker node"},
+		{"stale node with room", 512, []model.NodeRecord{seen(node("dead", 4000), 31*time.Second), seen(node("n1", 1100), 30*time.Second)},
+			[]model.Claim{on("x", "n1")}, "waiting for memory: needs 576 MiB; the most free is 36 MiB on n1"},
+		{"stale older node", 9000, []model.NodeRecord{seen(node("dead", 0), time.Minute), seen(node("n1", 1000), 0)}, nil,
+			"needs 9064 MiB of memory; the largest node offers 1000 MiB"},
 		{"control-only cluster", 512, []model.NodeRecord{controlOnly}, nil, "waiting for a worker node"},
 		{"larger than every node", 4096, []model.NodeRecord{node("n1", 1000), node("n2", 3000)}, nil,
 			"needs 4160 MiB of memory; the largest node offers 3000 MiB"},
@@ -471,7 +549,7 @@ func TestPendingMemoryReason(t *testing.T) {
 			"waiting for memory: needs 576 MiB; the most free is 0 MiB on n1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := pendingMemoryReason(model.Sandbox{Name: "new", MemoryMiB: tc.memory}, tc.nodes, tc.claims, sandboxes); got != tc.want {
+			if got := pendingMemoryReason(model.Sandbox{Name: "new", MemoryMiB: tc.memory}, tc.nodes, tc.claims, sandboxes, now); got != tc.want {
 				t.Errorf("got %q, want %q", got, tc.want)
 			}
 		})
@@ -514,6 +592,69 @@ func TestApplyDoesNotReturnStaleBox(t *testing.T) {
 		if again := apply(name); again.BoxID != got.BoxID || again.Status != model.StatusRunning {
 			t.Errorf("%s: unchanged apply returned %s with box %q, want the same box", name, again.Status, again.BoxID)
 		}
+	}
+}
+
+// putStale stores a record that still describes a running box of an earlier claim.
+func putStale(t *testing.T, s *Server, name string) {
+	t.Helper()
+	sb := getSandbox(t, s, name)
+	sb.Status, sb.Node, sb.BoxID = model.StatusRunning, "node-1", "stale"
+	if err := s.store.PutSandbox(context.Background(), sb); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStatusWhileClaimedButStarting(t *testing.T) {
+	t.Parallel()
+	h := newMemoryServer(t, testMemBudgetMiB)
+	s := h.srv
+	image := localImage(t)
+	apply := func(memory string) model.Sandbox {
+		var sb model.Sandbox
+		callAPI(t, s, http.MethodPost, "/v1/sandboxes", `{"sandbox":"web","image":"`+image+`","memory":"`+memory+`"}`, &sb)
+		return sb
+	}
+	apply("512Mi")
+	putStale(t, s, "web")
+	if _, err := s.store.AcquireClaim(context.Background(), "web", "node-2", 25); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string, got model.Sandbox) {
+		t.Helper()
+		if got.Status != model.StatusPending || got.Node != "node-2" || got.BoxID != "" {
+			t.Errorf("%s: %s on %q with box %q, want pending on node-2 without a box", what, got.Status, got.Node, got.BoxID)
+		}
+	}
+	check("list", listByName(t, s)["web"])
+	check("unchanged apply", apply("512Mi"))
+	check("changed apply", apply("1Gi"))
+}
+
+func TestListClearsStaleBoxOfUnclaimedSandbox(t *testing.T) {
+	t.Parallel()
+	s := newMemoryServer(t, testMemBudgetMiB).srv
+	applyMemory(t, s, "web", localImage(t), 512)
+	putStale(t, s, "web")
+	if got := listByName(t, s)["web"]; got.Status != model.StatusPending || got.Node != "" || got.BoxID != "" {
+		t.Errorf("list = %s on %q with box %q, want pending without node and box", got.Status, got.Node, got.BoxID)
+	}
+}
+
+func TestClaimClearsStaleStatus(t *testing.T) {
+	t.Parallel()
+	h := newMemoryServer(t, testMemBudgetMiB)
+	s := h.srv
+	applyMemory(t, s, "web", localImage(t), 512)
+	putStale(t, s, "web")
+	if !s.tryMarkClaiming("web", defaultCharge) {
+		t.Fatal("not admitted")
+	}
+	// A failed start leaves only what was written before it, plus the error.
+	h.fake.failStart.Store(true)
+	s.claimAndStart(context.Background(), "web")
+	if got := getSandbox(t, s, "web"); got.Status != model.StatusError || got.BoxID != "" || got.Node != "node-1" {
+		t.Errorf("record = %s on %q with box %q, want error on node-1 without a box", got.Status, got.Node, got.BoxID)
 	}
 }
 

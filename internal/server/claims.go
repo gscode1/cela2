@@ -186,6 +186,10 @@ func (s *Server) trySetOwnedStarting(name string, claim model.Claim, sentAt time
 		runCtx:     runCtx,
 		runCancel:  runCancel,
 	}
+	// The claim in progress outlives a delete during the start, so it must hold the new charge.
+	if _, ok := s.claiming[name]; ok {
+		s.claiming[name] = memMiB
+	}
 	delete(s.logBoxes, name) // the new box replaces the exited one
 	return true
 }

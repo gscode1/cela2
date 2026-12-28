@@ -442,6 +442,8 @@ func cmdNodes(c *apiClient, args []string) error {
 		if n.MemBudgetMiB > 0 {
 			sandboxes = fmt.Sprintf("%d", n.Sandboxes)
 			memory = fmt.Sprintf("%d/%d MiB", n.MemReservedMiB, n.MemBudgetMiB)
+		} else if n.Sandboxes > 0 {
+			sandboxes = fmt.Sprintf("%d", n.Sandboxes)
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, role, sandboxes, memory, n.APIURL, formatAge(n.UpdatedAt, now))
 	}

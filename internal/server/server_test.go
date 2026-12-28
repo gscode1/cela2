@@ -1111,6 +1111,7 @@ func TestExit0SlowS3DoesNotBlockReconcile(t *testing.T) {
 	h := newTestServer(t, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	h.srv.purged = true // as after the startup purge
 	skipImagePulls(h.srv)
 	claim := runExited(t, h, "job")
 	h.s3Hang.Store(true)

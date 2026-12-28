@@ -190,6 +190,7 @@ func TestNodes(t *testing.T) {
 		{"name":"cela-2","api_url":"https://10.0.0.2:8443","role":"control-only","updated_at":"`+seen+`"},
 		{"name":"idle","api_url":"https://10.0.0.3:8443","role":"worker","updated_at":"`+seen+`","mem_budget_mib":512},
 		{"name":"old","api_url":"https://10.0.0.4:8443","role":"worker","updated_at":"`+seen+`"},
+		{"name":"busy","api_url":"https://10.0.0.6:8443","role":"worker","updated_at":"`+seen+`","sandboxes":2},
 		{"name":"older","api_url":"https://10.0.0.5:8443","updated_at":"0001-01-01T00:00:00Z"}]`)
 	out, err := captureStdout(t, func() error { return cmdNodes(c, nil) })
 	if err != nil {
@@ -200,6 +201,7 @@ func TestNodes(t *testing.T) {
 		"cela-2  control-only  -          -              https://10.0.0.2:8443  2m ago\n" +
 		"idle    worker        0          0/512 MiB      https://10.0.0.3:8443  2m ago\n" +
 		"old     worker        -          -              https://10.0.0.4:8443  2m ago\n" +
+		"busy    worker        2          -              https://10.0.0.6:8443  2m ago\n" +
 		"older   -             -          -              https://10.0.0.5:8443  -\n"
 	if out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
