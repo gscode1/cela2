@@ -1098,6 +1098,12 @@ func (s *Server) handleSetS3(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("S3 bucket check failed: %v", err), http.StatusBadGateway)
 		return
 	}
+	if s.cfg.AllowLocalState {
+		if err := s.migrateLocalStateToS3(r.Context(), cli); err != nil {
+			http.Error(w, fmt.Sprintf("migrate local state to S3 failed: %v", err), http.StatusBadGateway)
+			return
+		}
+	}
 	if err := s.store.PutS3Config(r.Context(), cfg); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

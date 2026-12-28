@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -325,6 +328,74 @@ func TestLogsFallBackWhenSandboxdIsDown(t *testing.T) {
 	req = newRequest(t, h.srv, http.MethodGet, edge.URL+"/v1/sandboxes/web/logs", nil)
 	req.Header.Set("X-Cela-Forwarded", "1")
 	wantStatus(t, do(t, edge, req), http.StatusInternalServerError)
+}
+
+func TestSetS3MigratesLocalState(t *testing.T) {
+	h := newTestServer(t, true)
+	ctx := context.Background()
+	edge := serveNode(t, h.srv)
+	key := saveStates(t, h.srv, "web", runSandbox(t, h.srv, "web", 0), 2)[1]
+	applySandbox(t, h.srv, "fresh", 0) // never saved any state
+	archive, err := h.srv.readLocalState(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var failPuts atomic.Bool
+	var objects sync.Map
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			if failPuts.Load() {
+				http.Error(w, "injected PUT failure", http.StatusInternalServerError)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			objects.Store(r.URL.Path, body)
+		case http.MethodGet:
+			body, ok := objects.Load(r.URL.Path)
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(body.([]byte))
+		}
+	}))
+	t.Cleanup(s3.Close)
+	setS3 := func() *http.Response {
+		body := `{"endpoint":"` + s3.URL + `","bucket":"b","access_key":"ak","secret_key":"sk"}`
+		return do(t, edge, newRequest(t, h.srv, http.MethodPost, edge.URL+"/v1/s3", strings.NewReader(body)))
+	}
+
+	failPuts.Store(true)
+	resp := setS3()
+	wantStatus(t, resp, http.StatusBadGateway)
+	if body, _ := io.ReadAll(resp.Body); !strings.Contains(string(body), "migrate local state to S3 failed") {
+		t.Errorf("body = %q", body)
+	}
+	if _, err := h.srv.store.GetS3Config(ctx); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("S3 config after a failed migration: err = %v, want ErrNotFound", err)
+	}
+
+	failPuts.Store(false)
+	wantStatus(t, setS3(), http.StatusOK)
+	if got, ok := objects.Load("/b/" + key); !ok || !bytes.Equal(got.([]byte), archive) {
+		t.Fatalf("archive %s was not uploaded unchanged (found = %v)", key, ok)
+	}
+
+	worker, _ := addPeer(t, h, "worker-1")
+	worker.cfg.AllowLocalState = false
+	sb, err := worker.store.GetSandbox(ctx, "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := worker.prepareSandboxState(ctx, sb)
+	if err != nil {
+		t.Fatalf("restore on a worker: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "n")); err != nil || !bytes.Equal(got, []byte{1}) {
+		t.Fatalf("restored file = %v err=%v, want the latest save", got, err)
+	}
 }
 
 func TestListNodesRequiresAdminKey(t *testing.T) {

@@ -251,6 +251,8 @@ func openControl(cfg Config) (*Store, error) {
 	select {
 	case <-e.Server.ReadyNotify():
 	case <-time.After(cfg.StartupTimeout):
+		// Close first waits for the client listeners, which wait for the server to be ready or stopped.
+		e.Server.Stop()
 		e.Close()
 		return nil, errors.New("embedded etcd startup timed out")
 	}

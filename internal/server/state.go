@@ -74,6 +74,34 @@ func (s *Server) readLocalState(key string) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
+// migrateLocalStateToS3 uploads the latest local archive of every sandbox, because other
+// nodes can restore only from S3.
+func (s *Server) migrateLocalStateToS3(ctx context.Context, cli *state.S3Client) error {
+	sandboxes, err := s.store.ListSandboxes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, sb := range sandboxes {
+		if sb.LatestStateKey == "" {
+			continue
+		}
+		archive, err := s.readLocalState(sb.LatestStateKey)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // saved to S3 already
+		}
+		if err != nil {
+			return fmt.Errorf("sandbox %s: %w", sb.Name, err)
+		}
+		putCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err = cli.PutObject(putCtx, sb.LatestStateKey, archive)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("sandbox %s: %w", sb.Name, err)
+		}
+	}
+	return nil
+}
+
 func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte) error {
 	s3Cfg, err := s.store.GetS3Config(ctx)
 	if err == nil {

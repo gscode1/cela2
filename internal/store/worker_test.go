@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gscode1/cela2/internal/model"
 	"github.com/gscode1/cela2/internal/pki"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/metadata"
 )
 
 func testBundle(t *testing.T) *pki.Bundle {
@@ -262,8 +265,10 @@ func TestWorkerConnectErrors(t *testing.T) {
 	}
 }
 
-func TestWorkerSurvivesControlNodeLoss(t *testing.T) {
-	b := testBundle(t)
+// openCluster starts 3 control nodes and returns them with their client URLs. A test that
+// closes a node must set its entry to nil.
+func openCluster(t *testing.T, b *pki.Bundle) ([]*Store, []string) {
+	t.Helper()
 	// The nodes start concurrently and must not race to create the key.
 	if _, err := LoadOrCreateSecretsKey(filepath.Join(b.Dir, "secrets.key")); err != nil {
 		t.Fatal(err)
@@ -304,7 +309,12 @@ func TestWorkerSurvivesControlNodeLoss(t *testing.T) {
 	if openErr != nil {
 		t.Fatalf("open control nodes: %v", openErr)
 	}
+	return stores, endpoints
+}
 
+func TestWorkerSurvivesControlNodeLoss(t *testing.T) {
+	b := testBundle(t)
+	stores, endpoints := openCluster(t, b)
 	worker := mustOpen(t, workerConfig(b, endpoints...))
 	ctx := testContext(t)
 	secret := model.Secret{Name: "key", Host: "example.com", Header: "x-key", Value: "v"}
@@ -327,6 +337,125 @@ func TestWorkerSurvivesControlNodeLoss(t *testing.T) {
 	}
 	if got, err := stores[1].GetSecret(ctx, "key"); err != nil || got.Value != secret.Value {
 		t.Fatalf("control node must read the worker's secret: err=%v", err)
+	}
+}
+
+func TestRenewClaimSurvivesIsolatedControlNode(t *testing.T) {
+	b := testBundle(t)
+	stores, endpoints := openCluster(t, b)
+	worker := mustOpen(t, workerConfig(b, endpoints...))
+	ctx := testContext(t)
+	claim, err := worker.AcquireClaim(ctx, "web", "w1", 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cut only the peer traffic of one node: workers still reach its client listener.
+	isolated := stores[0].etcd.Server
+	for _, st := range stores[1:] {
+		isolated.CutPeer(st.etcd.Server.MemberID())
+		st.etcd.Server.CutPeer(isolated.MemberID())
+	}
+	for isolated.Leader() != 0 || stores[1].etcd.Server.Leader() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("the isolated node still has a leader, or the others have none")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// More calls than endpoints, so the balancer picks the isolated node too.
+	for i := range 10 {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second) // as in the server's renewOne
+		err := worker.RenewClaim(rctx, "web", claim)
+		cancel()
+		if err != nil {
+			t.Fatalf("RenewClaim %d: %v", i, err)
+		}
+	}
+}
+
+// flakyLease lets the first hangs renewals time out, like a control node that does not answer.
+type flakyLease struct {
+	clientv3.Lease
+	hangs         int
+	calls         int
+	requireLeader bool
+}
+
+func (l *flakyLease) KeepAliveOnce(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseKeepAliveResponse, error) {
+	l.calls++
+	md, _ := metadata.FromOutgoingContext(ctx)
+	l.requireLeader = slices.Contains(md.Get(rpctypes.MetadataRequireLeaderKey), rpctypes.MetadataHasLeader)
+	if l.calls <= l.hangs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return l.Lease.KeepAliveOnce(ctx, id)
+}
+
+func TestRenewClaimRetries(t *testing.T) {
+	st := mustOpen(t, controlConfig(t, testBundle(t)))
+	ctx := testContext(t)
+	claim, err := st.AcquireClaim(ctx, "web", "n1", 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := claim
+	lost.Revision++
+	expired := claim
+	expired.LeaseID++
+
+	realLease := st.client.Lease
+	t.Cleanup(func() { st.client.Lease = realLease })
+	for name, tc := range map[string]struct {
+		claim   model.Claim
+		hangs   int
+		timeout time.Duration
+		want    error
+		calls   int
+	}{
+		"healthy":         {claim, 0, 2 * time.Second, nil, 1},
+		"two hangs":       {claim, 2, 2 * time.Second, nil, 3},
+		"always hangs":    {claim, 9, 5 * time.Second, context.DeadlineExceeded, 3},
+		"caller deadline": {claim, 9, 100 * time.Millisecond, context.DeadlineExceeded, 1},
+		"claim lost":      {lost, 0, 2 * time.Second, ErrClaimLost, 1},
+		"lease not found": {expired, 0, 2 * time.Second, ErrLeaseNotFound, 1},
+	} {
+		lease := &flakyLease{Lease: realLease, hangs: tc.hangs}
+		st.client.Lease = lease
+		rctx, cancel := context.WithTimeout(ctx, tc.timeout)
+		err := st.RenewClaim(rctx, "web", tc.claim)
+		cancel()
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
+		}
+		if lease.calls != tc.calls || !lease.requireLeader {
+			t.Errorf("%s: %d attempts (require leader = %v), want %d", name, lease.calls, lease.requireLeader, tc.calls)
+		}
+	}
+}
+
+func TestControlStartupTimeout(t *testing.T) {
+	b := testBundle(t)
+	cfg := controlConfig(t, b)
+	cfg.Name = "n1"
+	cfg.PeerURLs = []string{freeURL(t, "http")}
+	// Without its peers the node has no quorum and never becomes ready.
+	cfg.InitialCluster = fmt.Sprintf("n1=%s,n2=%s,n3=%s", cfg.PeerURLs[0], freeURL(t, "http"), freeURL(t, "http"))
+	cfg.StartupTimeout = time.Second
+
+	errc := make(chan error, 1)
+	go func() {
+		_, err := Open(cfg)
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("Open = %v, want a startup timeout", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Open hangs after the startup timeout")
 	}
 }
 
