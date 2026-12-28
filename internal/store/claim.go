@@ -17,6 +17,11 @@ var (
 	ErrLeaseNotFound = errors.New("lease not found")
 )
 
+const (
+	renewAttempts       = 3
+	renewAttemptTimeout = 650 * time.Millisecond
+)
+
 // AcquireClaim creates an etcd lease and atomically claims sandbox if unclaimed.
 // Claim.Revision is set to the transaction header revision (matching CreateRevision).
 func (s *Store) AcquireClaim(ctx context.Context, sandbox, node string, ttlSeconds int64) (model.Claim, error) {
@@ -57,7 +62,25 @@ func (s *Store) AcquireClaim(ctx context.Context, sandbox, node string, ttlSecon
 
 // RenewClaim refreshes the lease TTL and confirms the claim key still carries claim.Revision.
 // Returning ErrClaimLost ensures a deleted/re-created sandbox can never keep renewing a stale lease.
+//
+// The client spreads calls over all control nodes, and one that lost its etcd peers accepts
+// them without answering. Requiring a leader makes it refuse instead, and short attempts
+// cover the time until it notices the loss: a retry goes to another node.
 func (s *Store) RenewClaim(ctx context.Context, sandbox string, claim model.Claim) error {
+	ctx = clientv3.WithRequireLeader(ctx)
+	var err error
+	for range renewAttempts {
+		attemptCtx, cancel := context.WithTimeout(ctx, renewAttemptTimeout)
+		err = s.renewClaimOnce(attemptCtx, sandbox, claim)
+		cancel()
+		if err == nil || errors.Is(err, ErrLeaseNotFound) || errors.Is(err, ErrClaimLost) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
+}
+
+func (s *Store) renewClaimOnce(ctx context.Context, sandbox string, claim model.Claim) error {
 	if _, err := s.client.KeepAliveOnce(ctx, clientv3.LeaseID(claim.LeaseID)); err != nil {
 		if errors.Is(err, rpctypes.ErrLeaseNotFound) {
 			return ErrLeaseNotFound

@@ -1,6 +1,6 @@
 # Cela 2.0
 
-Kubernetes-free microVM agent sandbox platform on 1 or 3 Linux KVM nodes (`cmd/cela` runs `cela.service` on host net and `cela-sandbox.service` in `PrivateNetwork=yes` with BoxLite).
+Kubernetes-free microVM agent sandbox platform on 1 or 3 control nodes + N worker nodes (`cmd/cela` runs `cela.service` on host net and `cela-sandbox.service` in `PrivateNetwork=yes` with BoxLite). Only control nodes run embedded etcd; `cela init --control-only` nodes run no `cela-sandbox.service`.
 
 ## Engineering rules
 - Do not over-engineer. Keep code clean, simple, and easy for humans and coding agents to maintain.
@@ -12,6 +12,7 @@ Kubernetes-free microVM agent sandbox platform on 1 or 3 Linux KVM nodes (`cmd/c
 
 ## Key invariants
 - `CGO_ENABLED=0 go build ./cmd/cela` must stay pure Go with zero etcd or BoxLite dependencies.
+- etcd listens on a local `0600` Unix socket and, for workers, on `:2379` with mTLS (cluster CA client certs required). Never expose it over plaintext TCP.
 - Host/guest boundaries: use `os.OpenRoot` for `/state` files; never expose sandbox ports via `WithPort` on shared loopback; strip `Authorization` and `X-Cela-*` before proxying to sandboxes; enforce lease fencing (`isOwnedValid` / claim context).
 
 ## Verify

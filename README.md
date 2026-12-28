@@ -1,6 +1,6 @@
 # Cela 2.0 (`v0.1.0-alpha.1`)
 
-A Kubernetes-free microVM agent sandbox platform running on one Linux KVM machine, or across three equal ones, with embedded etcd, a live egress grant and secret-injection proxy, monotonic claim failover, and S3-backed `/state` saves.
+A Kubernetes-free microVM agent sandbox platform running on 1 or 3 Linux control nodes plus any number of worker nodes, with embedded etcd, a live egress grant and secret-injection proxy, monotonic claim failover, and S3-backed `/state` saves.
 
 > **Experimental alpha.** Not security-reviewed and not ready for production or real secrets. See [Honest limitations](#honest-limitations) and [docs/poc.md](docs/poc.md).
 
@@ -43,19 +43,23 @@ cela demo
 
 ## Architecture
 
-One Go binary (`cela`) runs on each machine as two systemd units:
+A cluster has 1 or 3 **control nodes**, which run embedded etcd, and 0 or more **worker nodes**, which run none and use the control nodes' etcd. Sandboxes run on both, except on control nodes set up with `--control-only`.
 
-- **`cela.service`** (host network, `OOMScoreAdjust=-500`): HTTPS API (`:8443`), embedded etcd (client API on `0600` Unix socket `/run/cela/etcd.sock`, never TCP; mTLS Raft peer traffic on `:2380`), egress proxy (`/run/cela/proxy.sock`), OCI image puller, and claim/state reconciler.
+One Go binary (`cela`) runs on each machine as two systemd units (control-only nodes run only the first):
+
+- **`cela.service`** (host network, `OOMScoreAdjust=-500`): HTTPS API (`:8443`), embedded etcd on control nodes (local client API on the `0600` Unix socket `/run/cela/etcd.sock`; mTLS client API for workers on `:2379`; mTLS Raft peer traffic on `:2380` with 3 control nodes), egress proxy (`/run/cela/proxy.sock`), OCI image puller, and claim/state reconciler.
 - **`cela-sandbox.service`** (`PrivateNetwork=yes`, `Delegate=yes`): BoxLite `v0.18.0` microVMs (`BOXLITE_TELEMETRY=off`) with a private loopback-only network namespace and a TCP-to-Unix-socket bridge (`127.0.0.1:3128` → `/run/cela/proxy.sock`).
 
 No `nftables` rules, no per-sandbox network namespaces, no Kubernetes, and no separate database.
 
 ## Prerequisites
 
-- **1 or 3 Linux machines** with `/dev/kvm`, cgroup v2, systemd, and SSH access as root or as a user with passwordless `sudo`. `cela init` installs `bubblewrap` (`bwrap`) if it is missing.
+- **1 or 3 control nodes, plus 0 or more workers:** Linux machines with `/dev/kvm` (not needed with `--control-only`), cgroup v2, systemd, and SSH access as root or as a user with passwordless `sudo`. `cela init` and `cela join` install `bubblewrap` (`bwrap`) if it is missing.
+  - All nodes need the same CPU architecture.
   - PoC tested on 3 ARM64 CentOS Stream 10 VMs (SELinux Enforcing, glibc 2.39) in UTM on Apple Silicon.
   - On ARM64 CentOS Stream 10, `cela` automatically extracts the raw `KERNEL_BUNDLE` ARM64 `Image` from `libkrunfw.so.5.4.0` and boots BoxLite via `custom-kernel`.
-- **3 nodes only: 1 S3-compatible bucket** (MinIO, R2, S3, etc.) reachable from all 3 machines. A single node keeps state locally.
+- **1 S3-compatible bucket** (MinIO, R2, S3, etc.) reachable from all machines, needed with 3 control nodes or any worker. A single node without workers keeps state locally.
+- **Firewall:** allow `:2379` (etcd clients) and `:2380` (etcd peers, 3 control nodes only) only between cluster nodes. Every control node opens `:2379`, even without workers. Both ports require a certificate from the cluster CA. Your laptop and all nodes need `:8443`.
 - **Laptop CLI:** pure Go (`CGO_ENABLED=0`), no BoxLite or etcd linked.
 
 ## Build from source
@@ -70,7 +74,7 @@ CGO_ENABLED=1 go build -o ./cela-linux-arm64 ./cmd/cela
 
 ## 3-node cluster setup
 
-Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover.
+Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover. To add more machines later, see [Adding worker nodes](#adding-worker-nodes-cela-join); going from 1 to 3 control nodes in place is not supported.
 
 ```bash
 cela init root@machine1 root@machine2 root@machine3
@@ -79,9 +83,10 @@ cela demo
 ```
 
 - `cela init` downloads the node binary from the release. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64` for a local build. `--binary` is required until releases are published.
-- It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs and starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`).
-- The etcd peer port `:2380` listens on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback peer URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps it on loopback. Peers need a certificate from the cluster CA.
-- Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's.
+- It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs both units, starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`).
+- The etcd ports `:2379` and `:2380` listen on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps them on loopback. Clients and peers need a certificate from the cluster CA.
+- Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's. It also refuses a worker node, and a host list that differs from the cluster's existing control nodes.
+- Re-running it is also how you upgrade. It writes all files first, then restarts one node at a time and waits for each to become healthy. With 3 nodes, it restarts nodes that are down first, and a healthy one only while the other two are healthy. Sandboxes on a restarting node restart from their last save.
 - Each node renews its own certificate on startup when it has 30 days or less left, so restart `cela.service` at least once in that window.
 - `secret set` and `s3 set` prompt without echoing so credentials stay out of shell history.
 - `cela secret list` shows each secret's name, host, header, and update time, never its value. `cela secret delete <name>` is refused with `409` while an active grant references the secret.
@@ -90,6 +95,31 @@ cela demo
 - Whole-record AES-256-GCM sealing encrypts `/secrets/*` and `/config/s3` JSON in etcd using `/etc/cela/secrets.key` (with the etcd key as AAD, so `Host`, `Header`, `Endpoint`, and credentials are all authenticated).
 - Private LAN destinations (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) are blocked by default; opt in per host with `allow_private: true` in YAML or `cela grant add <sb> <host> --allow-private`. Loopback (`127.0.0.0/8`, `::1`) and link-local/IMDS (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) remain always blocked.
 - Pass `--config <path>` (or `CELA_CONFIG`) to target a different config file, and `--reset` on `cela init` to wipe `/var/lib/cela`, `/run/cela`, and `/etc/cela/secrets.key`.
+
+## Adding worker nodes (`cela join`)
+
+Workers add capacity without joining the etcd quorum. They need S3, because their sandboxes can move to any node.
+
+```bash
+cela init root@control1                     # or 3 control nodes; add --control-only to run no sandboxes on them
+cela s3 set --endpoint http://<minio-host>:9000 --bucket cela-state
+cela join --from root@control1 root@worker1 root@worker2
+cela nodes                                  # name, role, API URL, last heartbeat
+```
+
+- `--from` names any control node. `cela join` copies the cluster keys from it over SSH and stops if its CA differs from the one in your config.
+- It checks every worker before changing any Cela files or services; only `bwrap` may be installed during these checks. It refuses a control node (one with `/var/lib/cela/etcd`), a different CPU architecture, and a hostname already used by another node. Offline nodes drop out of this check after 60 seconds, so do not reuse the hostname of a node that is only temporarily offline.
+- With `--control-only`, control nodes need no `/dev/kvm` or `bwrap`. Pass the flag again whenever you re-run `cela init`; without it, they become normal nodes.
+- **Upgrade:** upgrade the control nodes first by re-running `cela init` with the same hosts and without `--reset`, then re-run `cela join` with the same workers. Both restart one node at a time.
+- After `cela init --reset`, run `cela s3 set` and `cela join` again, because the old workers have the old keys.
+- **Retire a worker** by running this on it as root. Its sandboxes restart on other nodes from their last save, and it disappears from `cela nodes` within about a minute:
+
+```bash
+systemctl disable --now cela-sandbox.service cela.service
+rm -rf /var/lib/cela /etc/cela
+```
+
+The wipe removes the worker's copy of the cluster keys. There is no key rotation, so if a worker may be compromised, rebuild the cluster with `cela init --reset` and set new secrets.
 
 ## Inbound HTTP & WebSockets
 
@@ -207,16 +237,20 @@ Additional failover checks from Steps 3–4:
 - The `state:` limit is checked at save time, not enforced as a live guest disk quota.
 - Two copies can overlap briefly in rare cases (such as a frozen VM waking up before its next check).
 - Work completed since the last `.commit` save is repeated on failover.
-- All three nodes share one site, and the S3 endpoint must stay available (3-node mode).
+- All nodes share one site, and the S3 endpoint must stay available (3 control nodes or any worker).
+- With a single control node, workers depend on it: if it is down for more than about 8–11 s, all worker sandboxes stop (self-fence) until it returns. Use 3 control nodes to survive the loss of one.
+- Workers hold all cluster keys (CA key, admin key, and secrets key), so root on any worker is as powerful as root on a control node.
+- Every node that runs sandboxes pre-pulls the image of every running sandbox. Disk use grows on all of them, and many nodes can hit registry rate limits. Pin images by digest, because `:latest` can resolve differently per node.
+- Nothing checks whether a node has enough free RAM before it starts a sandbox, so nodes can be overcommitted.
 - Tested on ARM64 CentOS Stream 10 VMs; x86-64 and the local Lima setup (`demo/try-local.sh`) have not been tested yet.
 - `demo/researcher.yaml` unlinks `/state/.committed` before writing `.commit` to avoid stale guest virtio-fs dentry caching.
 - Similar projects exist: CubeSandbox, OpenShell, Agent Substrate, microsandbox, Matchlock, agentkernel, and Kubernetes Agent Sandbox.
 
 ## Non-Goals
 
-To keep the platform small and focused on long-running, unattended agents on 1–3 machines you own:
+To keep the platform small and focused on long-running, unattended agents on a small cluster of machines you own:
 
-- No Kubernetes compatibility, CRD system, or >3-node cluster scaling
+- No Kubernetes compatibility or CRD system
 - No multi-user accounts, IdP/SSO, RBAC, or multi-tenant isolation (inbound tokens are scoped per sandbox, not per user)
 - No sandbox-to-sandbox (A2A) grants
 - No pools, warm VM caches, subagent trees, GPU scheduling, or web UI

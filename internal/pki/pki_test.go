@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -233,6 +234,38 @@ func TestEnsurePKIRecoversFromInterruptedCA(t *testing.T) {
 	for name, want := range map[string]os.FileMode{"ca.crt": 0o644, "ca.key": 0o600, "admin.key": 0o600} {
 		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Mode().Perm() != want {
 			t.Errorf("%s: info=%v err=%v, want mode %v", name, info, err, want)
+		}
+	}
+}
+
+func TestLoadSecretsKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.key")
+	if _, err := LoadSecretsKey(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing key: err = %v, want ErrNotExist", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing key must not be created: %v", err)
+	}
+
+	want, err := LoadOrCreateSecretsKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadSecretsKey(path); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("valid key: match=%v err=%v", bytes.Equal(got, want), err)
+	}
+
+	for name, content := range map[string]string{
+		"empty":   "",
+		"short":   strings.Repeat("ab", 31),
+		"long":    strings.Repeat("ab", 33),
+		"not hex": strings.Repeat("zz", 32),
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadSecretsKey(path); err == nil {
+			t.Errorf("%s key accepted", name)
 		}
 	}
 }

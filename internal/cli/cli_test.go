@@ -164,6 +164,7 @@ func TestBadArgsSendNoRequest(t *testing.T) {
 		{"s3 set trailing", cmdS3, []string{"set", "--endpoint", "http://s3", "--bucket", "b", "extra"}, "usage: cela s3 set"},
 		{"events trailing", cmdEvents, []string{"-limit", "5", "box"}, "usage: cela events"},
 		{"logs trailing", cmdLogs, []string{"box", "-f", "other"}, "usage: cela logs"},
+		{"nodes trailing", cmdNodes, []string{"extra"}, "usage: cela nodes"},
 		{"delete without name", cmdDelete, nil, "usage: cela delete"},
 		{"delete invalid name", cmdDelete, []string{"../secrets/key"}, "invalid name"},
 	}
@@ -178,5 +179,43 @@ func TestBadArgsSendNoRequest(t *testing.T) {
 				t.Errorf("sent requests %v for bad arguments", *requests)
 			}
 		})
+	}
+}
+
+func TestNodes(t *testing.T) {
+	seen := time.Now().Add(-150 * time.Second).UTC().Format(time.RFC3339)
+	c, requests := startAPI(t, http.StatusOK, `[
+		{"name":"cela-1","api_url":"https://10.0.0.1:8443","role":"control","updated_at":"`+seen+`"},
+		{"name":"old","api_url":"https://10.0.0.2:8443","updated_at":"0001-01-01T00:00:00Z"}]`)
+	out, err := captureStdout(t, func() error { return cmdNodes(c, nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "NAME    ROLE     API                    LAST_SEEN\n" +
+		"cela-1  control  https://10.0.0.1:8443  2m ago\n" +
+		"old     -        https://10.0.0.2:8443  -\n"
+	if out != want {
+		t.Errorf("output:\n%s\nwant:\n%s", out, want)
+	}
+	if got := strings.Join(*requests, ", "); got != "GET /v1/nodes" {
+		t.Errorf("requests = %q", got)
+	}
+}
+
+func TestFormatAge(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	for age, want := range map[time.Duration]string{
+		4 * time.Second:                       "4s ago",
+		59*time.Second + 900*time.Millisecond: "59s ago",
+		2*time.Minute + 30*time.Second:        "2m ago",
+		3 * time.Hour:                         "3h ago",
+		-5 * time.Second:                      "0s ago",
+	} {
+		if got := formatAge(now.Add(-age), now); got != want {
+			t.Errorf("formatAge(%v) = %q, want %q", age, got, want)
+		}
+	}
+	if got := formatAge(time.Time{}, now); got != "-" {
+		t.Errorf("zero time = %q", got)
 	}
 }

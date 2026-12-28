@@ -63,6 +63,8 @@ func Run(args []string) error {
 		return nil
 	case "init":
 		return cmdInit(cfgPath, rest)
+	case "join":
+		return cmdJoin(cfgPath, rest)
 	}
 	run, ok := clusterCommands[cmd]
 	if !ok {
@@ -80,9 +82,10 @@ func Run(args []string) error {
 	return run(client, rest)
 }
 
-const usage = "usage: cela [--config path] <init|apply|run|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|server|sandbox>"
+const usage = "usage: cela [--config path] <init|join|nodes|apply|run|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|server|sandbox>"
 
 var clusterCommands = map[string]func(*apiClient, []string) error{
+	"nodes":        cmdNodes,
 	"apply":        cmdApply,
 	"run":          cmdRun,
 	"delete":       cmdDelete,
@@ -405,6 +408,43 @@ func cmdList(c *apiClient, _ []string) error {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID, port, sb.Image)
 	}
 	return tw.Flush()
+}
+
+func cmdNodes(c *apiClient, args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: cela nodes")
+	}
+	var list []model.NodeRecord
+	if err := c.doJSON(context.Background(), http.MethodGet, "/v1/nodes", nil, &list); err != nil {
+		return err
+	}
+	now := time.Now()
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tROLE\tAPI\tLAST_SEEN")
+	for _, n := range list {
+		role := n.Role
+		if role == "" {
+			role = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", n.Name, role, n.APIURL, formatAge(n.UpdatedAt, now))
+	}
+	return tw.Flush()
+}
+
+func formatAge(t, now time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	// The node's clock may be ahead of this machine's.
+	age := max(now.Sub(t), 0)
+	switch {
+	case age < time.Minute:
+		return fmt.Sprintf("%ds ago", int(age.Seconds()))
+	case age < time.Hour:
+		return fmt.Sprintf("%dm ago", int(age.Minutes()))
+	default:
+		return fmt.Sprintf("%dh ago", int(age.Hours()))
+	}
 }
 
 func cmdEvents(c *apiClient, args []string) error {

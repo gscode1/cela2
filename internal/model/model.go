@@ -117,6 +117,7 @@ type Claim struct {
 type NodeRecord struct {
 	Name      string    `json:"name"`
 	APIURL    string    `json:"api_url"`
+	Role      string    `json:"role,omitempty"` // "control", "control-only", or "worker"
 	UpdatedAt time.Time `json:"updated_at"`
 }
 

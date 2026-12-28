@@ -47,6 +47,7 @@ func (s *Server) publishNode(ctx context.Context) {
 	_ = s.store.PutNode(wctx, model.NodeRecord{
 		Name:      s.cfg.Name,
 		APIURL:    s.cfg.AdvertiseURL,
+		Role:      s.cfg.role(),
 		UpdatedAt: time.Now().UTC(),
 	})
 }
@@ -380,15 +381,39 @@ func (s *Server) finishUnsavable(ctx context.Context, o *ownedSandbox, st runtim
 	s.releaseFinished(ctx, o.name, o.claim)
 }
 
+// claimJitter spreads claim attempts across the nodes and lets less loaded ones go first.
+func claimJitter(load int) time.Duration {
+	bias := min(time.Duration(load)*50*time.Millisecond, 500*time.Millisecond)
+	return 50*time.Millisecond + rand.N(200*time.Millisecond) + bias
+}
+
+// localLoad counts the sandboxes this node owns or is claiming, apart from the claim in
+// progress for name. One that is still starting is in both maps and counts twice.
+func (s *Server) localLoad(name string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	load := len(s.owned) + len(s.claiming)
+	if s.claiming[name] {
+		load--
+	}
+	return load
+}
+
 func (s *Server) claimAndStart(ctx context.Context, name string) {
 	defer s.unmarkClaiming(name)
 
-	// Random jitter reduces thundering-herd claim attempts across the 3 nodes.
-	jitter := time.Duration(50+rand.IntN(200)) * time.Millisecond
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(jitter):
+	case <-time.After(claimJitter(s.localLoad(name))):
+	}
+
+	// AcquireClaim creates and revokes an etcd lease even when it loses, so look first.
+	cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err := s.store.GetClaim(cCtx, name)
+	cancel()
+	if err == nil {
+		return
 	}
 
 	sbCtx, cancel := context.WithTimeout(ctx, 3*time.Second)

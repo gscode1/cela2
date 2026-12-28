@@ -23,6 +23,11 @@ func GenerateSecretsKey() (string, error) {
 	return pki.GenerateSecretsKey()
 }
 
+// LoadSecretsKey reads a 32-byte hex key from path, failing if it is missing.
+func LoadSecretsKey(path string) ([]byte, error) {
+	return pki.LoadSecretsKey(path)
+}
+
 // LoadOrCreateSecretsKey reads a 32-byte hex key from path, creating it (0600) only if missing.
 func LoadOrCreateSecretsKey(path string) ([]byte, error) {
 	return pki.LoadOrCreateSecretsKey(path)
