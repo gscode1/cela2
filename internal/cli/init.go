@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/gscode1/cela2/internal/pki"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/term"
 )
 
 type initNode struct {
@@ -37,8 +39,9 @@ type initNode struct {
 	key     []byte
 }
 
-// defaultVersion is a var because release builds override it with -ldflags -X.
-var defaultVersion = "v0.1.0-alpha.1"
+// defaultVersion is set by release builds with -ldflags -X. Source builds leave it empty, because
+// no release is known to match their code.
+var defaultVersion = ""
 
 const releasesURL = "https://github.com/gscode1/cela2/releases/download/"
 
@@ -76,15 +79,22 @@ func (b *binarySource) validate() error {
 			return fmt.Errorf("invalid --binary %q", b.path)
 		}
 	}
+	if b.path == "" && b.baseURL == "" && b.version == "" {
+		return errors.New("this cela was built from source and has no default release version: pass --binary <path>, --version <tag>, or --base-url <url>")
+	}
 	return nil
+}
+
+func (b *binarySource) releaseURL() string {
+	if b.baseURL != "" {
+		return b.baseURL
+	}
+	return releasesURL + b.version
 }
 
 // fetch sets binPath on every node, downloading into cacheDir unless --binary was given.
 func (b *binarySource) fetch(nodes []initNode, cacheDir string) error {
-	baseURL := b.baseURL
-	if baseURL == "" {
-		baseURL = releasesURL + b.version
-	}
+	downloaded := make(map[string]string) // path by arch
 	for i := range nodes {
 		if b.path != "" {
 			nodes[i].binPath = b.path
@@ -94,10 +104,13 @@ func (b *binarySource) fetch(nodes []initNode, cacheDir string) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", nodes[i].target, err)
 		}
-		nodes[i].binPath, err = downloadVerifiedBinary(baseURL, arch, cacheDir)
-		if err != nil {
-			return fmt.Errorf("download binary for %s: %w", nodes[i].target, err)
+		if downloaded[arch] == "" {
+			downloaded[arch], err = downloadVerifiedBinary(b.releaseURL(), arch, cacheDir)
+			if err != nil {
+				return fmt.Errorf("download binary for %s: %w", nodes[i].target, err)
+			}
 		}
+		nodes[i].binPath = downloaded[arch]
 	}
 	return nil
 }
@@ -125,12 +138,19 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	}
 
 	nodes := make([]initNode, len(hosts))
-	seenNames := make(map[string]bool)
 	for i, target := range hosts {
 		host, err := targetHost(target)
 		if err != nil {
 			return err
 		}
+		if err := checkResolvableHost(host, net.LookupHost); err != nil {
+			return err
+		}
+		nodes[i] = initNode{target: target, host: host}
+	}
+	seenNames := make(map[string]bool)
+	for i, target := range hosts {
+		fmt.Printf("checking %s...\n", target)
 		name, arch, useSudo, err := checkRemoteHost(target, !*controlOnly)
 		if err != nil {
 			return fmt.Errorf("host check %s failed: %w", target, err)
@@ -139,7 +159,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 			return fmt.Errorf("duplicate node hostname %q", name)
 		}
 		seenNames[name] = true
-		nodes[i] = initNode{target: target, host: host, name: name, arch: arch, useSudo: useSudo}
+		nodes[i].name, nodes[i].arch, nodes[i].useSudo = name, arch, useSudo
 		fmt.Printf("checked %s (name=%s arch=%s)\n", target, name, arch)
 	}
 
@@ -166,11 +186,13 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	}
 
 	// Download everything before touching any node, so a bad release never leaves a half-installed cluster.
-	cacheDir, err := os.MkdirTemp("", "cela-init-*")
+	cacheDir, temp, err := releaseCacheDir(bin.releaseURL())
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(cacheDir)
+	if temp {
+		defer os.RemoveAll(cacheDir)
+	}
 	if err := bin.fetch(nodes, cacheDir); err != nil {
 		return err
 	}
@@ -250,6 +272,9 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := backupConfigIfDifferentCA(*cfgPath, keys.caCert); err != nil {
+		return fmt.Errorf("back up previous config: %w", err)
+	}
 	if err := writePrivateFile(*cfgPath, cfgRaw); err != nil {
 		return err
 	}
@@ -263,6 +288,9 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		fmt.Printf("cluster ready (%s)\n", strings.Join(endpoints, ", "))
 	}
 	fmt.Printf("config written to %s\n", *cfgPath)
+	if !singleNode && !*controlOnly && !hasExistingEtcd {
+		fmt.Println("next: configure S3 before running sandboxes (cela s3 set --endpoint <url> --bucket <bucket>)")
+	}
 	return nil
 }
 
@@ -276,6 +304,18 @@ func targetHost(target string) (string, error) {
 		return "", fmt.Errorf("invalid host target %q", target)
 	}
 	return host, nil
+}
+
+// checkResolvableHost catches SSH config aliases, which only this machine's ssh understands,
+// before they end up in the URLs that nodes advertise to each other.
+func checkResolvableHost(host string, lookup func(string) ([]string, error)) error {
+	if net.ParseIP(host) != nil {
+		return nil
+	}
+	if addrs, err := lookup(host); err != nil || len(addrs) == 0 {
+		return fmt.Errorf("host %q does not resolve (SSH config aliases cannot be advertised to peers; pass an IP address or DNS name)", host)
+	}
+	return nil
 }
 
 // checkExistingEtcd reports whether the nodes already form a cluster. A mix of old and new
@@ -372,6 +412,30 @@ func writePrivateFile(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
+}
+
+// backupConfigIfDifferentCA keeps the config of another cluster, which may hold the only local copy
+// of its admin key. It returns the backup path, empty if no backup was needed.
+func backupConfigIfDifferentCA(cfgPath string, newCA *x509.Certificate) (string, error) {
+	raw, err := os.ReadFile(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(raw, &cfg); err == nil {
+		if ca, err := configCA(cfg); err == nil && ca.Equal(newCA) {
+			return "", nil
+		}
+	}
+	backup := cfgPath + ".bak"
+	if err := writePrivateFile(backup, raw); err != nil {
+		return "", err
+	}
+	fmt.Printf("backed up previous config to %s\n", backup)
+	return backup, nil
 }
 
 type clusterKeys struct {
@@ -619,9 +683,9 @@ func installNode(n initNode, keys *clusterKeys, spec nodeInstallSpec) error {
 	// Upload to /tmp because a non-root SSH user cannot write to /usr/local/bin.
 	tmpBin := fmt.Sprintf("/tmp/cela.new.%d", os.Getpid())
 	stagedBin := fmt.Sprintf("/usr/local/bin/.cela.new.%d", os.Getpid())
-	scpArgs := append(append([]string(nil), sshBaseArgs...), n.binPath, scpTarget(n.target)+":"+tmpBin)
-	if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
-		return fmt.Errorf("scp binary: %w: %s", err, strings.TrimSpace(string(out)))
+	fmt.Printf("uploading binary to %s...\n", n.target)
+	if err := scpUpload(n.binPath, scpTarget(n.target)+":"+tmpBin); err != nil {
+		return fmt.Errorf("scp binary: %w", err)
 	}
 	// Before changing anything: a binary that cannot run here must not replace a working node.
 	if err := sshRun(n.target, stageBinaryCommand(tmpBin, stagedBin, n.useSudo), nil); err != nil {
@@ -794,7 +858,7 @@ func restartNode(n initNode, caCertPEM []byte, sandbox bool) error {
 		return fmt.Errorf("restart cela.service on %s: %w", n.target, err)
 	}
 	if err := waitClusterHealth([]initNode{n}, caCertPEM, 60*time.Second); err != nil {
-		return fmt.Errorf("%s after restart (see journalctl -u cela.service there): %w", n.target, err)
+		return fmt.Errorf("%s after restart: %w", n.target, err)
 	}
 	fmt.Printf("healthy %s\n", n.apiURL())
 	if sandbox {
@@ -816,23 +880,22 @@ func waitClusterHealth(nodes []initNode, caCertPEM []byte, timeout time.Duration
 		},
 	}
 	deadline := time.Now().Add(timeout)
-	pending := make(map[string]bool, len(nodes))
+	pending := make(map[string]error, len(nodes)) // last error by endpoint
 	for _, n := range nodes {
-		pending[n.apiURL()] = true
+		pending[n.apiURL()] = errors.New("not checked")
 	}
-	var lastErr error
 	for len(pending) > 0 && time.Now().Before(deadline) {
 		for ep := range pending {
 			resp, err := hc.Get(ep + "/healthz")
 			if err != nil {
-				lastErr = fmt.Errorf("%s: %w", ep, err)
+				pending[ep] = err
 				continue
 			}
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				delete(pending, ep)
 			} else {
-				lastErr = fmt.Errorf("%s: HTTP %d", ep, resp.StatusCode)
+				pending[ep] = fmt.Errorf("HTTP %d", resp.StatusCode)
 			}
 		}
 		if len(pending) > 0 {
@@ -840,7 +903,11 @@ func waitClusterHealth(nodes []initNode, caCertPEM []byte, timeout time.Duration
 		}
 	}
 	if len(pending) > 0 {
-		return fmt.Errorf("timed out waiting for cluster health (last error: %v)", lastErr)
+		var b strings.Builder
+		for _, ep := range slices.Sorted(maps.Keys(pending)) {
+			fmt.Fprintf(&b, "  %s: %v\n", ep, pending[ep])
+		}
+		return fmt.Errorf("timed out waiting for cluster health:\n%scheck 'journalctl -u cela.service' on the node(s) and ensure firewall allows TCP :8443 (and :2380/:2379 between nodes)", b.String())
 	}
 	return nil
 }
@@ -878,6 +945,20 @@ func sshRun(target, script string, stdin []byte) error {
 	return nil
 }
 
+func scpUpload(src, dest string) error {
+	args := append(append([]string(nil), sshBaseArgs...), "-C", src, dest)
+	cmd := exec.Command("scp", args...)
+	if term.IsTerminal(int(os.Stderr.Fd())) {
+		// scp draws its progress bar only on a terminal, and prints its own errors there.
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run()
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func sshOutput(target, script string) (string, error) {
 	args := append(append([]string(nil), sshBaseArgs...), target, script)
 	cmd := exec.Command("ssh", args...)
@@ -910,15 +991,20 @@ exit 1`
 }
 
 // stageBinaryCommand moves an uploaded binary to staged and checks that it runs there,
-// removing it if it does not, for example because the node's glibc is too old.
+// removing it if it does not, for example because the node's glibc is too old. A release too old
+// to know the flags in our units is refused as well.
 func stageBinaryCommand(uploaded, staged string, useSudo bool) string {
 	// mv keeps the uploader's ownership; systemd runs this file as root, so only root may own it.
 	// "server -h" always exits with 1, so only its flag list proves that the binary started.
 	const script = `if mv -f "$1" "$2" && chown root:root "$2" && chmod 0755 "$2"; then
   restorecon -q "$2" 2>/dev/null
   out=$("$2" server -h 2>&1)
-  case "$out" in *-advertise-url*) exit 0 ;; esac
-  echo "the new binary does not run on this node: $out" >&2
+  case "$out" in
+  *-advertise-url*)
+    case "$out" in *-etcd-client-url*) exit 0 ;; esac
+    echo "the new binary is older than this cela CLI (cela server has no -etcd-client-url flag): use a matching release or --binary" >&2 ;;
+  *) echo "the new binary does not run on this node: $out" >&2 ;;
+  esac
 fi
 rm -f "$1" "$2"
 exit 1`
@@ -954,17 +1040,36 @@ func archFromUname(m string) (string, error) {
 	return "", fmt.Errorf("unsupported architecture %q", m)
 }
 
+// releaseCacheDir returns the directory that keeps the binaries of one release URL between runs.
+// It may not exist yet. If temp is true, the caller must remove it.
+func releaseCacheDir(baseURL string) (dir string, temp bool, err error) {
+	root, err := os.UserCacheDir()
+	if err != nil {
+		dir, err = os.MkdirTemp("", "cela-release-*")
+		return dir, true, err
+	}
+	key := sha256.Sum256([]byte(strings.TrimRight(baseURL, "/")))
+	return filepath.Join(root, "cela", "releases", hex.EncodeToString(key[:8])), false, nil
+}
+
 // downloadVerifiedBinary fetches cela-linux-<arch> into cacheDir and checks it against SHA256SUMS.
-// The final name only ever holds a verified binary, so its presence is a cache hit.
+// A cached binary is checked again, because the release or the file may have changed since.
 func downloadVerifiedBinary(baseURL, arch, cacheDir string) (string, error) {
 	name := "cela-linux-" + arch
 	dest := filepath.Join(cacheDir, name)
-	if _, err := os.Stat(dest); err == nil {
-		return dest, nil
-	}
 	baseURL = strings.TrimRight(baseURL, "/")
 
-	sumsPath := filepath.Join(cacheDir, "SHA256SUMS")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return "", err
+	}
+	// Separate from other cela processes that use the same cache, so they cannot damage each other's files.
+	tmpDir, err := os.MkdirTemp(cacheDir, ".download-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	sumsPath := filepath.Join(tmpDir, "SHA256SUMS")
 	if _, err := downloadFile(baseURL+"/SHA256SUMS", sumsPath); err != nil {
 		return "", err
 	}
@@ -984,9 +1089,13 @@ func downloadVerifiedBinary(baseURL, arch, cacheDir string) (string, error) {
 		return "", fmt.Errorf("checksum entry not found for %s in SHA256SUMS", name)
 	}
 
+	if got, err := fileSHA256(dest); err == nil && got == want {
+		fmt.Printf("using cached %s\n", dest)
+		return dest, nil
+	}
+
 	fmt.Printf("downloading %s/%s\n", baseURL, name)
-	partial := dest + ".partial"
-	defer os.Remove(partial)
+	partial := filepath.Join(tmpDir, name)
 	got, err := downloadFile(baseURL+"/"+name, partial)
 	if err != nil {
 		return "", err
@@ -998,6 +1107,50 @@ func downloadVerifiedBinary(baseURL, arch, cacheDir string) (string, error) {
 		return "", err
 	}
 	return dest, nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// downloadProgress is a writer that shows on stderr how much was written to it.
+type downloadProgress struct {
+	done, total int64 // total is -1 if unknown
+	lastShown   time.Time
+	shown       bool
+}
+
+func (p *downloadProgress) Write(b []byte) (int, error) {
+	p.done += int64(len(b))
+	// Small files finish before the first update and show nothing.
+	if time.Since(p.lastShown) >= 200*time.Millisecond {
+		p.show()
+	}
+	return len(b), nil
+}
+
+func (p *downloadProgress) show() {
+	p.lastShown, p.shown = time.Now(), true
+	fmt.Fprintf(os.Stderr, "\r  %.1f MB", float64(p.done)/1e6)
+	if p.total > 0 {
+		fmt.Fprintf(os.Stderr, " of %.1f MB", float64(p.total)/1e6)
+	}
+}
+
+func (p *downloadProgress) finish() {
+	if p.shown {
+		p.show()
+		fmt.Fprintln(os.Stderr)
+	}
 }
 
 // downloadFile saves url to path and returns the SHA-256 of the content as hex.
@@ -1016,7 +1169,13 @@ func downloadFile(url, path string) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	w := io.MultiWriter(f, h)
+	if term.IsTerminal(int(os.Stderr.Fd())) {
+		p := &downloadProgress{total: resp.ContentLength, lastShown: time.Now()}
+		defer p.finish()
+		w = io.MultiWriter(w, p)
+	}
+	_, copyErr := io.Copy(w, resp.Body)
 	if err := errors.Join(copyErr, f.Close()); err != nil {
 		return "", fmt.Errorf("download %s: %w", url, err)
 	}

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,6 +112,10 @@ func cmdDemo(c *apiClient, args []string) error {
 		return errors.New("--items must be at least 1")
 	}
 	if err := model.ValidateName(*name); err != nil {
+		return err
+	}
+
+	if err := checkDemoS3(c); err != nil {
 		return err
 	}
 
@@ -291,6 +296,30 @@ func cmdDemo(c *apiClient, args []string) error {
 	}
 	if len(c.endpoints) >= 3 {
 		fmt.Println("Tip: to test failover, run `cela demo --keep --items 60` and after [4/5] run `ssh <owner-node> systemctl kill -s SIGKILL cela.service cela-sandbox.service`")
+	}
+	return nil
+}
+
+// checkDemoS3 fails early where the demo could not save its state: only a cluster of one node that
+// runs sandboxes itself can do without S3.
+func checkDemoS3(c *apiClient) error {
+	var nodes []model.NodeRecord
+	err := c.doJSON(context.Background(), http.MethodGet, "/v1/nodes", nil, &nodes)
+	if isNotFound(err) {
+		return nil // control node from before worker support
+	}
+	if err != nil {
+		return fmt.Errorf("list nodes: %w", err)
+	}
+	if len(nodes) <= 1 && !slices.ContainsFunc(nodes, func(n model.NodeRecord) bool { return n.Role == "control-only" }) {
+		return nil
+	}
+	err = c.doJSON(context.Background(), http.MethodGet, "/v1/s3", nil, nil)
+	if isNotFound(err) {
+		return errors.New("S3 must be configured before running cela demo on a multi-node or control-only cluster (run: cela s3 set --endpoint <url> --bucket <bucket>)")
+	}
+	if err != nil {
+		return fmt.Errorf("check that S3 is configured: %w", err)
 	}
 	return nil
 }

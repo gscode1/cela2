@@ -40,6 +40,16 @@ func cmdJoin(defaultCfgPath string, args []string) error {
 	if *cfgPath == "" {
 		return errors.New("--config path is required")
 	}
+	// Not for --from: nodes never see that name, so it may be an SSH config alias.
+	for _, target := range targets {
+		host, err := targetHost(target)
+		if err != nil {
+			return err
+		}
+		if err := checkResolvableHost(host, net.LookupHost); err != nil {
+			return err
+		}
+	}
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
@@ -74,11 +84,13 @@ func cmdJoin(defaultCfgPath string, args []string) error {
 	}
 
 	// Download everything before touching any node, so a bad release never leaves a half-installed worker.
-	cacheDir, err := os.MkdirTemp("", "cela-join-*")
+	cacheDir, temp, err := releaseCacheDir(bin.releaseURL())
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(cacheDir)
+	if temp {
+		defer os.RemoveAll(cacheDir)
+	}
 	if err := bin.fetch(workers, cacheDir); err != nil {
 		return err
 	}
@@ -180,6 +192,7 @@ func isNotFound(err error) bool {
 
 // loadControlKeys reads the cluster keys and the CPU architecture from a control node.
 func loadControlKeys(from string, cfg Config) (*clusterKeys, string, error) {
+	fmt.Printf("checking %s...\n", from)
 	_, arch, useSudo, err := checkRemoteHost(from, false)
 	if err != nil {
 		return nil, "", fmt.Errorf("host check %s failed: %w", from, err)
@@ -197,22 +210,30 @@ func loadControlKeys(from string, cfg Config) (*clusterKeys, string, error) {
 	return keys, arch, nil
 }
 
-// checkClusterCA prevents workers from joining a different cluster than the one in the config.
-func checkClusterCA(cfg Config, keys *clusterKeys) error {
+func configCA(cfg Config) (*x509.Certificate, error) {
 	block, _ := pem.Decode([]byte(cfg.CACert))
 	if block == nil {
 		// Like newClient, accept a file path.
 		data, err := os.ReadFile(cfg.CACert)
 		if err != nil {
-			return errors.New("invalid ca_cert in config")
+			return nil, errors.New("invalid ca_cert in config")
 		}
 		if block, _ = pem.Decode(data); block == nil {
-			return errors.New("invalid ca_cert in config")
+			return nil, errors.New("invalid ca_cert in config")
 		}
 	}
 	ca, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return fmt.Errorf("parse ca_cert in config: %w", err)
+		return nil, fmt.Errorf("parse ca_cert in config: %w", err)
+	}
+	return ca, nil
+}
+
+// checkClusterCA prevents workers from joining a different cluster than the one in the config.
+func checkClusterCA(cfg Config, keys *clusterKeys) error {
+	ca, err := configCA(cfg)
+	if err != nil {
+		return err
 	}
 	if !ca.Equal(keys.caCert) {
 		return fmt.Errorf("the CA certificate on %s differs from ca_cert in the config: they belong to different clusters", keys.source)
@@ -236,6 +257,7 @@ func checkWorkers(
 		if err != nil {
 			return nil, err
 		}
+		fmt.Printf("checking %s...\n", target)
 		name, arch, useSudo, err := checkHost(target, true)
 		if err != nil {
 			return nil, fmt.Errorf("host check %s failed: %w", target, err)

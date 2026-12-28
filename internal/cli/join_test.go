@@ -48,6 +48,7 @@ func writeConfig(t *testing.T, cfg Config) string {
 }
 
 func TestJoinRefusesBadArgs(t *testing.T) {
+	t.Setenv("CELA_VERSION", "v1") // tests have no default version
 	logPath := fakeSSH(t)
 	twoNodes := writeConfig(t, Config{Endpoints: []string{"https://a:8443", "https://b:8443"}, AdminKey: "k"})
 	missing := filepath.Join(t.TempDir(), "missing")
@@ -65,8 +66,9 @@ func TestJoinRefusesBadArgs(t *testing.T) {
 		{"empty host", []string{"--from", "root@m1", "root@"}, "invalid host target"},
 		{"missing binary", []string{"--from", "root@m1", "--binary", missing, "root@w1"}, "invalid --binary"},
 		{"empty config path", []string{"--from", "root@m1", "--config", "", "root@w1"}, "--config path is required"},
-		{"missing config", []string{"--from", "root@m1", "--config", missing, "root@w1"}, "load config"},
-		{"two endpoints", []string{"--from", "root@m1", "--config", twoNodes, "root@w1"}, "1 or 3 control nodes"},
+		{"missing config", []string{"--from", "root@m1", "--config", missing, "root@10.0.0.11"}, "load config"},
+		{"SSH alias as worker", []string{"--from", "root@m1", "--config", missing, "root@no-such-host.invalid"}, `host "no-such-host.invalid" does not resolve`},
+		{"two endpoints", []string{"--from", "root@m1", "--config", twoNodes, "root@10.0.0.11"}, "1 or 3 control nodes"},
 		{"reset is not a flag", []string{"--from", "root@m1", "--reset", "root@w1"}, "flag provided but not defined"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -80,6 +82,7 @@ func TestJoinRefusesBadArgs(t *testing.T) {
 
 // Goes through Run, so it also covers the command wiring and that S3 is checked before SSH.
 func TestJoinRequiresS3(t *testing.T) {
+	t.Setenv("CELA_VERSION", "v1") // tests have no default version
 	logPath := fakeSSH(t)
 	srv := httptest.NewTLSServer(http.NotFoundHandler())
 	defer srv.Close()
@@ -88,7 +91,7 @@ func TestJoinRequiresS3(t *testing.T) {
 		CACert:    string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})),
 		AdminKey:  "k",
 	})
-	wantErr(t, Run([]string{"--config", path, "join", "--from", "root@m1", "root@w1"}),
+	wantErr(t, Run([]string{"--config", path, "join", "--from", "root@m1", "root@10.0.0.11"}),
 		"S3 must be configured before joining worker nodes (run: cela s3 set ...)")
 	if log, err := os.ReadFile(logPath); err == nil {
 		t.Errorf("contacted a host: %s", log)
