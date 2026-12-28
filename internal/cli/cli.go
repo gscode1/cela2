@@ -118,6 +118,9 @@ func cmdApply(c *apiClient, args []string) error {
 		return err
 	}
 	fmt.Printf("%s  %s  node=%s  box=%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID)
+	if sb.Error != "" {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", sb.Name, sb.Error)
+	}
 	return nil
 }
 
@@ -407,7 +410,15 @@ func cmdList(c *apiClient, _ []string) error {
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID, port, sb.Image)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, sb := range list {
+		if sb.Error != "" {
+			fmt.Fprintf(os.Stderr, "%s: %s\n", sb.Name, sb.Error)
+		}
+	}
+	return nil
 }
 
 func cmdNodes(c *apiClient, args []string) error {
@@ -420,13 +431,19 @@ func cmdNodes(c *apiClient, args []string) error {
 	}
 	now := time.Now()
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tROLE\tAPI\tLAST_SEEN")
+	fmt.Fprintln(tw, "NAME\tROLE\tSANDBOXES\tMEMORY\tAPI\tLAST_SEEN")
 	for _, n := range list {
 		role := n.Role
 		if role == "" {
 			role = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", n.Name, role, n.APIURL, formatAge(n.UpdatedAt, now))
+		// Control-only nodes and nodes running an older version report no budget.
+		sandboxes, memory := "-", "-"
+		if n.MemBudgetMiB > 0 {
+			sandboxes = fmt.Sprintf("%d", n.Sandboxes)
+			memory = fmt.Sprintf("%d/%d MiB", n.MemReservedMiB, n.MemBudgetMiB)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, role, sandboxes, memory, n.APIURL, formatAge(n.UpdatedAt, now))
 	}
 	return tw.Flush()
 }

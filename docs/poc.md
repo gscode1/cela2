@@ -106,7 +106,9 @@ The diagram shows three control nodes. Workers run the same two units without et
 
 **Inbound HTTP.** Cookies set by a sandbox are scoped to `/v1/sandboxes/<name>/http/`, because all sandboxes share the API host; `cela port-forward` strips that prefix again. Go's `ServeMux` redirects paths containing `//` to the cleaned path.
 
-**Memory.** BoxLite's `WithMemory` caps KVM guest RAM only; `cela-sandbox` writes host cgroup v2 `memory.max` on `/sys/fs/cgroup/boxlite/<id>` (and an aggregate cap on `/sys/fs/cgroup/boxlite/memory.max`), separate from `cela.service`. `cela.service` sets `OOMScoreAdjust=-500`, so a sandbox that uses too much memory cannot take etcd down with it.
+**Memory.** BoxLite's `WithMemory` caps KVM guest RAM only; `cela-sandbox` writes host cgroup v2 `memory.max` on `/sys/fs/cgroup/boxlite/<id>` (and an aggregate cap, the memory budget below, on `/sys/fs/cgroup/boxlite/memory.max`), separate from `cela.service`. `cela.service` sets `OOMScoreAdjust=-500`, so a sandbox that uses too much memory cannot take etcd down with it.
+
+Each node that runs sandboxes has a memory budget of `max(MemTotal - 768, 512)` MiB. The same budget sets the aggregate cgroup cap and limits what the node claims: each sandbox is charged its `memory` + 64 MiB, and a node does not claim one that does not fit. `cela server --memory-budget-mib` overrides only the claim check. Nodes decide on their own, without a central scheduler: the random delay before a claim grows with the node's memory use, so less-full nodes usually win. `cela nodes` shows each node's sandbox count and reserved/budget memory, derived from active claims. A sandbox that fits on no node stays `pending`, and `cela apply`, `cela run` and `cela list` show the reason. Only memory is checked at claim time, not CPU or disk.
 
 **Logs.** `cela logs` attaches to the sandbox's main execution output (via BoxLite's execution attach API) and forwards over mTLS if the CLI connects to a machine that does not currently own the sandbox.
 

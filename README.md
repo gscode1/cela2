@@ -110,7 +110,7 @@ Workers add capacity without joining the etcd quorum. They need S3, because thei
 cela init root@control1                     # or 3 control nodes; add --control-only to run no sandboxes on them
 cela s3 set --endpoint http://<minio-host>:9000 --bucket cela-state
 cela join --from root@control1 root@worker1 root@worker2
-cela nodes                                  # name, role, API URL, last heartbeat
+cela nodes                                  # name, role, sandboxes, memory, API URL, last heartbeat
 ```
 
 - `--from` names any control node. `cela join` copies the cluster keys from it over SSH and stops if its CA differs from the one in your config.
@@ -246,8 +246,10 @@ Additional failover checks from Steps 3–4:
 - All nodes share one site, and the S3 endpoint must stay available (3 control nodes or any worker).
 - With a single control node, workers depend on it: if it is down for more than about 8–11 s, all worker sandboxes stop (self-fence) until it returns. Use 3 control nodes to survive the loss of one.
 - Workers hold all cluster keys (CA key, admin key, and secrets key), so root on any worker is as powerful as root on a control node.
-- Every node that runs sandboxes pre-pulls the image of every running sandbox. Disk use grows on all of them, and many nodes can hit registry rate limits. Pin images by digest, because `:latest` can resolve differently per node.
-- Nothing checks whether a node has enough free RAM before it starts a sandbox, so nodes can be overcommitted.
+- Every node that runs sandboxes pre-pulls the image of every running sandbox, even while the node is full. It skips only sandboxes that need more RAM than its whole budget. Disk use grows on all of them, and many nodes can hit registry rate limits. Pin images by digest, because `:latest` can resolve differently per node.
+- Each node that runs sandboxes enforces its own RAM budget of `max(MemTotal - 768 MiB, 512 MiB)`, charges every sandbox its `memory` + 64 MiB, and claims later the fuller it is, so less-full nodes usually win. There is no central scheduler, so placement is not optimal.
+- Only memory is checked before a claim, not CPU or disk. A sandbox that does not fit stays `pending`, and `cela apply`, `cela run`, and `cela list` show the reason.
+- `--memory-budget-mib` on `cela server` overrides only this check, not the host cgroup cap. Re-running `cela init` or `cela join` overwrites hand-edited systemd units, including this flag.
 - Tested on ARM64 CentOS Stream 10 VMs; x86-64 and the local Lima setup (`demo/try-local.sh`) have not been tested yet.
 - `demo/researcher.yaml` unlinks `/state/.committed` before writing `.commit` to avoid stale guest virtio-fs dentry caching.
 - Similar projects exist: CubeSandbox, OpenShell, Agent Substrate, microsandbox, Matchlock, agentkernel, and Kubernetes Agent Sandbox.

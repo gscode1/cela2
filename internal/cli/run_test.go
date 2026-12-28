@@ -4,11 +4,13 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gscode1/cela2/internal/model"
 )
@@ -198,6 +200,27 @@ func TestRunFollowWaitsForStart(t *testing.T) {
 			}
 			if logs != tt.wantLogs {
 				t.Errorf("logs requested %d times, want %d", logs, tt.wantLogs)
+			}
+		})
+	}
+}
+
+func TestRunFollowTimeout(t *testing.T) {
+	old := followStartTimeout
+	followStartTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { followStartTimeout = old })
+
+	for name, tt := range map[string]struct{ list, want string }{
+		"with reason": {`[{"name":"box","status":"pending","error":"needs 9000 MiB"}]`,
+			"sandbox box has not started yet (needs 9000 MiB); follow it later with: cela logs box -f"},
+		"without reason": {`[{"name":"box","status":"pending"}]`,
+			"sandbox box has not started yet; follow it later with: cela logs box -f"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := startAPI(t, http.StatusOK, tt.list)
+			err := followNewSandbox(c, model.Sandbox{Name: "box", Status: model.StatusPending}, "", io.Discard)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("err = %v, want %q", err, tt.want)
 			}
 		})
 	}
