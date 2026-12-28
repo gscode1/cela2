@@ -1,4 +1,4 @@
-# Cela 2.0 (`v0.1.0-alpha.1`)
+# Cela 2.0 (`v0.1.0-alpha.2`)
 
 A Kubernetes-free microVM agent sandbox platform running on 1 or 3 Linux control nodes plus any number of worker nodes, with embedded etcd, a live egress grant and secret-injection proxy, monotonic claim failover, and S3-backed `/state` saves.
 
@@ -14,7 +14,9 @@ cela init root@<vm-ip>     # or: cela init ubuntu@<vm-ip>  (auto-installs bwrap,
 cela demo
 ```
 
-`install.sh` downloads `v0.1.0-alpha.1` (override with `CELA_VERSION`), verifies `SHA256SUMS`, and installs to `~/.local/bin`, which must be on your `PATH`. Until releases are published, [build from source](#build-from-source) and pass `--binary` to `cela init`.
+`install.sh` downloads `v0.1.0-alpha.2` (override with `CELA_VERSION`), verifies `SHA256SUMS`, and installs to `~/.local/bin`. It warns you if that directory is not on your `PATH`.
+
+A released `cela` downloads the matching node binary automatically. A CLI [built from source](#build-from-source) has no default release, so pass `--binary`, `--version`, or `--base-url` to `cela init` and `cela join`.
 
 To run your own agent without writing YAML:
 
@@ -29,16 +31,15 @@ Applying a sandbox again (`cela run` or `cela apply`) restarts it only if its sp
 From a clone of this repo, with [Lima](https://lima-vm.io) (`brew install lima`) on macOS 15+ and an Apple M3 or newer (older chips have no nested virtualization):
 
 ```bash
-./demo/try-local.sh             # 1 node
-./demo/try-local.sh 3           # 3 nodes with failover, plus MinIO in Docker
+./demo/try-local.sh             # 1 node in the VM cela-1
 cela demo
-./demo/try-local.sh --destroy   # delete the VMs and the cela-minio container
+./demo/try-local.sh --destroy   # delete the VM
 ```
 
-- Set `CELA_LINUX_BIN` to use a node binary you built, or `CELA_BASE_URL` to download from another location.
-- Like any `cela init`, it overwrites `~/.config/cela/config.yaml`. Set `CELA_CONFIG` to keep an existing cluster's config.
-- Run `--destroy` before switching between 1 and 3 nodes.
-- 3-node mode publishes MinIO on port 9000 of all host interfaces with fixed demo credentials. Use it only on a trusted network.
+- With a `cela` built from source, set `CELA_LINUX_BIN` (a node binary you built), `CELA_VERSION` (a release to download), or `CELA_BASE_URL` (another download location).
+- Like any `cela init`, it replaces `~/.config/cela/config.yaml` and backs up a different cluster's config to `config.yaml.bak`. Set `CELA_CONFIG` to write to another file.
+- The VM skips Lima's `nerdctl` download, and `cela init` installs `bwrap` in it.
+- It is a single node without failover. The VM's address is not reachable from other VMs, so use real machines for 3 nodes or workers.
 - On Linux, run `cela init` against any VM with `/dev/kvm`. The Lima template uses Apple's `vz` driver.
 
 ## Architecture
@@ -55,10 +56,11 @@ No `nftables` rules, no per-sandbox network namespaces, no Kubernetes, and no se
 ## Prerequisites
 
 - **1 or 3 control nodes, plus 0 or more workers:** Linux machines with `/dev/kvm` (not needed with `--control-only`), cgroup v2, systemd, and SSH access as root or as a user with passwordless `sudo`. `cela init` and `cela join` install `bubblewrap` (`bwrap`) if it is missing.
+  - glibc 2.34 or newer: Ubuntu 22.04+, Debian 12+, or RHEL 9+ / CentOS Stream 9+.
   - All nodes need the same CPU architecture.
   - PoC tested on 3 ARM64 CentOS Stream 10 VMs (SELinux Enforcing, glibc 2.39) in UTM on Apple Silicon.
   - On ARM64 CentOS Stream 10, `cela` automatically extracts the raw `KERNEL_BUNDLE` ARM64 `Image` from `libkrunfw.so.5.4.0` and boots BoxLite via `custom-kernel`.
-- **1 S3-compatible bucket** (MinIO, R2, S3, etc.) reachable from all machines, needed with 3 control nodes or any worker. A single node without workers keeps state locally.
+- **1 S3-compatible bucket** (MinIO, R2, S3, etc.), needed with 3 control nodes or any worker. The bucket must already exist, and its endpoint must be reachable from the nodes, not just from your laptop. A single node without workers keeps state locally.
 - **Firewall:** allow `:2379` (etcd clients) and `:2380` (etcd peers, 3 control nodes only) only between cluster nodes. Every control node opens `:2379`, even without workers. Both ports require a certificate from the cluster CA. Your laptop and all nodes need `:8443`.
 - **Laptop CLI:** pure Go (`CGO_ENABLED=0`), no BoxLite or etcd linked.
 
@@ -72,6 +74,8 @@ CGO_ENABLED=0 go build -o ./cela ./cmd/cela
 CGO_ENABLED=1 go build -o ./cela-linux-arm64 ./cmd/cela
 ```
 
+Install your node binary with `cela init --binary ./cela-linux-arm64 ...`, or pass `--version <tag>` or `--base-url <url>` to download one.
+
 ## 3-node cluster setup
 
 Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover. To add more machines later, see [Adding worker nodes](#adding-worker-nodes-cela-join); going from 1 to 3 control nodes in place is not supported.
@@ -82,8 +86,10 @@ cela s3 set --endpoint http://<minio-host>:9000 --bucket cela-state
 cela demo
 ```
 
-- `cela init` downloads the node binary from the release. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64` for a local build. `--binary` is required until releases are published.
-- It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs both units, starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`).
+- A fresh 3-node `cela init` reminds you to run `cela s3 set`. Until you do, `cela demo` fails fast on any multi-node or control-only cluster.
+- A released `cela init` downloads the matching node binary. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64`; a source build requires one of them. Downloads are cached on your laptop, and their SHA-256 is checked again on every use.
+- It checks that every host name resolves before installing anything (use IP addresses or DNS names, not SSH config aliases), and uploads the binary with `scp -C`, showing progress.
+- It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs both units, starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`). If that file belongs to a different cluster, it is first backed up to `config.yaml.bak`.
 - The etcd ports `:2379` and `:2380` listen on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps them on loopback. Clients and peers need a certificate from the cluster CA.
 - Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's. It also refuses a worker node, and a host list that differs from the cluster's existing control nodes.
 - Re-running it is also how you upgrade. It writes all files first, then restarts one node at a time and waits for each to become healthy. With 3 nodes, it restarts nodes that are down first, and a healthy one only while the other two are healthy. Sandboxes on a restarting node restart from their last save.

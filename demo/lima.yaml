@@ -14,14 +14,12 @@ images:
   - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
     arch: "x86_64"
 
-# Gives each VM an IP reachable from the host and the other VMs, without socket_vmnet.
+# Gives the VM an IP reachable from the host, without socket_vmnet. Other guests cannot reach it,
+# so this template is only for single-node local testing.
 networks:
   - vzNAT: true
 
-provision:
-  - mode: system
-    script: |
-      #!/bin/bash
-      set -eu
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get update -qq && apt-get install -y -qq bubblewrap
+# Cela does not use containerd. This skips Lima's ~150 MB nerdctl-full download.
+containerd:
+  system: false
+  user: false

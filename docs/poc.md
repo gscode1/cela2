@@ -52,13 +52,17 @@ cela secret set anthropic-key --host api.anthropic.com --header x-api-key
 cela s3 set --endpoint https://s3.example.com --bucket cela-state
 ```
 
-- `install.sh` installs a fixed version and verifies its checksum. The repository name is a placeholder.
+- `install.sh` installs a fixed version, verifies its checksum, and warns if the install directory is not on `PATH`.
 - The laptop CLI is pure Go (built without BoxLite/CGO or etcd), so it runs cleanly on macOS and Linux.
-- `init` uses the laptop's normal `ssh`. It checks each machine, installs the Linux x86-64 binary (from releases, or via `--binary` during local development), creates the keys and certificates (or reuses the existing keys, stopping if they are unreadable or differ between machines), and starts both systemd units (`cela.service` and `cela-sandbox.service`).
+- `init` uses the laptop's normal `ssh`. It checks that host names resolve, checks each machine, installs the Linux binary for its architecture, creates the keys and certificates (or reuses the existing keys, stopping if they are unreadable or differ between machines), and starts both systemd units (`cela.service` and `cela-sandbox.service`).
+- A released CLI downloads the matching node binary, and a source build needs `--binary`, `--version`, or `--base-url`. Verified downloads are cached and their SHA-256 is checked again on each use. Uploads use `scp -C` and show progress.
+- The machines need glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+).
+- The S3 bucket must already exist and be reachable from the machines, not just the laptop. A fresh 3-node `init` reminds you to run `s3 set`, and `cela demo` fails fast without S3 on a multi-node or control-only cluster.
 - `cela join --from root@machine1 root@worker1` adds workers once S3 is set, using the same checks and binary. `cela nodes` lists all nodes. `init --control-only` sets up control nodes that run no sandboxes and need no KVM.
 - Re-running `init` or `join` upgrades nodes in place: files first, then a restart of one node at a time. Going from 1 to 3 control nodes in place is refused.
 - `secret set` and `s3 set` ask for the secret values (including S3 access key and secret key), so they never appear in shell history.
-- The laptop keeps one config file with the addresses of the control nodes, the CA certificate and the admin key. If one machine is down, the CLI tries the next.
+- The laptop keeps one config file with the addresses of the control nodes, the CA certificate and the admin key. If one machine is down, the CLI tries the next. `init` backs up a different cluster's config to `config.yaml.bak` before replacing it.
+- `demo/try-local.sh` sets up one node in a local Lima VM, without S3 or failover.
 
 ## How it works
 
