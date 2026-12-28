@@ -94,11 +94,12 @@ func TestStageBinaryCommand(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		name, binary string
-		ok           bool
+		err          string
 	}{
 		// Like the real command, it prints its flags to stderr and exits with 1.
-		{"runs", "#!/bin/sh\n[ \"$*\" = 'server -h' ] && echo '  -advertise-url string' >&2\nexit 1\n", true},
-		{"glibc mismatch", "#!/bin/sh\necho \"version 'GLIBC_2.38' not found\" >&2\nexit 1\n", false},
+		{"runs", "#!/bin/sh\n[ \"$*\" = 'server -h' ] && printf '  -advertise-url string\\n  -etcd-client-url string\\n' >&2\nexit 1\n", ""},
+		{"older release", "#!/bin/sh\necho '  -advertise-url string' >&2\nexit 1\n", "older than this cela CLI"},
+		{"glibc mismatch", "#!/bin/sh\necho \"version 'GLIBC_2.38' not found\" >&2\nexit 1\n", "GLIBC_2.38"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -113,17 +114,17 @@ func TestStageBinaryCommand(t *testing.T) {
 				t.Error("uploaded file left behind")
 			}
 			st, statErr := os.Stat(staged)
-			if tt.ok {
+			if tt.err == "" {
 				if err != nil || statErr != nil || st.Mode().Perm() != 0o755 {
 					t.Errorf("run = %q, %v; staged = %v, %v", out, err, st, statErr)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(string(out), "GLIBC_2.38") {
-				t.Errorf("run = %q, %v; want the loader error", out, err)
+			if err == nil || !strings.Contains(string(out), tt.err) {
+				t.Errorf("run = %q, %v; want %q", out, err, tt.err)
 			}
 			if statErr == nil {
-				t.Error("broken binary left behind")
+				t.Error("refused binary left behind")
 			}
 		})
 	}
@@ -228,6 +229,228 @@ func TestDownloadVerifiedBinaryMissingEntry(t *testing.T) {
 		t.Error("binary downloaded without a checksum to verify it against")
 	}
 	assertNoBinary(t, dir)
+}
+
+func TestDownloadVerifiedBinaryRechecksCache(t *testing.T) {
+	binary := []byte("fake binary")
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		if r.URL.Path == "/SHA256SUMS" {
+			fmt.Fprintf(w, "%x  cela-linux-arm64\n", sha256.Sum256(binary))
+			return
+		}
+		_, _ = w.Write(binary)
+	}))
+	defer srv.Close()
+	dir := filepath.Join(t.TempDir(), "not", "created", "yet")
+	dest := filepath.Join(dir, "cela-linux-arm64")
+
+	for _, tt := range []struct {
+		name     string
+		tamper   bool
+		requests string
+		out      string
+	}{
+		{"empty cache", false, "/SHA256SUMS /cela-linux-arm64", "downloading " + srv.URL + "/cela-linux-arm64\n"},
+		{"valid", false, "/SHA256SUMS", "using cached " + dest + "\n"},
+		{"tampered", true, "/SHA256SUMS /cela-linux-arm64", "downloading " + srv.URL + "/cela-linux-arm64\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requests = nil
+			if tt.tamper {
+				if err := os.WriteFile(dest, []byte("tampered"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var path string
+			out, err := captureStdout(t, func() (err error) {
+				path, err = downloadVerifiedBinary(srv.URL, "arm64", dir)
+				return err
+			})
+			if err != nil || path != dest || out != tt.out {
+				t.Errorf("got %q, %v, output %q; want %q, output %q", path, err, out, dest, tt.out)
+			}
+			if got := strings.Join(requests, " "); got != tt.requests {
+				t.Errorf("requests = %q, want %q", got, tt.requests)
+			}
+			if data, err := os.ReadFile(dest); err != nil || !bytes.Equal(data, binary) {
+				t.Errorf("content = %q, %v", data, err)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Errorf("files left behind: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestReleaseCacheDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", "")
+	seen := make(map[string]bool)
+	for _, url := range []string{"https://a/v1", "https://b/v1", "https://a/v2"} {
+		dir, temp, err := releaseCacheDir(url)
+		if err != nil || temp || !strings.HasPrefix(dir, home) || seen[dir] {
+			t.Errorf("releaseCacheDir(%q) = %q, %v, %v; want a new path in %s", url, dir, temp, err, home)
+		}
+		seen[dir] = true
+		if again, _, _ := releaseCacheDir(url + "/"); again != dir {
+			t.Errorf("%s/: got %q, want %q", url, again, dir)
+		}
+	}
+
+	t.Setenv("HOME", "") // makes os.UserCacheDir fail
+	dir, temp, err := releaseCacheDir("https://a/v1")
+	if err != nil || !temp {
+		t.Fatalf("without a cache dir: %q, %v, %v; want a temporary one", dir, temp, err)
+	}
+	defer os.RemoveAll(dir)
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		t.Errorf("temporary dir: %v, %v", st, err)
+	}
+}
+
+func TestBinarySourceValidate(t *testing.T) {
+	if defaultVersion != "" {
+		t.Errorf("source builds must have no default version, got %q", defaultVersion)
+	}
+	err := (&binarySource{}).validate()
+	for _, want := range []string{"built from source", "--binary <path>", "--version <tag>", "--base-url <url>"} {
+		wantErr(t, err, want)
+	}
+	for _, b := range []binarySource{{path: os.Args[0]}, {version: "v1"}, {baseURL: "https://a"}} {
+		if err := b.validate(); err != nil {
+			t.Errorf("%+v: %v", b, err)
+		}
+	}
+}
+
+func TestInitRefusesUnresolvableHost(t *testing.T) {
+	logPath := fakeSSH(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	err := cmdInit(cfgPath, []string{"--version", "v1", "root@10.0.0.1", "root@10.0.0.2", "root@no-such-host.invalid"})
+	wantErr(t, err, `host "no-such-host.invalid" does not resolve`)
+	if log, err := os.ReadFile(logPath); err == nil {
+		t.Errorf("contacted a host: %s", log)
+	}
+}
+
+func TestCheckResolvableHost(t *testing.T) {
+	noLookup := func(host string) ([]string, error) {
+		t.Errorf("looked up %s", host)
+		return nil, nil
+	}
+	for _, ip := range []string{"192.168.7.69", "fd00::1"} {
+		if err := checkResolvableHost(ip, noLookup); err != nil {
+			t.Errorf("%s: %v", ip, err)
+		}
+	}
+	if err := checkResolvableHost("cela-1.lan", func(string) ([]string, error) { return []string{"10.0.0.1"}, nil }); err != nil {
+		t.Errorf("resolvable: %v", err)
+	}
+	for _, lookupErr := range []error{errors.New("no such host"), nil} {
+		err := checkResolvableHost("m1", func(string) ([]string, error) { return nil, lookupErr })
+		wantErr(t, err, `host "m1" does not resolve (SSH config aliases cannot be advertised to peers; pass an IP address or DNS name)`)
+	}
+}
+
+func TestBackupConfigIfDifferentCA(t *testing.T) {
+	keys, err := generateClusterKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := generateClusterKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCA := func(pem []byte) string {
+		path := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(path, pem, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	config := func(caCert string) string {
+		path := writeConfig(t, Config{Endpoints: []string{"https://a:8443"}, CACert: caCert, AdminKey: "old"})
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	for _, tt := range []struct {
+		name, content string // no file if content is empty
+		backup        bool
+	}{
+		{"missing", "", false},
+		{"same CA", config(string(keys.caCertPEM)), false},
+		{"same CA by path", config(writeCA(keys.caCertPEM)), false},
+		{"different CA", config(string(other.caCertPEM)), true},
+		{"different CA by path", config(writeCA(other.caCertPEM)), true},
+		{"no CA", config(""), true},
+		{"not YAML", "\tadmin_key: [", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if tt.content != "" {
+				if err := os.WriteFile(path, []byte(tt.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got string
+			out, err := captureStdout(t, func() (err error) {
+				got, err = backupConfigIfDifferentCA(path, keys.caCert)
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tt.backup {
+				if _, err := os.Stat(path + ".bak"); got != "" || out != "" || !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("got %q, output %q, stat %v; want no backup", got, out, err)
+				}
+				return
+			}
+			if got != path+".bak" || out != "backed up previous config to "+got+"\n" {
+				t.Errorf("got %q, output %q", got, out)
+			}
+			if data, err := os.ReadFile(path + ".bak"); err != nil || string(data) != tt.content {
+				t.Errorf("backup = %q, %v; want %q", data, err, tt.content)
+			}
+			if st, err := os.Stat(path + ".bak"); err != nil || st.Mode().Perm() != 0o600 {
+				t.Errorf("backup stat = %v, %v; want mode 600", st, err)
+			}
+		})
+	}
+}
+
+// Loopback fails at once: even if something listens on :8443 here, its certificate is not from this CA.
+func TestWaitClusterHealthListsPendingEndpoints(t *testing.T) {
+	keys, err := generateClusterKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = waitClusterHealth([]initNode{{host: "localhost"}, {host: "::1"}, {host: "127.0.0.1"}}, keys.caCertPEM, time.Millisecond)
+	if err == nil {
+		t.Fatal("err = nil, want a timeout")
+	}
+	lines := strings.Split(err.Error(), "\n")
+	want := []string{
+		"timed out waiting for cluster health:",
+		"  https://127.0.0.1:8443: ",
+		"  https://[::1]:8443: ",
+		"  https://localhost:8443: ",
+		"check 'journalctl -u cela.service' on the node(s) and ensure firewall allows TCP :8443 (and :2380/:2379 between nodes)",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("err = %v, want %d lines", err, len(want))
+	}
+	for i, line := range lines {
+		if !strings.HasPrefix(line, want[i]) || strings.Contains(line, "not checked") {
+			t.Errorf("line %d = %q, want prefix %q and a cause", i, line, want[i])
+		}
+	}
 }
 
 // keyFiles returns freshly generated key files as they are stored on a node.
@@ -689,9 +912,9 @@ func TestInstallNode(t *testing.T) {
 			log := string(raw)
 
 			// Each step must come after the one before it.
-			steps := []string{"scp ", "server -h", "mkdir -p /var/lib/cela/pki", "mv -f /usr/local/bin/.cela.new", "ExecStart=/usr/local/bin/cela server --test-flag\n", "daemon-reload", "systemctl enable cela.service"}
+			steps := []string{"scp ", " -C /tmp/cela root@10.0.0.1:", "server -h", "mkdir -p /var/lib/cela/pki", "mv -f /usr/local/bin/.cela.new", "ExecStart=/usr/local/bin/cela server --test-flag\n", "daemon-reload", "systemctl enable cela.service"}
 			if tt.spec.reset {
-				steps = append(steps[:2:2], append([]string{"systemctl stop cela-sandbox.service cela.service", "rm -rf /var/lib/cela "}, steps[2:]...)...)
+				steps = append(steps[:3:3], append([]string{"systemctl stop cela-sandbox.service cela.service", "rm -rf /var/lib/cela "}, steps[3:]...)...)
 			}
 			pos := 0
 			for _, step := range steps {
