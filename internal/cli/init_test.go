@@ -358,3 +358,189 @@ func TestScpTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestPathExistsCommand(t *testing.T) {
+	if got := pathExistsCommand("/etc/x", true); !strings.HasPrefix(got, "sudo -n sh -c ") {
+		t.Errorf("sudo command = %q", got)
+	}
+	path := filepath.Join(t.TempDir(), "it's a dir")
+	for _, want := range []string{"no", "yes"} {
+		if out, err := exec.Command("sh", "-c", pathExistsCommand(path, false)).Output(); err != nil || string(out) != want {
+			t.Errorf("output = %q, %v; want %q", out, err, want)
+		}
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHostCheckScript(t *testing.T) {
+	for _, requireSandbox := range []bool{true, false} {
+		script := hostCheckScript(requireSandbox)
+		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+			t.Errorf("requireSandbox=%v: syntax error: %v: %s", requireSandbox, err, out)
+		}
+		for _, sandboxOnly := range []string{"/dev/kvm", "bwrap", "bubblewrap"} {
+			if got := strings.Contains(script, sandboxOnly); got != requireSandbox {
+				t.Errorf("requireSandbox=%v: contains %s = %v", requireSandbox, sandboxOnly, got)
+			}
+		}
+		for _, always := range []string{"cgroup.controllers", "sudo -n true", "hostname -s", "uname -m"} {
+			if !strings.Contains(script, always) {
+				t.Errorf("requireSandbox=%v: missing %s", requireSandbox, always)
+			}
+		}
+	}
+}
+
+func TestCheckExistingEtcd(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		nodes    int
+		etcd     string // targets with etcd data
+		existing bool
+		err      string
+	}{
+		{"fresh 1 node", 1, "", false, ""},
+		{"upgrade 1 node", 1, "n1", true, ""},
+		{"fresh 3 nodes", 3, "", false, ""},
+		{"upgrade 3 nodes", 3, "n1 n2 n3", true, ""},
+		{"1 to 3", 3, "n1", false, "n1 already runs etcd but n2, n3 does not"},
+		{"2 of 3", 3, "n1 n3", false, "n1, n3 already runs etcd but n2 does not"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes := []initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}[:tt.nodes]
+			existing, err := checkExistingEtcd(nodes, func(n initNode, path string) (bool, error) {
+				if path != "/var/lib/cela/etcd" {
+					t.Errorf("checked %s", path)
+				}
+				return strings.Contains(tt.etcd, n.target), nil
+			})
+			if tt.err == "" {
+				if err != nil || existing != tt.existing {
+					t.Errorf("got %v, %v; want %v", existing, err, tt.existing)
+				}
+				return
+			}
+			for _, want := range []string{tt.err, "unsupported", "--reset", "cela join"} {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %v, want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+	if _, err := checkExistingEtcd([]initNode{{target: "n1"}}, func(initNode, string) (bool, error) {
+		return false, errors.New("ssh failed")
+	}); err == nil || !strings.Contains(err.Error(), "ssh failed") {
+		t.Errorf("failed check: err = %v", err)
+	}
+}
+
+func TestExecStart(t *testing.T) {
+	const base = "/usr/local/bin/cela server --name cela-1 --listen :8443 --advertise-url https://10.0.0.1:8443" +
+		" --secrets-key /etc/cela/secrets.key --data-dir /var/lib/cela --run-dir /run/cela"
+	const cluster = "cela-1=https://10.0.0.1:2380,cela-2=https://10.0.0.2:2380,cela-3=https://10.0.0.3:2380"
+	n := initNode{name: "cela-1", host: "10.0.0.1"}
+	for _, tt := range []struct{ name, got, want string }{
+		{"1 node", controlExecStart(n, "", false),
+			base + " --etcd-client-url https://10.0.0.1:2379 --allow-local-state"},
+		{"1 node control-only", controlExecStart(n, "", true),
+			base + " --etcd-client-url https://10.0.0.1:2379 --control-only"},
+		{"3 nodes", controlExecStart(n, cluster, false),
+			base + " --etcd-client-url https://10.0.0.1:2379 --peer-url https://10.0.0.1:2380 --initial-cluster " + cluster + " --peer-tls"},
+		{"3 nodes control-only", controlExecStart(n, cluster, true),
+			base + " --etcd-client-url https://10.0.0.1:2379 --peer-url https://10.0.0.1:2380 --initial-cluster " + cluster + " --peer-tls --control-only"},
+		{"worker", workerExecStart(n, []string{"https://10.0.0.2:2379", "https://10.0.0.3:2379"}),
+			base + " --etcd-endpoints https://10.0.0.2:2379,https://10.0.0.3:2379"},
+	} {
+		if tt.got != tt.want {
+			t.Errorf("%s:\n got %s\nwant %s", tt.name, tt.got, tt.want)
+		}
+	}
+	v6 := controlExecStart(initNode{name: "cela-1", host: "fd00::1"}, "", false)
+	if !strings.Contains(v6, "--advertise-url https://[fd00::1]:8443") || !strings.Contains(v6, "--etcd-client-url https://[fd00::1]:2379") {
+		t.Errorf("IPv6 = %s", v6)
+	}
+}
+
+func TestRestartCelaCommand(t *testing.T) {
+	if got := restartCelaCommand(true, true); got != "sudo -n systemctl restart cela.service" {
+		t.Errorf("with sandboxes = %q", got)
+	}
+	want := "systemctl disable --now cela-sandbox.service 2>/dev/null || true; systemctl restart cela.service"
+	if got := restartCelaCommand(false, false); got != want {
+		t.Errorf("control-only = %q", got)
+	}
+}
+
+// fakeSSH puts ssh and scp stubs on PATH that only log their arguments and stdin.
+func fakeSSH(t *testing.T) (logPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	logPath = filepath.Join(dir, "log")
+	for name, script := range map[string]string{
+		"ssh": "#!/bin/sh\necho \"$*\" >> \"$CELA_TEST_LOG\"\ncat >> \"$CELA_TEST_LOG\"\n",
+		"scp": "#!/bin/sh\necho \"scp $*\" >> \"$CELA_TEST_LOG\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CELA_TEST_LOG", logPath)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	return logPath
+}
+
+func TestInstallNode(t *testing.T) {
+	keys, err := generateClusterKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := initNode{target: "root@10.0.0.1", host: "10.0.0.1", name: "cela-1", binPath: "/tmp/cela"}
+	for _, tt := range []struct {
+		name string
+		spec nodeInstallSpec
+	}{
+		{"upgrade", nodeInstallSpec{execStart: "/usr/local/bin/cela server --test-flag", sandbox: true}},
+		{"control-only", nodeInstallSpec{execStart: "/usr/local/bin/cela server --test-flag"}},
+		{"reset", nodeInstallSpec{execStart: "/usr/local/bin/cela server --test-flag", sandbox: true, reset: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logPath := fakeSSH(t)
+			if err := installNode(n, keys, tt.spec); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			log := string(raw)
+
+			// Each step must come after the one before it.
+			steps := []string{"scp ", "server -h", "mkdir -p /var/lib/cela/pki", "mv -f /usr/local/bin/.cela.new", "ExecStart=/usr/local/bin/cela server --test-flag\n", "daemon-reload", "systemctl enable cela.service"}
+			if tt.spec.reset {
+				steps = append(steps[:2:2], append([]string{"systemctl stop cela-sandbox.service cela.service", "rm -rf /var/lib/cela "}, steps[2:]...)...)
+			}
+			pos := 0
+			for _, step := range steps {
+				i := strings.Index(log[pos:], step)
+				if i < 0 {
+					t.Fatalf("%q missing or out of order", step)
+				}
+				pos += i
+			}
+			if strings.Contains(log, "systemctl restart") || strings.Contains(log, "systemctl start") {
+				t.Error("installNode must leave starting services to the caller")
+			}
+			if !tt.spec.reset && (strings.Contains(log, "systemctl stop") || strings.Contains(log, "rm -rf")) {
+				t.Error("services stopped or data wiped without --reset")
+			}
+			if got := strings.Contains(log, "ExecStart=/usr/local/bin/cela sandbox"); got != tt.spec.sandbox {
+				t.Errorf("sandbox unit written = %v, want %v", got, tt.spec.sandbox)
+			}
+			if got := strings.Contains(log, "enable cela.service cela-sandbox.service"); got != tt.spec.sandbox {
+				t.Errorf("sandbox unit enabled = %v, want %v", got, tt.spec.sandbox)
+			}
+		})
+	}
+}

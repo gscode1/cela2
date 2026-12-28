@@ -6,7 +6,7 @@ Status: PoC complete, 27 December 2026 (verified end-to-end on 3 ARM64 CentOS St
 
 > I built agent sandboxes on Kubernetes ([Cela](https://github.com/gscode1/cela)). How much of it did I really need?
 
-Cela 2.0 runs agents in microVMs across three equal machines. If one machine dies, its agents continue on another. There is no Kubernetes and no separate database to run.
+Cela 2.0 runs agents in microVMs on 1 or 3 control nodes plus N workers. The PoC was measured on three equal machines. If one machine dies, its agents continue on another. There is no Kubernetes and no separate database to run.
 
 ## The demo
 
@@ -55,8 +55,10 @@ cela s3 set --endpoint https://s3.example.com --bucket cela-state
 - `install.sh` installs a fixed version and verifies its checksum. The repository name is a placeholder.
 - The laptop CLI is pure Go (built without BoxLite/CGO or etcd), so it runs cleanly on macOS and Linux.
 - `init` uses the laptop's normal `ssh`. It checks each machine, installs the Linux x86-64 binary (from releases, or via `--binary` during local development), creates the keys and certificates (or reuses the existing keys, stopping if they are unreadable or differ between machines), and starts both systemd units (`cela.service` and `cela-sandbox.service`).
+- `cela join --from root@machine1 root@worker1` adds workers once S3 is set, using the same checks and binary. `cela nodes` lists all nodes. `init --control-only` sets up control nodes that run no sandboxes and need no KVM.
+- Re-running `init` or `join` upgrades nodes in place: files first, then a restart of one node at a time. Going from 1 to 3 control nodes in place is refused.
 - `secret set` and `s3 set` ask for the secret values (including S3 access key and secret key), so they never appear in shell history.
-- The laptop keeps one config file with the three addresses, the CA certificate and the admin key. If one machine is down, the CLI tries the next.
+- The laptop keeps one config file with the addresses of the control nodes, the CA certificate and the admin key. If one machine is down, the CLI tries the next.
 
 ## How it works
 
@@ -72,11 +74,13 @@ machine 1          machine 2          machine 3
                     S3 (/state)
 ```
 
+The diagram shows three control nodes. Workers run the same two units without etcd and reach the control nodes' etcd over mTLS on `:2379`. Control-only nodes run `cela` without `cela-sandbox`.
+
 | Part | Choice |
 |---|---|
 | Program | One Go binary on every machine, run as two systemd units: `cela` (API, embedded etcd, egress proxy, image puller) and `cela-sandbox` (BoxLite microVMs in `PrivateNetwork=yes`, bridged to the proxy over a Unix socket) |
-| Records | etcd, built into `cela`. Client API binds to a `0600` Unix domain socket (never TCP); only mTLS peer traffic and the Cela API listen on the LAN. The peer port listens on all interfaces unless the peer URL is loopback (`localhost`, `127.0.0.0/8`, or `::1`) |
-| MicroVMs | BoxLite `v0.18.0` (`BOXLITE_TELEMETRY=off`). `cela` pulls OCI images on the host network (pre-pulled on all three machines on `apply`) and passes local OCI bundles to `cela-sandbox` via `WithRootfsPath`. On CentOS Stream 10 aarch64, `cela-sandbox` boots the raw ARM64 `KERNEL_BUNDLE` extracted from `libkrunfw.so.5` via `custom-kernel` / `SetKernelPath` (avoiding BoxLite's static glibc-2.28 `dlopen` bug) |
+| Records | etcd, built into `cela`. On control nodes only. Local clients use a `0600` Unix domain socket; workers use the mTLS client API on `:2379`, which every control node opens. Three control nodes also use mTLS peer traffic on `:2380`. Both ports require a certificate from the cluster CA and listen on all interfaces unless their URL is loopback (`localhost`, `127.0.0.0/8`, or `::1`) |
+| MicroVMs | BoxLite `v0.18.0` (`BOXLITE_TELEMETRY=off`). `cela` pulls OCI images on the host network (pre-pulled on every node that runs sandboxes on `apply`) and passes local OCI bundles to `cela-sandbox` via `WithRootfsPath`. On CentOS Stream 10 aarch64, `cela-sandbox` boots the raw ARM64 `KERNEL_BUNDLE` extracted from `libkrunfw.so.5` via `custom-kernel` / `SetKernelPath` (avoiding BoxLite's static glibc-2.28 `dlopen` bug) |
 | Network | Kernel-enforced isolation via systemd `PrivateNetwork=yes` on `cela-sandbox`: private `lo` only (no default route, no DNS, no host `127.0.0.1` or LAN, no `nftables`). A small TCP-to-Unix-socket bridge on `cela-sandbox`'s `lo` forwards to `cela`'s egress proxy. The proxy reuses Cela's rule-evaluation and tunnel-tracking design (reading grants from etcd instead of Postgres) plus selective TLS MITM for secret-bearing hosts, with at most 256 concurrent connections per sandbox. Sandboxes receive `HTTP_PROXY`/`HTTPS_PROXY` with a per-sandbox random token |
 | State | One `.tar.gz` copy of `/state` per save in any S3-compatible bucket. etcd records which object name is the latest |
 | Access | One admin key for the CLI, plus an optional token per sandbox that opens only its `/v1/sandboxes/<name>/http/...` route. Machine-to-machine mTLS certificates made by `init` also forward `cela logs` to whichever machine currently owns the sandbox |
@@ -104,9 +108,9 @@ machine 1          machine 2          machine 3
 
 ## Scope
 
-**In:** the four primitives (Sandbox, Grant, Claim, Event), one admin key, and three x86-64 Linux machines with KVM on one network. Authenticated HTTP and WebSocket connections to a sandbox's declared `port`, brokered through the Cela API on `:8443` with the admin key or a per-sandbox inbound token, are now also in scope.
+**In:** the four primitives (Sandbox, Grant, Claim, Event), one admin key, and 1 or 3 control nodes plus N workers: Linux machines with KVM (optional on control-only nodes) and the same CPU architecture on one network. Authenticated HTTP and WebSocket connections to a sandbox's declared `port`, brokered through the Cela API on `:8443` with the admin key or a per-sandbox inbound token, are now also in scope.
 
-**Out:** users and logins, IdP/SSO, RBAC, sandbox-to-sandbox (A2A) grants, passing on grants, pools, containers, subagents, extensions, sleep and wake, drain, public ingress, TLS/DNS management and per-user auth for sandbox connections, more than three machines, credential gateways such as OneCLI, scraping raw kernel-dropped bypass attempts into events (only proxy-denied attempts appear in `events`), OpenTelemetry, RPM and bootc packages, NAT, and any web interface.
+**Out:** users and logins, IdP/SSO, RBAC, sandbox-to-sandbox (A2A) grants, passing on grants, pools, containers, subagents, extensions, sleep and wake, drain, public ingress, TLS/DNS management and per-user auth for sandbox connections, growing from 1 to 3 control nodes in place, credential gateways such as OneCLI, scraping raw kernel-dropped bypass attempts into events (only proxy-denied attempts appear in `events`), OpenTelemetry, RPM and bootc packages, NAT, and any web interface.
 
 **The rule:** if the demo works without it, it is out. New ideas go into `docs/requriments.md`, which is the long-term vision.
 
@@ -155,6 +159,8 @@ Measure Cela and Cela 2.0 on the same hardware, or do not compare them:
 - In the PoC, the `state:` limit is checked on save rather than enforced as a live disk quota.
 - Two copies can overlap briefly in rare cases, such as a frozen machine waking up.
 - Work since the last save is repeated.
-- All three machines share one site, and S3 must stay available.
+- All machines share one site, and S3 must stay available.
+- With one control node, workers stop their sandboxes if it is down for more than about 8–11 s.
+- Workers hold all cluster keys, so they are inside the same trust boundary as control nodes.
 - If the video uses shorter timeouts, say so.
 - Similar projects exist: CubeSandbox, OpenShell, Agent Substrate and Kubernetes Agent Sandbox.

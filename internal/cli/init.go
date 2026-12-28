@@ -47,28 +47,75 @@ var sshBaseArgs = []string{
 	"-o", "ConnectTimeout=5",
 }
 
+// etcdDir exists only on control nodes; workers never run etcd.
+const etcdDir = "/var/lib/cela/etcd"
+
+func (n initNode) apiURL() string {
+	return "https://" + formatURLHost(n.host) + ":8443"
+}
+
+// binarySource holds the flags of init and join that select the node binary.
+type binarySource struct {
+	path    string
+	version string
+	baseURL string
+}
+
+func (b *binarySource) addFlags(fs *flag.FlagSet) {
+	fs.StringVar(&b.path, "binary", "", "path to Linux cela binary to install (default: download the release binary matching each host)")
+	fs.StringVar(&b.version, "version", envOr("CELA_VERSION", defaultVersion), "release version to download (env CELA_VERSION)")
+	fs.StringVar(&b.baseURL, "base-url", os.Getenv("CELA_BASE_URL"), "release download URL (env CELA_BASE_URL, default "+releasesURL+"<version>)")
+}
+
+func (b *binarySource) validate() error {
+	if b.path != "" {
+		if st, err := os.Stat(b.path); err != nil || st.IsDir() {
+			return fmt.Errorf("invalid --binary %q", b.path)
+		}
+	}
+	return nil
+}
+
+// fetch sets binPath on every node, downloading into cacheDir unless --binary was given.
+func (b *binarySource) fetch(nodes []initNode, cacheDir string) error {
+	baseURL := b.baseURL
+	if baseURL == "" {
+		baseURL = releasesURL + b.version
+	}
+	for i := range nodes {
+		if b.path != "" {
+			nodes[i].binPath = b.path
+			continue
+		}
+		arch, err := archFromUname(nodes[i].arch)
+		if err != nil {
+			return fmt.Errorf("%s: %w", nodes[i].target, err)
+		}
+		nodes[i].binPath, err = downloadVerifiedBinary(baseURL, arch, cacheDir)
+		if err != nil {
+			return fmt.Errorf("download binary for %s: %w", nodes[i].target, err)
+		}
+	}
+	return nil
+}
+
 func cmdInit(defaultCfgPath string, args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	binPath := fs.String("binary", "", "path to Linux cela binary to install (default: download the release binary matching each host)")
-	version := fs.String("version", envOr("CELA_VERSION", defaultVersion), "release version to download (env CELA_VERSION)")
-	baseURL := fs.String("base-url", os.Getenv("CELA_BASE_URL"), "release download URL (env CELA_BASE_URL, default "+releasesURL+"<version>)")
+	var bin binarySource
+	bin.addFlags(fs)
 	cfgPath := fs.String("config", defaultCfgPath, "output path for laptop config YAML")
 	reset := fs.Bool("reset", false, "wipe /var/lib/cela and /run/cela before initializing")
+	controlOnly := fs.Bool("control-only", false, "run no sandboxes on these nodes (no /dev/kvm needed); add workers with cela join")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	hosts := fs.Args()
 	if len(hosts) != 1 && len(hosts) != 3 {
-		return errors.New("usage: cela init [--binary path] [--version v] [--base-url url] [--config path] [--reset] <user@m1> [<user@m2> <user@m3>]")
+		return errors.New("usage: cela init [--binary path] [--version v] [--base-url url] [--config path] [--control-only] [--reset] <user@m1> [<user@m2> <user@m3>]")
 	}
 	singleNode := len(hosts) == 1
-	if *binPath != "" {
-		if st, err := os.Stat(*binPath); err != nil || st.IsDir() {
-			return fmt.Errorf("invalid --binary %q", *binPath)
-		}
-	}
-	if *baseURL == "" {
-		*baseURL = releasesURL + *version
+	if err := bin.validate(); err != nil {
+		return err
 	}
 	if *cfgPath == "" {
 		return errors.New("--config path is required")
@@ -77,14 +124,11 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	nodes := make([]initNode, len(hosts))
 	seenNames := make(map[string]bool)
 	for i, target := range hosts {
-		host := target
-		if _, after, ok := strings.Cut(target, "@"); ok {
-			host = after
+		host, err := targetHost(target)
+		if err != nil {
+			return err
 		}
-		if host == "" {
-			return fmt.Errorf("invalid host target %q", target)
-		}
-		name, arch, useSudo, err := checkRemoteHost(target)
+		name, arch, useSudo, err := checkRemoteHost(target, !*controlOnly)
 		if err != nil {
 			return fmt.Errorf("host check %s failed: %w", target, err)
 		}
@@ -92,42 +136,44 @@ func cmdInit(defaultCfgPath string, args []string) error {
 			return fmt.Errorf("duplicate node hostname %q", name)
 		}
 		seenNames[name] = true
-		nodes[i] = initNode{target: target, host: host, name: name, arch: arch, useSudo: useSudo, binPath: *binPath}
+		nodes[i] = initNode{target: target, host: host, name: name, arch: arch, useSudo: useSudo}
 		fmt.Printf("checked %s (name=%s arch=%s)\n", target, name, arch)
 	}
 
-	// Download everything before touching any node, so a bad release never leaves a half-installed cluster.
-	if *binPath == "" {
-		cacheDir, err := os.MkdirTemp("", "cela-init-*")
+	hasExistingEtcd := false
+	if !*reset {
+		var err error
+		hasExistingEtcd, err = checkExistingEtcd(nodes, remotePathExists)
 		if err != nil {
 			return err
 		}
-		defer os.RemoveAll(cacheDir)
-		for i := range nodes {
-			arch, err := archFromUname(nodes[i].arch)
-			if err != nil {
-				return fmt.Errorf("%s: %w", nodes[i].target, err)
-			}
-			nodes[i].binPath, err = downloadVerifiedBinary(*baseURL, arch, cacheDir)
-			if err != nil {
-				return fmt.Errorf("download binary for %s: %w", nodes[i].target, err)
-			}
-		}
+	}
+
+	// Download everything before touching any node, so a bad release never leaves a half-installed cluster.
+	cacheDir, err := os.MkdirTemp("", "cela-init-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(cacheDir)
+	if err := bin.fetch(nodes, cacheDir); err != nil {
+		return err
 	}
 
 	// Reuse existing CA, admin key, and secrets key on re-init so secrets stay decryptable.
 	var keys *clusterKeys
 	if !*reset {
-		var err error
 		keys, err = loadExistingClusterKeys(nodes, readRemoteFile)
 		if err != nil {
 			return err
 		}
 	}
-	if keys != nil {
+	switch {
+	case keys != nil:
 		fmt.Printf("reusing existing CA, admin key, and secrets key from %s\n", keys.source)
-	} else {
-		var err error
+	case hasExistingEtcd:
+		// New keys could not decrypt the existing secrets, and a new CA would split the running cluster.
+		return errors.New("the nodes have etcd data but no cluster keys (restore the keys, or pass --reset to wipe all cluster data and create new keys)")
+	default:
 		keys, err = generateClusterKeys()
 		if err != nil {
 			return err
@@ -137,45 +183,42 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	clusterParts := make([]string, 0, len(nodes))
 	endpoints := make([]string, 0, len(nodes))
 	for i := range nodes {
-		certPEM, keyPEM, err := pki.IssueNodeCert(keys.caCert, keys.caKey, nodes[i].name, []string{nodes[i].host})
-		if err != nil {
-			return fmt.Errorf("issue cert for %s: %w", nodes[i].name, err)
+		if err := nodes[i].issueCert(keys); err != nil {
+			return err
 		}
-		nodes[i].cert = certPEM
-		nodes[i].key = keyPEM
-		peerHost := formatURLHost(nodes[i].host)
 		if !singleNode {
-			clusterParts = append(clusterParts, fmt.Sprintf("%s=https://%s:2380", nodes[i].name, peerHost))
+			clusterParts = append(clusterParts, fmt.Sprintf("%s=https://%s:2380", nodes[i].name, formatURLHost(nodes[i].host)))
 		}
-		endpoints = append(endpoints, fmt.Sprintf("https://%s:8443", peerHost))
+		endpoints = append(endpoints, nodes[i].apiURL())
 	}
 	initialCluster := strings.Join(clusterParts, ",")
 
-	// Install binary, PKI, and systemd units on each node.
-	for i := range nodes {
-		if err := installNode(nodes[i], keys, initialCluster, singleNode, *reset); err != nil {
-			return fmt.Errorf("install %s (%s): %w", nodes[i].name, nodes[i].target, err)
+	// Install binary, PKI, and systemd units on each node. Without --reset, running services are not touched yet.
+	for _, n := range nodes {
+		spec := nodeInstallSpec{
+			execStart: controlExecStart(n, initialCluster, *controlOnly),
+			sandbox:   !*controlOnly,
+			reset:     *reset,
 		}
-		fmt.Printf("installed %s (%s)\n", nodes[i].name, nodes[i].target)
+		if err := installNode(n, keys, spec); err != nil {
+			return fmt.Errorf("install %s (%s): %w", n.name, n.target, err)
+		}
+		fmt.Printf("installed %s (%s)\n", n.name, n.target)
 	}
 
-	// Start cela.service on all 3 nodes concurrently so etcd forms quorum immediately.
-	if err := runParallelNodes(nodes, func(n initNode) error {
-		return sshRun(n.target, sudoPrefix(n.useSudo)+"systemctl start cela.service", nil)
-	}); err != nil {
-		return fmt.Errorf("start cela.service: %w", err)
-	}
-
-	// Wait for /healthz (implies embedded etcd ReadyNotify completed) on all 3 nodes.
-	if err := waitClusterHealth(endpoints, keys.caCertPEM, 60*time.Second); err != nil {
+	if hasExistingEtcd {
+		// Does nothing on running nodes. If the cluster was down, the first restarted node
+		// could never become healthy without a quorum of the others.
+		if err := runParallelNodes(nodes, func(n initNode) error {
+			return systemctl(n, "start cela.service")
+		}); err != nil {
+			return fmt.Errorf("start cela.service: %w", err)
+		}
+		if err := rollingRestart(nodes, keys.caCertPEM, !*controlOnly); err != nil {
+			return err
+		}
+	} else if err := startAll(nodes, endpoints, keys.caCertPEM, !*controlOnly); err != nil {
 		return err
-	}
-
-	// Start cela-sandbox.service on all 3 nodes.
-	if err := runParallelNodes(nodes, func(n initNode) error {
-		return sshRun(n.target, sudoPrefix(n.useSudo)+"systemctl start cela-sandbox.service", nil)
-	}); err != nil {
-		return fmt.Errorf("start cela-sandbox.service: %w", err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(*cfgPath), 0o700); err != nil {
@@ -193,10 +236,57 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		return err
 	}
 
-	if singleNode {
-		fmt.Printf("single-node cluster ready (%s, local state enabled, no failover)\nconfig written to %s\n", strings.Join(endpoints, ", "), *cfgPath)
-	} else {
-		fmt.Printf("cluster ready (%s)\nconfig written to %s\n", strings.Join(endpoints, ", "), *cfgPath)
+	switch {
+	case *controlOnly:
+		fmt.Printf("control-only cluster ready (%s)\nsandboxes need workers: run cela s3 set, then cela join --from %s <user@worker>\n", strings.Join(endpoints, ", "), nodes[0].target)
+	case singleNode:
+		fmt.Printf("single-node cluster ready (%s, local state enabled, no failover)\n", strings.Join(endpoints, ", "))
+	default:
+		fmt.Printf("cluster ready (%s)\n", strings.Join(endpoints, ", "))
+	}
+	fmt.Printf("config written to %s\n", *cfgPath)
+	return nil
+}
+
+// targetHost returns the host part of an SSH target such as root@192.168.7.69.
+func targetHost(target string) (string, error) {
+	host := target
+	if _, after, ok := strings.Cut(target, "@"); ok {
+		host = after
+	}
+	if host == "" {
+		return "", fmt.Errorf("invalid host target %q", target)
+	}
+	return host, nil
+}
+
+// checkExistingEtcd reports whether the nodes already form a cluster. A mix of old and new
+// nodes is refused: etcd ignores a changed --initial-cluster on a node that has data.
+func checkExistingEtcd(nodes []initNode, exists func(n initNode, path string) (bool, error)) (bool, error) {
+	var with, without []string
+	for _, n := range nodes {
+		found, err := exists(n, etcdDir)
+		if err != nil {
+			return false, fmt.Errorf("check %s on %s: %w", etcdDir, n.target, err)
+		}
+		if found {
+			with = append(with, n.target)
+		} else {
+			without = append(without, n.target)
+		}
+	}
+	if len(with) > 0 && len(without) > 0 {
+		return false, fmt.Errorf("%s already runs etcd but %s does not: in-place 1 → 3 control expansion is unsupported (pass --reset to wipe all cluster data and rebuild, or use cela join to add worker nodes)",
+			strings.Join(with, ", "), strings.Join(without, ", "))
+	}
+	return len(with) > 0, nil
+}
+
+func (n *initNode) issueCert(keys *clusterKeys) error {
+	var err error
+	n.cert, n.key, err = pki.IssueNodeCert(keys.caCert, keys.caKey, n.name, []string{n.host})
+	if err != nil {
+		return fmt.Errorf("issue cert for %s: %w", n.name, err)
 	}
 	return nil
 }
@@ -351,18 +441,33 @@ func readFileCommand(remotePath string, useSudo bool) string {
 		sudoPrefix(useSudo), missingFileMarker, shellQuote(remotePath))
 }
 
-// checkRemoteHost verifies host prerequisites, installing bubblewrap if it is missing.
-func checkRemoteHost(target string) (name, arch string, useSudo bool, err error) {
-	script := `set -e
-test -e /dev/kvm || { echo "missing /dev/kvm" >&2; exit 1; }
-test -f /sys/fs/cgroup/cgroup.controllers || { echo "cgroup v2 required" >&2; exit 1; }
-uid=$(id -u)
-sudo=""
-if [ "$uid" != 0 ]; then
-  sudo -n true >&2 || { echo "non-root SSH user needs passwordless sudo (sudo -n true failed)" >&2; exit 1; }
-  sudo="sudo -n "
-fi
-if ! command -v bwrap >/dev/null 2>&1; then
+// remotePathExists tells a missing path apart from a failed check.
+func remotePathExists(n initNode, path string) (bool, error) {
+	out, err := sshOutput(n.target, pathExistsCommand(path, n.useSudo))
+	if err != nil {
+		return false, err
+	}
+	switch out {
+	case "yes":
+		return true, nil
+	case "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("unexpected output: %q", out)
+}
+
+func pathExistsCommand(remotePath string, useSudo bool) string {
+	return fmt.Sprintf(`%ssh -c 'if [ -e "$1" ]; then printf yes; else printf no; fi' _ %s`,
+		sudoPrefix(useSudo), shellQuote(remotePath))
+}
+
+// hostCheckScript leaves out what only microVMs need if requireSandbox is false.
+func hostCheckScript(requireSandbox bool) string {
+	kvm, bwrap := "", ""
+	if requireSandbox {
+		kvm = `test -e /dev/kvm || { echo "missing /dev/kvm" >&2; exit 1; }
+`
+		bwrap = `if ! command -v bwrap >/dev/null 2>&1; then
   if command -v dnf >/dev/null 2>&1; then
     ${sudo}dnf install -y bubblewrap >&2 || { echo "installing bubblewrap with dnf failed" >&2; exit 1; }
   elif command -v apt-get >/dev/null 2>&1; then
@@ -372,9 +477,24 @@ if ! command -v bwrap >/dev/null 2>&1; then
   fi
   command -v bwrap >/dev/null 2>&1 || { echo "bwrap still missing after installing bubblewrap" >&2; exit 1; }
 fi
-printf '%s %s %s\n' "$(hostname -s)" "$(uname -m)" "$uid"`
+`
+	}
+	return `set -e
+` + kvm + `test -f /sys/fs/cgroup/cgroup.controllers || { echo "cgroup v2 required" >&2; exit 1; }
+uid=$(id -u)
+sudo=""
+if [ "$uid" != 0 ]; then
+  sudo -n true >&2 || { echo "non-root SSH user needs passwordless sudo (sudo -n true failed)" >&2; exit 1; }
+  sudo="sudo -n "
+fi
+` + bwrap + `printf '%s %s %s\n' "$(hostname -s)" "$(uname -m)" "$uid"`
+}
+
+// checkRemoteHost verifies host prerequisites. With requireSandbox it also needs KVM, and
+// installs bubblewrap if it is missing.
+func checkRemoteHost(target string, requireSandbox bool) (name, arch string, useSudo bool, err error) {
 	// Run under sh: the login shell may be one that does not word-split ${sudo}.
-	out, err := sshOutput(target, "sh -c "+shellQuote(script))
+	out, err := sshOutput(target, "sh -c "+shellQuote(hostCheckScript(requireSandbox)))
 	if err != nil {
 		return "", "", false, err
 	}
@@ -385,9 +505,52 @@ printf '%s %s %s\n' "$(hostname -s)" "$(uname -m)" "$uid"`
 	return fields[0], fields[1], fields[2] != "0", nil
 }
 
-func installNode(n initNode, keys *clusterKeys, initialCluster string, singleNode, reset bool) error {
-	sudo := sudoPrefix(n.useSudo)
+// nodeInstallSpec is what differs between control nodes and workers.
+type nodeInstallSpec struct {
+	execStart string // of cela.service
+	sandbox   bool   // also install cela-sandbox.service
+	reset     bool   // stop the services and wipe all data first
+}
 
+func controlExecStart(n initNode, initialCluster string, controlOnly bool) string {
+	host := formatURLHost(n.host)
+	args := []string{celaServerCommand(n), "--etcd-client-url https://" + host + ":2379"}
+	if initialCluster != "" {
+		args = append(args, "--peer-url https://"+host+":2380", "--initial-cluster "+initialCluster, "--peer-tls")
+	}
+	if controlOnly {
+		args = append(args, "--control-only")
+	} else if initialCluster == "" {
+		args = append(args, "--allow-local-state")
+	}
+	return strings.Join(args, " ")
+}
+
+func workerExecStart(n initNode, etcdEndpoints []string) string {
+	return celaServerCommand(n) + " --etcd-endpoints " + strings.Join(etcdEndpoints, ",")
+}
+
+func celaServerCommand(n initNode) string {
+	return fmt.Sprintf("/usr/local/bin/cela server --name %s --listen :8443 --advertise-url %s --secrets-key /etc/cela/secrets.key --data-dir /var/lib/cela --run-dir /run/cela", n.name, n.apiURL())
+}
+
+// prepareCommand creates the directories and installs the staged binary. Without reset the
+// services keep running: mv replaces the binary without touching the one in use.
+func prepareCommand(stagedBin string, reset, useSudo bool) string {
+	sudo := sudoPrefix(useSudo)
+	prep := ""
+	if reset {
+		prep = sudo + "systemctl stop cela-sandbox.service cela.service 2>/dev/null || true; " +
+			sudo + "rm -rf /var/lib/cela /run/cela /etc/cela/secrets.key && "
+	}
+	return prep + sudo + "mkdir -p /var/lib/cela/pki /etc/cela && " +
+		sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela && " +
+		sudo + "mv -f " + stagedBin + " /usr/local/bin/cela"
+}
+
+// installNode writes everything a node needs and enables its units, but starts nothing, so
+// that the caller controls the restart order and downtime stays short.
+func installNode(n initNode, keys *clusterKeys, spec nodeInstallSpec) error {
 	// Upload to /tmp because a non-root SSH user cannot write to /usr/local/bin.
 	tmpBin := fmt.Sprintf("/tmp/cela.new.%d", os.Getpid())
 	stagedBin := fmt.Sprintf("/usr/local/bin/.cela.new.%d", os.Getpid())
@@ -395,17 +558,12 @@ func installNode(n initNode, keys *clusterKeys, initialCluster string, singleNod
 	if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
 		return fmt.Errorf("scp binary: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	// Before stopping anything: a binary that cannot run here must not replace a working node.
+	// Before changing anything: a binary that cannot run here must not replace a working node.
 	if err := sshRun(n.target, stageBinaryCommand(tmpBin, stagedBin, n.useSudo), nil); err != nil {
 		return fmt.Errorf("check binary: %w", err)
 	}
 
-	prep := sudo + "systemctl stop cela-sandbox.service cela.service 2>/dev/null || true"
-	if reset {
-		prep += "; " + sudo + "rm -rf /var/lib/cela /run/cela /etc/cela/secrets.key"
-	}
-	prep += "; " + sudo + "mkdir -p /var/lib/cela/pki /etc/cela && " + sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela && " + sudo + "mv -f " + stagedBin + " /usr/local/bin/cela"
-	if err := sshRun(n.target, prep, nil); err != nil {
+	if err := sshRun(n.target, prepareCommand(stagedBin, spec.reset, n.useSudo), nil); err != nil {
 		return fmt.Errorf("prepare dirs and install binary: %w", err)
 	}
 
@@ -428,13 +586,6 @@ func installNode(n initNode, keys *clusterKeys, initialCluster string, singleNod
 		return err
 	}
 
-	peerHost := formatURLHost(n.host)
-	var execLine string
-	if singleNode {
-		execLine = fmt.Sprintf("/usr/local/bin/cela server --name %s --listen :8443 --advertise-url https://%s:8443 --secrets-key /etc/cela/secrets.key --allow-local-state --data-dir /var/lib/cela --run-dir /run/cela", n.name, peerHost)
-	} else {
-		execLine = fmt.Sprintf("/usr/local/bin/cela server --name %s --listen :8443 --advertise-url https://%s:8443 --peer-url https://%s:2380 --initial-cluster %s --peer-tls --secrets-key /etc/cela/secrets.key --data-dir /var/lib/cela --run-dir /run/cela", n.name, peerHost, peerHost, initialCluster)
-	}
 	celaUnit := fmt.Sprintf(`[Unit]
 Description=Cela 2.0 control plane and egress proxy
 After=network-online.target
@@ -448,7 +599,7 @@ RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
-`, execLine)
+`, spec.execStart)
 
 	sandboxUnit := `[Unit]
 Description=Cela 2.0 sandbox runtime (isolated network)
@@ -468,12 +619,76 @@ WantedBy=multi-user.target
 	if err := sshWriteFile(n.target, "/etc/systemd/system/cela.service", []byte(celaUnit), "0644", n.useSudo); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/etc/systemd/system/cela-sandbox.service", []byte(sandboxUnit), "0644", n.useSudo); err != nil {
-		return err
+	units := "cela.service"
+	if spec.sandbox {
+		if err := sshWriteFile(n.target, "/etc/systemd/system/cela-sandbox.service", []byte(sandboxUnit), "0644", n.useSudo); err != nil {
+			return err
+		}
+		units += " cela-sandbox.service"
 	}
 
-	enableCmd := "(" + sudo + "restorecon -q /usr/local/bin/cela /etc/cela/secrets.key /etc/systemd/system/cela.service /etc/systemd/system/cela-sandbox.service 2>/dev/null || true) && " + sudo + "systemctl daemon-reload && " + sudo + "systemctl enable cela.service cela-sandbox.service"
+	sudo := sudoPrefix(n.useSudo)
+	enableCmd := "(" + sudo + "restorecon -q /usr/local/bin/cela /etc/cela/secrets.key /etc/systemd/system/cela.service /etc/systemd/system/cela-sandbox.service 2>/dev/null || true) && " + sudo + "systemctl daemon-reload && " + sudo + "systemctl enable " + units
 	return sshRun(n.target, enableCmd, nil)
+}
+
+func systemctl(n initNode, args string) error {
+	return sshRun(n.target, sudoPrefix(n.useSudo)+"systemctl "+args, nil)
+}
+
+func restartCela(n initNode, sandbox bool) error {
+	return sshRun(n.target, restartCelaCommand(sandbox, n.useSudo), nil)
+}
+
+func restartCelaCommand(sandbox, useSudo bool) string {
+	sudo := sudoPrefix(useSudo)
+	restart := sudo + "systemctl restart cela.service"
+	if sandbox {
+		return restart
+	}
+	// The node may have run sandboxes before. Its old cela.service would hold their claims
+	// without being able to run them, so both units change together.
+	return sudo + "systemctl disable --now cela-sandbox.service 2>/dev/null || true; " + restart
+}
+
+// startAll starts new nodes together, because etcd needs a quorum before any of them is healthy.
+func startAll(nodes []initNode, endpoints []string, caCertPEM []byte, sandbox bool) error {
+	// restart rather than start: a former worker may still run cela.service with its old flags.
+	if err := runParallelNodes(nodes, func(n initNode) error { return restartCela(n, sandbox) }); err != nil {
+		return fmt.Errorf("start cela.service: %w", err)
+	}
+	// /healthz answers only once the node is connected to a working etcd.
+	if err := waitClusterHealth(endpoints, caCertPEM, 60*time.Second); err != nil {
+		return err
+	}
+	if !sandbox {
+		return nil
+	}
+	if err := runParallelNodes(nodes, func(n initNode) error {
+		return systemctl(n, "start cela-sandbox.service")
+	}); err != nil {
+		return fmt.Errorf("start cela-sandbox.service: %w", err)
+	}
+	return nil
+}
+
+// rollingRestart restarts one node at a time and stops at the first one that does not become
+// healthy, so that a bad upgrade never takes down more than one node.
+func rollingRestart(nodes []initNode, caCertPEM []byte, sandbox bool) error {
+	for _, n := range nodes {
+		if err := restartCela(n, sandbox); err != nil {
+			return fmt.Errorf("restart cela.service on %s: %w", n.target, err)
+		}
+		if err := waitClusterHealth([]string{n.apiURL()}, caCertPEM, 60*time.Second); err != nil {
+			return fmt.Errorf("%s after restart (see journalctl -u cela.service there): %w", n.target, err)
+		}
+		if sandbox {
+			if err := systemctl(n, "restart cela-sandbox.service"); err != nil {
+				return fmt.Errorf("restart cela-sandbox.service on %s: %w", n.target, err)
+			}
+		}
+	}
+	return nil
 }
 
 func waitClusterHealth(endpoints []string, caCertPEM []byte, timeout time.Duration) error {
