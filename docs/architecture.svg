@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 516" width="980" height="516" role="img" aria-labelledby="title desc">
+  <title id="title">How Cela 2.0 works</title>
+  <desc id="desc">Architecture diagram of Cela 2.0 showing CLI and HTTP clients connecting over HTTPS :8443 to a cluster of 1 or 3 control nodes with embedded etcd plus optional worker nodes. Each node runs a single cela binary as two systemd units: cela.service on the host network (HTTPS API, embedded etcd, egress proxy) and cela-sandbox.service in PrivateNetwork=yes (BoxLite KVM microVMs and a loopback-only bridge to proxy.sock). The egress proxy injects secrets for allowed HTTPS APIs and blocks unlisted hosts; cela.service saves and restores /state snapshots in an S3-compatible bucket.</desc>
+
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card (opaque white so it reads crisply on GitHub light and dark themes) -->
+  <rect x="1" y="1" width="978" height="514" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" font-size="17" font-weight="700" fill="#0f172a">How Cela 2.0 works</text>
+  <text x="28" y="52" font-size="11.5" fill="#64748b">One Go binary, two systemd units, isolated KVM microVMs — no Kubernetes or external database</text>
+
+  <!-- Cluster frame -->
+  <rect x="248" y="70" width="460" height="420" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="264" y="89" font-size="10.5" font-weight="700" letter-spacing="0.08em" fill="#475569">CLUSTER</text>
+  <text x="322" y="89" font-size="10.5" fill="#64748b">1 or 3 control nodes + N workers</text>
+
+  <!-- Sibling nodes row -->
+  <rect x="264" y="100" width="208" height="50" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="368" y="121" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">Control Nodes 2 &amp; 3 <tspan font-weight="400" font-size="10" fill="#64748b">(optional)</tspan></text>
+  <text x="368" y="138" text-anchor="middle" font-size="9.5" fill="#64748b">embedded etcd · failover claims</text>
+
+  <rect x="486" y="100" width="206" height="50" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="589" y="121" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">Worker Nodes × N <tspan font-weight="400" font-size="10" fill="#64748b">(optional)</tspan></text>
+  <text x="589" y="138" text-anchor="middle" font-size="9.5" fill="#64748b">sandboxes only · no etcd</text>
+
+  <!-- Expanded Node card -->
+  <rect x="264" y="194" width="428" height="282" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="278" y="211" font-size="12" font-weight="700" fill="#0f172a">Node</text>
+  <text x="315" y="211" font-size="10" fill="#64748b">single <tspan class="mono">cela</tspan> binary</text>
+
+  <!-- cela.service band -->
+  <rect x="274" y="220" width="408" height="92" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="284" y="234" font-size="9.5" font-weight="600" fill="#1d4ed8">cela.service · host network</text>
+
+  <!-- Service component cards -->
+  <rect x="284" y="242" width="114" height="58" rx="7" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="341" y="261" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">HTTPS API</text>
+  <text x="341" y="276" text-anchor="middle" font-size="9.5" fill="#475569"><tspan class="mono">:8443</tspan> · forwards</text>
+  <text x="341" y="289" text-anchor="middle" font-size="9.5" fill="#475569">to owner node</text>
+
+  <rect x="416" y="242" width="124" height="58" rx="7" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="478" y="261" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">Embedded etcd</text>
+  <text x="478" y="276" text-anchor="middle" font-size="9.5" fill="#475569">claims · grants</text>
+  <text x="478" y="289" text-anchor="middle" font-size="9.5" fill="#475569">sealed secrets</text>
+
+  <rect x="558" y="242" width="114" height="58" rx="7" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="615" y="261" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">Egress Proxy</text>
+  <text x="615" y="276" text-anchor="middle" font-size="9.5" fill="#475569">allowlist + TLS</text>
+  <text x="615" y="289" text-anchor="middle" font-size="9.5" fill="#475569">secret injection</text>
+
+  <!-- Internal horizontal connectors inside cela.service -->
+  <line x1="400" y1="271" x2="414" y2="271" stroke="#2563eb" stroke-width="1.4" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <line x1="541" y1="271" x2="556" y2="271" stroke="#2563eb" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+
+  <!-- Cluster etcd links (drawn cleanly above bands so they connect straight to Embedded etcd) -->
+  <path d="M 348 152 L 348 172 L 456 172 L 456 240" fill="none" stroke="#2563eb" stroke-width="1.4" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <path d="M 602 150 L 602 172 L 500 172 L 500 240" fill="none" stroke="#2563eb" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+
+  <rect x="355" y="163" width="96" height="17" rx="8.5" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="403" y="174.5" text-anchor="middle" font-size="8.7" font-weight="600" fill="#1d4ed8" class="mono">mTLS :2380 Raft</text>
+
+  <rect x="514" y="163" width="74" height="17" rx="8.5" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="551" y="174.5" text-anchor="middle" font-size="8.7" font-weight="600" fill="#1d4ed8" class="mono">mTLS :2379</text>
+
+  <!-- Host/Guest isolation boundary -->
+  <line x1="274" y1="331" x2="682" y2="331" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 4"/>
+
+  <!-- cela-sandbox.service band -->
+  <rect x="274" y="350" width="408" height="116" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
+  <text x="284" y="454" font-size="9.5" font-weight="600" fill="#047857">cela-sandbox.service · <tspan class="mono">PrivateNetwork=yes</tspan> (no host net or LAN)</text>
+
+  <!-- BoxLite microVMs card -->
+  <rect x="284" y="362" width="256" height="74" rx="7" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.2"/>
+  <text x="412" y="380" text-anchor="middle" font-size="11" font-weight="600" fill="#065f46">BoxLite microVMs (KVM)</text>
+
+  <rect x="296" y="390" width="110" height="36" rx="6" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1"/>
+  <text x="351" y="405" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0f172a">Agent A</text>
+  <text x="351" y="418" text-anchor="middle" font-size="9" fill="#475569"><tspan class="mono">:8080</tspan> · no real keys</text>
+
+  <rect x="418" y="390" width="110" height="36" rx="6" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1"/>
+  <text x="473" y="405" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0f172a">Agent B</text>
+  <text x="473" y="418" text-anchor="middle" font-size="9" fill="#475569"><tspan class="mono">/state</tspan> · no real keys</text>
+
+  <!-- Local Bridge card -->
+  <rect x="558" y="368" width="114" height="62" rx="7" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.2"/>
+  <text x="615" y="389" text-anchor="middle" font-size="11" font-weight="600" fill="#065f46">Local Bridge</text>
+  <text x="615" y="405" text-anchor="middle" font-size="9.5" fill="#475569" class="mono">127.0.0.1:3128</text>
+  <text x="615" y="419" text-anchor="middle" font-size="9" fill="#64748b"><tspan class="mono">lo</tspan> only</text>
+
+  <!-- microVMs -> Local Bridge -->
+  <line x1="540" y1="399" x2="556" y2="399" stroke="#059669" stroke-width="1.4" marker-end="url(#arr-emerald)"/>
+
+  <!-- Three vertical arrows crossing the isolation boundary -->
+  <line x1="341" y1="300" x2="341" y2="360" stroke="#475569" stroke-width="1.4" marker-end="url(#arr-slate)"/>
+  <rect x="296" y="322" width="90" height="18" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="341" y="334" text-anchor="middle" font-size="9" font-weight="500" fill="#334155">http · exec · logs</text>
+
+  <line x1="478" y1="314" x2="478" y2="360" stroke="#d97706" stroke-width="1.4" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
+  <rect x="438" y="322" width="80" height="18" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1"/>
+  <text x="478" y="334" text-anchor="middle" font-size="9" font-weight="600" fill="#92400e" class="mono">/state mount</text>
+
+  <line x1="615" y1="368" x2="615" y2="302" stroke="#059669" stroke-width="1.4" marker-end="url(#arr-emerald)"/>
+  <rect x="579" y="322" width="72" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/>
+  <text x="615" y="334" text-anchor="middle" font-size="9" font-weight="600" fill="#047857" class="mono">proxy.sock</text>
+
+  <!-- Left column: Callers -->
+  <rect x="28" y="200" width="152" height="58" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3"/>
+  <text x="104" y="224" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">cela CLI</text>
+  <text x="104" y="241" text-anchor="middle" font-size="9.5" fill="#64748b">init · apply · secret · logs</text>
+
+  <rect x="28" y="276" width="152" height="58" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3"/>
+  <text x="104" y="300" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">HTTP / Agent UI</text>
+  <text x="104" y="317" text-anchor="middle" font-size="9.5" fill="#64748b">port-forward or token</text>
+
+  <!-- Merge callers -> HTTPS API -->
+  <path d="M 180 229 L 198 229 L 198 305 L 180 305" fill="none" stroke="#475569" stroke-width="1.4"/>
+  <line x1="198" y1="271" x2="282" y2="271" stroke="#475569" stroke-width="1.4" marker-end="url(#arr-slate)"/>
+  <rect x="206" y="251" width="68" height="14" rx="4" fill="#ffffff"/>
+  <text x="240" y="261.5" text-anchor="middle" font-size="9" font-weight="600" fill="#334155" class="mono">HTTPS :8443</text>
+  <rect x="216" y="276" width="48" height="14" rx="4" fill="#ffffff"/>
+  <text x="240" y="286" text-anchor="middle" font-size="9" fill="#64748b">any node</text>
+
+  <!-- Right column: External World -->
+  <rect x="762" y="222" width="190" height="62" rx="9" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.3"/>
+  <text x="857" y="248" text-anchor="middle" font-size="12" font-weight="600" fill="#065f46">Allowed APIs</text>
+  <text x="857" y="266" text-anchor="middle" font-size="9.5" fill="#047857">LLM / external HTTPS</text>
+
+  <rect x="762" y="298" width="190" height="44" rx="9" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <text x="857" y="317" text-anchor="middle" font-size="11.5" font-weight="600" fill="#b91c1c">× Unlisted hosts</text>
+  <text x="857" y="332" text-anchor="middle" font-size="9.5" fill="#dc2626">403 denied · logged</text>
+
+  <rect x="762" y="368" width="190" height="76" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
+  <text x="857" y="393" text-anchor="middle" font-size="12" font-weight="600" fill="#92400e">S3 Bucket</text>
+  <text x="857" y="411" text-anchor="middle" font-size="10" fill="#b45309">MinIO · R2 · S3</text>
+  <text x="857" y="427" text-anchor="middle" font-size="9.5" fill="#78350f">/state snapshots (failover)</text>
+
+  <!-- Right-side connectors -->
+  <!-- Egress Proxy -> Allowed APIs -->
+  <line x1="672" y1="253" x2="760" y2="253" stroke="#059669" stroke-width="1.5" marker-end="url(#arr-emerald)"/>
+  <rect x="687" y="234" width="66" height="14" rx="4" fill="#ffffff"/>
+  <text x="720" y="244" text-anchor="middle" font-size="9" font-weight="600" fill="#047857">TLS + secret</text>
+
+  <!-- Egress Proxy -> Unlisted hosts (dashed red elbow at x=736) -->
+  <path d="M 672 286 L 736 286 L 736 320 L 760 320" fill="none" stroke="#dc2626" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-red)"/>
+
+  <!-- cela.service <-> S3 Bucket (amber elbow at x=720, strictly left of x=736 and below y=286) -->
+  <path d="M 684 304 L 720 304 L 720 406 L 760 406" fill="none" stroke="#d97706" stroke-width="1.4" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
+  <rect x="688" y="348" width="64" height="15" rx="4" fill="#ffffff"/>
+  <text x="720" y="359" text-anchor="middle" font-size="9" font-weight="600" fill="#92400e">save / restore</text>
+</svg>
