@@ -161,6 +161,9 @@ func TestRunFollowWaitsForStart(t *testing.T) {
 	}{
 		{name: "starts late", list: `"status":"running","box_id":"b1"`, logs404: 2, logsStatus: 200, out: "hello\n", wantLogs: 3},
 		{name: "already finished", list: `"status":"finished","box_id":"b1"`, logsStatus: 200, out: "hello\n", wantLogs: 1},
+		{name: "exited with an error", list: `"status":"finished","box_id":"b1","exit_code":3`, logsStatus: 200, out: "hello\n", err: "sandbox box exited with code 3", wantLogs: 1},
+		{name: "exited with 0", list: `"status":"finished","box_id":"b1","exit_code":0`, logsStatus: 200, out: "hello\n", wantLogs: 1},
+		{name: "final save failed", list: `"status":"error","box_id":"b1","exit_code":0,"error":"state exceeds size limit"`, logsStatus: 200, out: "hello\n", err: "sandbox box failed: state exceeds size limit", wantLogs: 1},
 		{name: "finished without logs", list: `"status":"finished","box_id":"b1"`, logs404: 99, err: "is finished and has no logs", wantLogs: 1},
 		{name: "start failed", list: `"status":"error","error":"pull failed"`, logs404: 99, err: "pull failed", wantLogs: 1},
 		{name: "server error", list: `"status":"running","box_id":"b1"`, logsStatus: 500, err: "HTTP 500", wantLogs: 1},

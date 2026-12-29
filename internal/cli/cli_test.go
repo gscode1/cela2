@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gscode1/cela2/internal/model"
 )
 
 // deadEndpoint returns a URL whose port refuses connections.
@@ -324,5 +326,70 @@ func TestFormatAge(t *testing.T) {
 	}
 	if got := formatAge(time.Time{}, now); got != "-" {
 		t.Errorf("zero time = %q", got)
+	}
+}
+
+// A control node without etcd quorum accepts the request but never answers, or stops halfway.
+func TestGetFailsOverStalledEndpoint(t *testing.T) {
+	for _, partial := range []string{"", `[{"name":`} {
+		stalled := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if partial != "" {
+				_, _ = io.WriteString(w, partial)
+				w.(http.Flusher).Flush()
+			}
+			<-r.Context().Done()
+		}))
+		t.Cleanup(stalled.Close)
+		c, healthy := startAPI(t, http.StatusOK, `[{"name":"cela-1"}]`)
+		c.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		c.endpoints = append([]string{stalled.URL}, c.endpoints...)
+		c.readTimeout = 200 * time.Millisecond
+
+		var nodes []model.NodeRecord
+		if err := c.doJSON(context.Background(), http.MethodGet, "/v1/nodes", nil, &nodes); err != nil {
+			t.Errorf("GET did not fail over after %q: %v", partial, err)
+		}
+		if len(nodes) != 1 || nodes[0].Name != "cela-1" || len(*healthy) != 1 {
+			t.Errorf("nodes = %+v after %d requests to the healthy node", nodes, len(*healthy))
+		}
+
+		c.endpoints = []string{stalled.URL}
+		wantErr(t, c.doJSON(context.Background(), http.MethodGet, "/v1/nodes", nil, &nodes), "deadline exceeded")
+	}
+}
+
+func TestReadTimeoutSparesStreamsAndWrites(t *testing.T) {
+	const readTimeout = 50 * time.Millisecond
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(3 * readTimeout)
+		_, _ = io.WriteString(w, "{")
+		w.(http.Flusher).Flush()
+		time.Sleep(3 * readTimeout)
+		_, _ = io.WriteString(w, "}")
+	}))
+	defer srv.Close()
+	c := &apiClient{endpoints: []string{srv.URL}, http: srv.Client(), readTimeout: readTimeout}
+
+	resp, err := c.doStream(context.Background(), "/v1/events?follow=1")
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "{}" {
+		t.Errorf("stream = %q, %v", body, err)
+	}
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		var out struct{}
+		if err := c.doJSON(context.Background(), method, "/v1/x", nil, &out); err != nil {
+			t.Errorf("%s: %v", method, err)
+		}
+	}
+}
+
+func TestNewClientLimitsReads(t *testing.T) {
+	c, err := newClient(Config{})
+	if err != nil || c.readTimeout != 10*time.Second {
+		t.Errorf("client = %+v, %v; want a read timeout of 10s", c, err)
 	}
 }

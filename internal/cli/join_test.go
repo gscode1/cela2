@@ -148,7 +148,12 @@ func TestCheckWorkers(t *testing.T) {
 	type host struct {
 		name, arch string
 		etcd       bool
+		unit       string // cela.service, empty if missing
 	}
+	workerUnit := func(endpoints ...string) string {
+		return "[Service]\nExecStart=" + workerExecStart(initNode{name: "w", host: "10.0.0.1"}, endpoints) + "\nRestart=on-failure\n"
+	}
+	const m1, m2, m3 = "https://10.0.0.1:2379", "https://10.0.0.2:2379", "https://10.0.0.3:2379"
 	hosts := map[string]host{
 		"root@10.0.0.11":   {name: "w1", arch: "aarch64"},
 		"ubuntu@10.0.0.12": {name: "w2", arch: "aarch64"},
@@ -156,6 +161,9 @@ func TestCheckWorkers(t *testing.T) {
 		"root@10.0.0.14":   {name: "w4", arch: "x86_64"},
 		"root@10.0.0.15":   {name: "w5", arch: "aarch64", etcd: true},
 		"root@fd00::16":    {name: "w6", arch: "aarch64"},
+		"root@10.0.0.17":   {name: "w7", arch: "aarch64", unit: workerUnit(m3, m1, m2)},
+		"root@10.0.0.18":   {name: "w8", arch: "aarch64", unit: workerUnit("https://10.9.9.9:2379")},
+		"root@10.0.0.19":   {name: "w9", arch: "aarch64", unit: "unreadable"},
 	}
 	for _, tt := range []struct {
 		name     string
@@ -170,10 +178,13 @@ func TestCheckWorkers(t *testing.T) {
 		{name: "duplicate hostname", targets: []string{"root@10.0.0.11", "root@10.0.0.13"}, err: `duplicate worker hostname "w1"`},
 		{name: "other architecture", targets: []string{"root@10.0.0.14"}, err: "x86_64 but the control node has aarch64"},
 		{name: "control node", targets: []string{"root@10.0.0.15"}, err: "it is a control node"},
+		{name: "worker of this cluster", targets: []string{"root@10.0.0.17"}},
+		{name: "worker of another cluster", targets: []string{"root@10.0.0.18"}, err: "root@10.0.0.18 is a worker of another cluster (https://10.9.9.9:2379)"},
+		{name: "unreadable unit", targets: []string{"root@10.0.0.19"}, err: "read /etc/systemd/system/cela.service on root@10.0.0.19: ssh failed"},
 		{name: "failed host check", targets: []string{"root@10.0.0.16"}, err: "missing /dev/kvm"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			workers, err := checkWorkers(tt.targets, "aarch64", tt.existing,
+			workers, err := checkWorkers(tt.targets, "aarch64", tt.existing, []string{m1, m2, m3},
 				func(target string, requireSandbox bool) (string, string, bool, error) {
 					if !requireSandbox {
 						t.Error("workers must be checked for sandbox support")
@@ -189,6 +200,16 @@ func TestCheckWorkers(t *testing.T) {
 						t.Errorf("checked %s", path)
 					}
 					return hosts[n.target].etcd, nil
+				},
+				func(n initNode, path string) (string, bool, error) {
+					if path != "/etc/systemd/system/cela.service" {
+						t.Errorf("read %s", path)
+					}
+					unit := hosts[n.target].unit
+					if unit == "unreadable" {
+						return "", false, errors.New("ssh failed")
+					}
+					return unit, unit != "", nil
 				})
 			if tt.err != "" {
 				wantErr(t, err, tt.err)

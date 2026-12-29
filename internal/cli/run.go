@@ -69,8 +69,10 @@ func followNewSandbox(c *apiClient, sb model.Sandbox, staleBoxID string, w io.Wr
 			resp, err := c.doStream(ctx, "/v1/sandboxes/"+url.PathEscape(sb.Name)+"/logs?follow=1")
 			if err == nil {
 				defer resp.Body.Close()
-				_, err = io.Copy(w, resp.Body)
-				return err
+				if _, err := io.Copy(w, resp.Body); err != nil {
+					return err
+				}
+				return checkFollowedResult(ctx, c, sb.Name)
 			}
 			var apiErr *apiError
 			if !errors.As(err, &apiErr) || apiErr.status != http.StatusNotFound {
@@ -97,6 +99,28 @@ func followNewSandbox(c *apiClient, sb model.Sandbox, staleBoxID string, w io.Wr
 		}
 		sb = *cur
 	}
+}
+
+// checkFollowedResult returns an error if the sandbox failed, which its logs alone do not show.
+func checkFollowedResult(ctx context.Context, c *apiClient, name string) error {
+	cur, err := findSandbox(ctx, c, name)
+	if err != nil {
+		return fmt.Errorf("check how sandbox %s ended: %w", name, err)
+	}
+	if cur == nil {
+		return nil
+	}
+	reason := ""
+	if cur.Error != "" {
+		reason = ": " + cur.Error
+	}
+	if cur.ExitCode != nil && *cur.ExitCode != 0 {
+		return fmt.Errorf("sandbox %s exited with code %d%s", name, *cur.ExitCode, reason)
+	}
+	if cur.Status == model.StatusError {
+		return fmt.Errorf("sandbox %s failed%s", name, reason)
+	}
+	return nil
 }
 
 func parseRunArgs(args []string) (model.SandboxManifest, bool, error) {

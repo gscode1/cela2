@@ -27,6 +27,7 @@ func cmdJoin(defaultCfgPath string, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	bin.applyPrecedence(fs)
 	targets := fs.Args()
 	if *from == "" || len(targets) == 0 {
 		return errors.New("usage: cela join --from <user@control> [--binary path] [--version v] [--base-url url] [--config path] <user@w1> [<user@w2> ...]")
@@ -78,7 +79,7 @@ func cmdJoin(defaultCfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
-	workers, err := checkWorkers(targets, fromArch, existing, checkRemoteHost, remotePathExists)
+	workers, err := checkWorkers(targets, fromArch, existing, etcdEndpoints, checkRemoteHost, remotePathExists, readRemoteFile)
 	if err != nil {
 		return err
 	}
@@ -242,13 +243,15 @@ func checkClusterCA(cfg Config, keys *clusterKeys) error {
 }
 
 // checkWorkers inspects every worker before Cela is installed on any. existing maps the names of the
-// cluster's nodes to their API URLs.
+// cluster's nodes to their API URLs, and etcdEndpoints lists its control nodes.
 func checkWorkers(
 	targets []string,
 	controlArch string,
 	existing map[string]string,
+	etcdEndpoints []string,
 	checkHost func(target string, requireSandbox bool) (name, arch string, useSudo bool, err error),
 	pathExists func(n initNode, path string) (bool, error),
+	readFile func(n initNode, path string) (data string, found bool, err error),
 ) ([]initNode, error) {
 	workers := make([]initNode, 0, len(targets))
 	seenNames := make(map[string]bool)
@@ -272,6 +275,14 @@ func checkWorkers(
 		}
 		if isControl {
 			return nil, fmt.Errorf("%s has etcd data in %s: it is a control node and cannot join as a worker", target, etcdDir)
+		}
+		unit, _, err := readFile(w, celaUnitPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s on %s: %w", celaUnitPath, target, err)
+		}
+		if current := unitFlag(unit, "--etcd-endpoints"); current != "" && !sameMembers(current, strings.Join(etcdEndpoints, ",")) {
+			return nil, fmt.Errorf("%s is a worker of another cluster (%s), not of this one (%s): retire it there first and remove %s",
+				target, current, strings.Join(etcdEndpoints, ","), celaUnitPath)
 		}
 		if seenNames[name] {
 			return nil, fmt.Errorf("duplicate worker hostname %q", name)

@@ -15,29 +15,33 @@ def make_handler(expected_key: str):
         def log_message(self, fmt, *args):
             pass
 
+        def _reject(self, status: int, body: bytes = b""):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
         def _check_auth(self) -> bool:
             if "Proxy-Authorization" in self.headers:
-                self.send_response(400)
-                self.end_headers()
-                self.wfile.write(b"Proxy-Authorization leaked\n")
+                self._reject(400, b"Proxy-Authorization leaked\n")
                 return False
             got = self.headers.get("x-api-key", "")
             if got != expected_key:
-                self.send_response(401)
-                self.end_headers()
-                self.wfile.write(b"invalid x-api-key\n")
+                self._reject(401, b"invalid x-api-key\n")
                 return False
             return True
 
         def do_POST(self):
+            # Read the body first: closing with unread data resets the connection, which can
+            # lose an error response.
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
             if self.path != "/v1/messages":
-                self.send_response(404)
-                self.end_headers()
+                self._reject(404)
                 return
             if not self._check_auth():
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 item = json.loads(raw).get("item", 0)
             except Exception:
@@ -51,8 +55,7 @@ def make_handler(expected_key: str):
 
         def do_GET(self):
             if self.path != "/v1/stream":
-                self.send_response(404)
-                self.end_headers()
+                self._reject(404)
                 return
             if not self._check_auth():
                 return
