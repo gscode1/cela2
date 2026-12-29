@@ -4,6 +4,10 @@ A Kubernetes-free microVM agent sandbox platform running on 1 or 3 Linux control
 
 > **Experimental alpha.** Not security-reviewed and not ready for production or real secrets. See [Honest limitations](#honest-limitations) and [docs/poc.md](docs/poc.md).
 
+![Demo: 3-node Cela 2.0 cluster install, S3 and LiteLLM secret setup, stateful HTTP agent, secret isolation, egress blocking, and SIGKILL failover](docs/demo.gif)
+
+*3-node install, S3 state and proxy-injected LiteLLM secret, stateful HTTP agent over `cela port-forward` (external callers can also use scoped tokens), default-deny egress, and survival after killing the owner node (waits are cut; failover takes about 24–30 s). Recorded with [demo/demo.tape](demo/demo.tape) and [demo/chat-agent.yaml](demo/chat-agent.yaml).*
+
 ## Quickstart
 
 You need one Linux VM with `/dev/kvm` and SSH access:

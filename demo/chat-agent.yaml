@@ -1,0 +1,99 @@
+sandbox: chat-agent
+image: python:3.13-alpine
+memory: 512Mi
+state: 10Mi
+port: 8080
+env:
+  MODEL: deepseek-v4.1-flash-1214
+  LITELLM_API_KEY: injected-by-cela
+grants:
+  - host: litellm.gskode.com
+    secret: litellm
+    allow_private: true
+cmd:
+  - python3
+  - -u
+  - -c
+  - |
+    import json, os, time, urllib.request
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    def load():
+        try:
+            with open("/state/history.json") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return []
+
+    def save(history):
+        with open("/state/history.json", "w") as f:
+            json.dump(history, f)
+        # Unlink .committed before writing .commit to avoid stale guest dentry cache.
+        try:
+            os.unlink("/state/.committed")
+        except FileNotFoundError:
+            pass
+        commit = f"turn-{len(history) // 2}"
+        with open("/state/.commit.tmp", "w") as f:
+            f.write(commit + "\n")
+        os.replace("/state/.commit.tmp", "/state/.commit")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                with open("/state/.committed") as f:
+                    if f.read().strip() == commit:
+                        return
+            except FileNotFoundError:
+                pass
+            time.sleep(0.1)
+        raise TimeoutError("state was not saved")
+
+    def ask(history):
+        system = {"role": "system", "content": "Answer in one short sentence."}
+        req = urllib.request.Request(
+            "https://litellm.gskode.com/v1/chat/completions",
+            data=json.dumps({
+                "model": os.environ["MODEL"],
+                "temperature": 0,
+                "messages": [system] + history,
+            }).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "cela-demo",
+                "Authorization": "Bearer " + os.environ["LITELLM_API_KEY"],
+            },
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.load(resp)["choices"][0]["message"]["content"].strip()
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, code, text):
+            body = (text + "\n").encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != "/leak":
+                return self.reply(200, "ok")
+            try:
+                urllib.request.urlopen("https://example.org", timeout=5)
+                self.reply(200, "UNEXPECTED: example.org is reachable")
+            except OSError as e:
+                self.reply(200, f"blocked: {e}")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            text = self.rfile.read(length).decode()
+            try:
+                history = load() + [{"role": "user", "content": text}]
+                answer = ask(history)
+                history.append({"role": "assistant", "content": answer})
+                save(history)  # reply only once the turn is saved
+            except Exception as e:
+                return self.reply(502, f"error: {e}")
+            self.reply(200, f"turn {len(history) // 2}: {answer}")
+
+    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
