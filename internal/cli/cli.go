@@ -728,7 +728,13 @@ func (c *apiClient) attempt(req *http.Request, timeout time.Duration) (*http.Res
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return nil, true, fmt.Errorf("%s %s: %w", req.Method, req.URL, err)
+	}
+	if ctx.Err() != nil {
+		return nil, true, fmt.Errorf("%s %s: %w", req.Method, req.URL, ctx.Err())
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(raw))
 	return resp, true, nil
