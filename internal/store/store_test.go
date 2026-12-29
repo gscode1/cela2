@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -308,14 +309,35 @@ func TestInboundTokens(t *testing.T) {
 	}
 }
 
+var (
+	freeLoopbackMu    sync.Mutex
+	usedLoopbackAddrs = map[string]bool{}
+)
+
+// freeLoopbackAddr reserves a loopback port not previously returned in this test
+// process, avoiding immediate kernel reuse across consecutive calls.
 func freeLoopbackAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
+	freeLoopbackMu.Lock()
+	defer freeLoopbackMu.Unlock()
+	var held []net.Listener
+	defer func() {
+		for _, ln := range held {
+			_ = ln.Close()
+		}
+	}()
+	for range 64 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "", err
+		}
+		held = append(held, l)
+		addr := l.Addr().String()
+		if !usedLoopbackAddrs[addr] {
+			usedLoopbackAddrs[addr] = true
+			return addr, nil
+		}
 	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr, nil
+	return "", errors.New("could not find an unused loopback port")
 }
 
 // singleNodeConfig returns the config of a control node without PeerURLs.

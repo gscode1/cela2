@@ -51,14 +51,37 @@ func newTestCluster(t *testing.T) *testCluster {
 	return &testCluster{bundle: bundle, secretsKey: secretsKey, client: &http.Client{Transport: transport}}
 }
 
+var (
+	freeAddrMu sync.Mutex
+	usedAddrs  = map[string]bool{}
+)
+
+// freeAddr reserves a loopback port not previously returned in this test process,
+// avoiding immediate kernel reuse across consecutive calls or parallel tests.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	freeAddrMu.Lock()
+	defer freeAddrMu.Unlock()
+	var held []net.Listener
+	defer func() {
+		for _, ln := range held {
+			_ = ln.Close()
+		}
+	}()
+	for range 64 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, ln)
+		addr := ln.Addr().String()
+		if !usedAddrs[addr] {
+			usedAddrs[addr] = true
+			return addr
+		}
 	}
-	defer ln.Close()
-	return ln.Addr().String()
+	t.Fatal("could not find an unused loopback port")
+	return ""
 }
 
 // nodeConfig prepares the directories of a node, with the PKI of the cluster installed.
