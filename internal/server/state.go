@@ -87,7 +87,8 @@ func (s *Server) readLocalState(key string) ([]byte, error) {
 }
 
 // migrateStateToS3 copies the latest archive of every sandbox to the bucket behind to,
-// because nodes restore only from the configured one. from is the previous bucket, or nil.
+// because nodes restore only from the configured one. It fails if an archive is in neither.
+// from is the previous bucket, or nil if there was none, or to if the bucket stays the same.
 // Keys in copied are skipped, and new ones are added to it.
 func (s *Server) migrateStateToS3(ctx context.Context, from, to *state.S3Client, copied map[string]bool) error {
 	lctx, cancel := storeCtx(ctx)
@@ -101,7 +102,21 @@ func (s *Server) migrateStateToS3(ctx context.Context, from, to *state.S3Client,
 		if key == "" || copied[key] {
 			continue
 		}
-		if err := s.copyStateArchive(ctx, key, from, to); err != nil {
+		err := s.copyStateArchive(ctx, key, from, to)
+		if errors.Is(err, state.ErrObjectNotFound) {
+			// A busy sandbox may have saved since the list above, which prunes old archives.
+			cur, gerr := s.getSandbox(ctx, sb.Name)
+			if errors.Is(gerr, model.ErrNotFound) {
+				continue // deleted, together with its archives
+			}
+			if gerr == nil && cur.LatestStateKey != key {
+				if key = cur.LatestStateKey; key == "" {
+					continue // deleted and applied again
+				}
+				err = s.copyStateArchive(ctx, key, from, to)
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("sandbox %s: %w", sb.Name, err)
 		}
 		copied[key] = true
@@ -112,13 +127,22 @@ func (s *Server) migrateStateToS3(ctx context.Context, from, to *state.S3Client,
 func (s *Server) copyStateArchive(ctx context.Context, key string, from, to *state.S3Client) error {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	if from == to {
+		if exists, err := to.HeadObject(ctx, key); err != nil || exists {
+			return err
+		}
+	}
 	archive, err := s.readPreviousState(ctx, key, from)
 	if err == nil {
 		return to.PutObject(ctx, key, archive)
 	}
 	// An earlier attempt or the user may have copied it already.
-	if _, newErr := to.GetObject(ctx, key, 0); newErr != nil {
-		return fmt.Errorf("archive %s: old storage: %w; new bucket: %w", key, err, newErr)
+	exists, headErr := to.HeadObject(ctx, key)
+	if headErr != nil {
+		return fmt.Errorf("archive %s: old storage: %w; new bucket: %w", key, err, headErr)
+	}
+	if !exists {
+		return fmt.Errorf("archive %s is not in the new bucket, and reading the old copy failed: %w", key, err)
 	}
 	return nil
 }
@@ -132,7 +156,9 @@ func (s *Server) readPreviousState(ctx context.Context, key string, from *state.
 		}
 	}
 	if s.cfg.AllowLocalState && errors.Is(err, state.ErrObjectNotFound) {
-		return s.readLocalState(key)
+		if local, lerr := s.readLocalState(key); !errors.Is(lerr, os.ErrNotExist) {
+			return local, lerr
+		}
 	}
 	return nil, err
 }

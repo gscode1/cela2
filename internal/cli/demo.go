@@ -297,16 +297,17 @@ func cmdDemo(c *apiClient, args []string) error {
 	return nil
 }
 
-// checkDemoSecret refuses to overwrite a secret that the demo did not create.
+// checkDemoSecret refuses to run if the secret exists, because the demo would overwrite it
+// and delete it at the end.
 func checkDemoSecret(ctx context.Context, c *apiClient) error {
 	var list []model.SecretMeta
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/secrets", nil, &list); err != nil {
 		return fmt.Errorf("list secrets: %w", err)
 	}
 	for _, sec := range list {
-		if sec.Name == demoSecretName && (sec.Host != demoSecretHost || !strings.EqualFold(sec.Header, demoSecretHeader)) {
-			return fmt.Errorf("secret %q already exists with host=%s header=%s, and the demo would overwrite it: delete it first with `cela secret delete %s`",
-				sec.Name, sec.Host, sec.Header, sec.Name)
+		if sec.Name == demoSecretName {
+			return fmt.Errorf("secret %q already exists, and the demo would overwrite and delete it: if you do not need it, run `cela secret delete %s`",
+				sec.Name, sec.Name)
 		}
 	}
 	return nil

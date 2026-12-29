@@ -466,7 +466,7 @@ func TestStaleGenerationRejected(t *testing.T) {
 			return st.FinishSandboxIfClaimed(ctx, "job", "node-1", "box", 0, claim.Revision, gen)
 		},
 		"crash": func(gen int64) (bool, error) {
-			return st.RecordCrashIfClaimed(ctx, "job", claim.Revision, gen, time.Now())
+			return st.RecordCrashIfClaimed(ctx, "job", claim.Revision, gen, nil, time.Now())
 		},
 		"reset": func(gen int64) (bool, error) {
 			return st.ResetCrashCountIfClaimed(ctx, "job", claim.Revision, gen)
@@ -686,6 +686,7 @@ func TestEventsSplitAndPrunedSeparately(t *testing.T) {
 	const extra = 7
 	for prefix, n := range map[string]int{
 		prefixEventsEgress:    maxEgressEvents + extra,
+		prefixEventsState:     maxStateEvents + extra,
 		prefixEventsLifecycle: maxLifecycleEvents + extra,
 	} {
 		for i := 0; i < n; i += 500 {
@@ -699,8 +700,14 @@ func TestEventsSplitAndPrunedSeparately(t *testing.T) {
 			}
 		}
 	}
-	st.pruneEvents(ctx)
-	for prefix, want := range map[string]int{prefixEventsEgress: maxEgressEvents, prefixEventsLifecycle: maxLifecycleEvents} {
+	if err := st.pruneEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for prefix, want := range map[string]int{
+		prefixEventsEgress:    maxEgressEvents,
+		prefixEventsState:     maxStateEvents,
+		prefixEventsLifecycle: maxLifecycleEvents,
+	} {
 		if got := countKeys(t, ctx, st, prefix); got != want {
 			t.Errorf("%s has %d events after pruning, want %d", prefix, got, want)
 		}
@@ -711,6 +718,33 @@ func TestEventsSplitAndPrunedSeparately(t *testing.T) {
 		if want := fmt.Sprintf("%s%020d", prefix, extra); string(resp.Kvs[0].Key) != want {
 			t.Errorf("oldest kept event = %s, want %s", resp.Kvs[0].Key, want)
 		}
+	}
+}
+
+func TestStateEventFloodKeepsLifecycleEvents(t *testing.T) {
+	st, ctx := openTestStore(t)
+	if err := st.AppendEvent(ctx, model.Event{Type: model.EventSandboxStarted, Sandbox: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	// More than all lifecycle and state events that are kept, and all newer than the one above.
+	prefix, start := eventPrefix(model.EventStateSaveFailed), time.Now().UnixNano()
+	for range 4 {
+		var ops []clientv3.Op
+		for range 500 {
+			start++
+			id := fmt.Sprintf("%020d", start)
+			ops = append(ops, clientv3.OpPut(prefix+id, `{"id":"`+id+`","type":"`+model.EventStateSaveFailed+`"}`))
+		}
+		if _, err := st.client.Txn(ctx).Then(ops...).Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.pruneEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.ListEvents(ctx, 0)
+	if err != nil || len(events) != maxStateEvents+1 || events[0].Type != model.EventSandboxStarted {
+		t.Fatalf("%d events left, err=%v, want %s and the newest %d", len(events), err, model.EventSandboxStarted, maxStateEvents)
 	}
 }
 
@@ -732,8 +766,10 @@ func TestListAndWatchEvents(t *testing.T) {
 	for i, typ := range want {
 		appendEvent(i, typ)
 	}
-	if e, l := countKeys(t, ctx, st, prefixEventsEgress), countKeys(t, ctx, st, prefixEventsLifecycle); e != 3 || l != 3 {
-		t.Fatalf("egress = %d, lifecycle = %d, want 3 each", e, l)
+	for prefix, want := range map[string]int{prefixEventsEgress: 3, prefixEventsState: 1, prefixEventsLifecycle: 2} {
+		if got := countKeys(t, ctx, st, prefix); got != want {
+			t.Fatalf("%s has %d events, want %d", prefix, got, want)
+		}
 	}
 
 	types := func(events []model.Event) (out []string) {
@@ -771,7 +807,7 @@ func TestEventSizeCap(t *testing.T) {
 	for name, ev := range map[string]model.Event{
 		"escaped":   {Host: strings.Repeat("&", 253), Detail: strings.Repeat("<", 512)},
 		"multibyte": {Detail: strings.Repeat("€", 5000)},
-		"invalid":   {Host: strings.Repeat("\xff", 253), Detail: strings.Repeat("\xff", 512)},
+		"mixed":     {Host: "bad-" + strings.Repeat("\xff", 253), Detail: "bad-" + strings.Repeat("\xff", 512)},
 		"control":   {Host: strings.Repeat("\x00", 2000)},
 	} {
 		ev.Type, ev.Sandbox = model.EventEgressBlocked, "web"
@@ -782,23 +818,40 @@ func TestEventSizeCap(t *testing.T) {
 	if err := st.AppendEvent(ctx, model.Event{Type: model.EventStateSaved, Detail: "short & kept"}); err != nil {
 		t.Fatal(err)
 	}
+	// Nothing is left of these fields, but the event itself must be stored.
+	if err := st.AppendEvent(ctx, model.Event{
+		Type: model.EventStateSaved, Sandbox: "invalid", Host: strings.Repeat("\xff", 253), Detail: strings.Repeat("\xff", 512),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	resp, err := st.client.Get(ctx, prefixEvents, clientv3.WithPrefix())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, kv := range resp.Kvs {
+		if strings.Contains(string(kv.Value), "\uFFFD") || strings.Contains(string(kv.Value), `\ufffd`) {
+			t.Errorf("stored a replacement character: %s", kv.Value)
+		}
 		if len(kv.Value) > maxEventJSONBytes {
 			t.Errorf("stored event has %d bytes, want at most %d", len(kv.Value), maxEventJSONBytes)
 		}
 	}
 	events, err := st.ListEvents(ctx, 0)
-	if err != nil || len(events) != 5 {
-		t.Fatalf("got %d events, err=%v, want 5", len(events), err)
+	if err != nil || len(events) != 6 {
+		t.Fatalf("got %d events, err=%v, want 6", len(events), err)
 	}
+	mixed := false
 	for _, ev := range events[:4] {
-		if ev.Sandbox != "web" || ev.Host+ev.Detail == "" || strings.ContainsRune(ev.Detail, '\uFFFD') {
+		if ev.Sandbox != "web" || ev.Host+ev.Detail == "" {
 			t.Errorf("event badly shortened: %+v", ev)
 		}
+		mixed = mixed || ev.Host == "bad-" && ev.Detail == "bad-"
+	}
+	if !mixed {
+		t.Errorf("valid part of a mixed field lost: %+v", events[:4])
+	}
+	if ev := events[5]; ev.Sandbox != "invalid" || ev.Host != "" || ev.Detail != "" {
+		t.Errorf("event with only invalid UTF-8: %+v", ev)
 	}
 	if events[4].Detail != "short & kept" {
 		t.Errorf("small event changed: %+v", events[4])

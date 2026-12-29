@@ -23,6 +23,7 @@ import (
 
 	"github.com/gscode1/cela2/internal/model"
 	"github.com/gscode1/cela2/internal/pki"
+	"github.com/gscode1/cela2/internal/runtime"
 	"github.com/gscode1/cela2/internal/state"
 	"github.com/gscode1/cela2/internal/store"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
@@ -69,16 +70,16 @@ func TestEgressEventLimits(t *testing.T) {
 	}
 	flood("b", 100)
 	flood("c", 100)
-	if sent, _ := drain(); sent["b"] != maxAggBucketsPerSandbox || sent["c"] != 0 {
-		t.Fatalf("sent %v, want the node limit of %d used up by a and b", sent, maxEgressEventsPerWindow)
+	if sent, _ := drain(); sent["b"] != maxAggBucketsPerSandbox || sent["c"] != 1 {
+		t.Fatalf("sent %v, want the node limit of %d used up by a and b, and one event of c", sent, maxEgressEventsPerWindow)
 	}
 	s.flushAggregatedEvents()
-	want := []string{"a <rate-limited> (x92)", "b <rate-limited> (x92)", "c <rate-limited> (x100)"}
+	want := []string{"a <rate-limited> (x92)", "b <rate-limited> (x92)", "c <rate-limited> (x99)"}
 	if sent, limited := drain(); len(sent) != 0 || !slices.Equal(limited, want) {
 		t.Fatalf("flush sent %v and %v, want %v", sent, limited, want)
 	}
 
-	// Summaries of repeated events count towards the next window.
+	// Summaries of repeated events leave the next window to new events.
 	flood("a", 8)
 	flood("a", 8)
 	s.flushAggregatedEvents()
@@ -87,8 +88,25 @@ func TestEgressEventLimits(t *testing.T) {
 	}
 	flood("b", 8)
 	flood("c", 8)
-	if sent, _ := drain(); sent["b"] != 8 || sent["c"] != 0 {
-		t.Fatalf("sent %v, want the 8 events that the summaries left over", sent)
+	if sent, _ := drain(); sent["b"] != 8 || sent["c"] != 8 {
+		t.Fatalf("sent %v, want all 8 events of both", sent)
+	}
+	s.flushAggregatedEvents()
+	drain()
+
+	// However many sandboxes are noisy, the first host of each stays visible.
+	const sandboxes = maxAggBuckets + 10
+	for i := range sandboxes {
+		flood(fmt.Sprintf("s%d", i), 100)
+	}
+	sent, _ := drain()
+	total := 0
+	for _, n := range sent {
+		total += n
+	}
+	// Each of the first two takes 8, which uses up the node limit.
+	if len(sent) != sandboxes || total != maxEgressEventsPerWindow+sandboxes-2 {
+		t.Fatalf("%d sandboxes sent %d events, want all %d with one each after the first two", len(sent), total, sandboxes)
 	}
 }
 
@@ -318,6 +336,156 @@ func (kv *putHookKV) Put(ctx context.Context, key, val string, opts ...clientv3.
 	return kv.KV.Put(ctx, key, val, opts...)
 }
 
+// getHookKV runs after behind the first Get of key.
+type getHookKV struct {
+	clientv3.KV
+	key   string
+	after func()
+}
+
+func (kv *getHookKV) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	resp, err := kv.KV.Get(ctx, key, opts...)
+	if after := kv.after; key == kv.key && after != nil {
+		kv.after = nil
+		after()
+	}
+	return resp, err
+}
+
+// takeObject removes an object from the fake S3 and returns it.
+func (h *testServerHarness) takeObject(path string) []byte {
+	h.s3Mu.Lock()
+	defer h.s3Mu.Unlock()
+	data := h.s3Objs[path]
+	delete(h.s3Objs, path)
+	return data
+}
+
+func (h *testServerHarness) putObject(path string, data []byte) {
+	h.s3Mu.Lock()
+	defer h.s3Mu.Unlock()
+	h.s3Objs[path] = data
+}
+
+// setBucket switches the harness to another bucket of its fake S3.
+func (h *testServerHarness) setBucket(t *testing.T, bucket string) *httptest.ResponseRecorder {
+	t.Helper()
+	cfg, err := h.srv.store.GetS3Config(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return adminCall(h.srv, http.MethodPost, "/v1/s3",
+		fmt.Sprintf(`{"endpoint":%q,"bucket":%q,"access_key":"ak","secret_key":"sk"}`, cfg.Endpoint, bucket))
+}
+
+func TestFailedS3SwitchCanBeRetried(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, false)
+	ctx := context.Background()
+	claim := runSandbox(t, h.srv, "web", 0)
+	saveStates(t, h.srv, "web", claim, 1)
+
+	// A save lands during the switch, and S3 cannot serve it to the second pass.
+	var key string
+	var archive []byte
+	cli := h.srv.store.Client()
+	cli.KV = &putHookKV{KV: cli.KV, key: "/config/s3", before: func() {
+		key = saveStates(t, h.srv, "web", claim, 1)[0]
+		archive = h.takeObject("/cela-state/" + key)
+	}}
+	for _, attempt := range []string{"switch", "retry"} {
+		if rec := h.setBucket(t, "new"); rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "S3 config not changed") {
+			t.Fatalf("%s without the archive: %d %q, want 502", attempt, rec.Code, rec.Body)
+		}
+		if cfg, err := h.srv.store.GetS3Config(ctx); err != nil || cfg.Bucket != "cela-state" {
+			t.Fatalf("%s: bucket = %q err=%v, want the previous one", attempt, cfg.Bucket, err)
+		}
+	}
+
+	h.putObject("/cela-state/"+key, archive)
+	if rec := h.setBucket(t, "new"); rec.Code != http.StatusOK {
+		t.Fatalf("retry after S3 recovered: %d %q", rec.Code, rec.Body)
+	}
+	if got := h.takeObject("/new/" + key); len(got) == 0 || !bytes.Equal(got, archive) {
+		t.Fatal("the archive was not copied")
+	}
+}
+
+func TestSetSameS3BucketChecksState(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, false)
+	key := saveStates(t, h.srv, "web", runSandbox(t, h.srv, "web", 0), 1)[0]
+	// As after a crash between saving the config and copying the state.
+	archive := h.takeObject("/cela-state/" + key)
+	if rec := h.setBucket(t, "cela-state"); rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "sandbox web") {
+		t.Fatalf("missing archive: %d %q, want 502 naming the sandbox", rec.Code, rec.Body)
+	}
+
+	h.srv.cfg.AllowLocalState = true
+	p, err := h.srv.localStatePath(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec := h.setBucket(t, "cela-state"); rec.Code != http.StatusOK {
+		t.Fatalf("archive in local state: %d %q", rec.Code, rec.Body)
+	}
+	if got := h.takeObject("/cela-state/" + key); !bytes.Equal(got, archive) {
+		t.Fatal("local archive not uploaded")
+	}
+}
+
+func TestSwitchS3BucketWhileStateIsPruned(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, false)
+	busy, deleted := runSandbox(t, h.srv, "busy", 0), runSandbox(t, h.srv, "deleted", 0)
+	first := saveStates(t, h.srv, "busy", busy, 1)[0]
+	saveStates(t, h.srv, "deleted", deleted, 1)
+
+	// Both change right after the migration has listed them.
+	var second string
+	cli := h.srv.store.Client()
+	cli.KV = &getHookKV{KV: cli.KV, key: "/sandboxes/", after: func() {
+		second = saveStates(t, h.srv, "busy", busy, 1)[0]
+		h.takeObject("/cela-state/" + first)
+		if rec := adminCall(h.srv, http.MethodDelete, "/v1/sandboxes/deleted", ""); rec.Code != http.StatusNoContent {
+			t.Errorf("delete = %d %q", rec.Code, rec.Body)
+		}
+	}}
+	if rec := h.setBucket(t, "new"); rec.Code != http.StatusOK {
+		t.Fatalf("switch: %d %q", rec.Code, rec.Body)
+	}
+	if second == "" || len(h.takeObject("/new/"+second)) == 0 {
+		t.Fatalf("latest archive %q not copied", second)
+	}
+}
+
+func TestCrashRecordsExitCode(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, true)
+	skipImagePulls(h.srv)
+	runSandbox(t, h.srv, "failed", 0)
+	h.fake.addBox(runtime.BoxStatus{Name: "failed", BoxID: "box-failed"})
+	h.fake.setExited("failed", 3)
+	runSandbox(t, h.srv, "lost", 0)
+	h.srv.reconcileOnce(context.Background())
+
+	// Another node cannot ask the sandboxd of the owner, so it must be in the store.
+	peer, _ := addPeer(t, h, "node-2")
+	list := listByName(t, peer)
+	if sb := list["failed"]; sb.CrashCount != 1 || sb.ExitCode == nil || *sb.ExitCode != 3 {
+		t.Errorf("failed: %+v, want one crash with exit code 3", sb)
+	}
+	if sb := list["lost"]; sb.CrashCount != 1 || sb.ExitCode != nil {
+		t.Errorf("lost: %+v, want one crash without an exit code", sb)
+	}
+}
+
 func TestSwitchS3Bucket(t *testing.T) {
 	t.Parallel()
 	h := newTestServer(t, false)
@@ -355,12 +523,20 @@ func TestSwitchS3Bucket(t *testing.T) {
 	}
 	wantBucket("cela-state", "sk")
 
-	// The same bucket with a new key copies nothing, so the lost archive does not matter.
-	puts := h.s3Puts.Load()
-	if rec := setS3("cela-state", "rotated"); rec.Code != http.StatusOK || h.s3Puts.Load() != puts {
-		t.Fatalf("same bucket: %d %q, %d uploads", rec.Code, rec.Body, h.s3Puts.Load()-puts)
+	// The same bucket with a new key: the lost archive is reported, but the key must be saved.
+	if rec := setS3("cela-state", "rotated"); rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "S3 config changed") {
+		t.Fatalf("same bucket without the archive: %d %q, want 502", rec.Code, rec.Body)
 	}
 	wantBucket("cela-state", "rotated")
+
+	// With all archives in place, it copies nothing.
+	h.putObject("/cela-state/"+first, archive)
+	puts := h.s3Puts.Load()
+	if rec := setS3("cela-state", "rotated-again"); rec.Code != http.StatusOK || h.s3Puts.Load() != puts {
+		t.Fatalf("same bucket: %d %q, %d uploads", rec.Code, rec.Body, h.s3Puts.Load()-puts)
+	}
+	wantBucket("cela-state", "rotated-again")
+	h.takeObject("/cela-state/" + first)
 
 	// The user has copied it by hand.
 	h.s3Mu.Lock()

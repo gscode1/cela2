@@ -23,9 +23,9 @@ import (
 const (
 	defaultMaxStateBytes int64 = 256 * 1024 * 1024
 	maxCommitBytes       int64 = 4096
-	// maxStateEntries counts every directory entry PackDir lists, even skipped ones,
+	// maxStateEntries limits every directory entry PackDir lists, even skipped ones,
 	// because listing them already costs host memory.
-	maxStateEntries = 10000
+	maxStateEntries = 100000
 	// maxStateDepth is the number of path components below the state dir.
 	maxStateDepth = 64
 	// tarHeaderBytes is the size of a basic tar header block.
@@ -50,9 +50,10 @@ func openNonblock(root *os.Root, name string) (*os.File, error) {
 // It lists in batches so that a huge directory cannot exhaust memory or outlive ctx.
 type walkFS struct {
 	fs.FS
-	ctx     context.Context
-	root    *os.Root
-	entries int
+	ctx        context.Context
+	root       *os.Root
+	entries    int
+	maxEntries int
 }
 
 func (w *walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
@@ -68,8 +69,8 @@ func (w *walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		}
 		batch, err := f.ReadDir(1024)
 		w.entries += len(batch)
-		if w.entries > maxStateEntries {
-			return nil, fmt.Errorf("%w: more than %d entries", ErrStateLimitExceeded, maxStateEntries)
+		if w.entries > w.maxEntries {
+			return nil, fmt.Errorf("%w: more than %d entries", ErrStateLimitExceeded, w.maxEntries)
 		}
 		entries = append(entries, batch...)
 		if errors.Is(err, io.EOF) {
@@ -214,6 +215,11 @@ func HasUserFiles(dir string) (bool, error) {
 // .commit/.committed control files, sockets and FIFOs. It enforces limitBytes on both
 // the uncompressed size (file content plus metadata) and the compressed size.
 func PackDir(ctx context.Context, dir string, limitBytes int64) ([]byte, error) {
+	return packDir(ctx, dir, limitBytes, maxStateEntries, maxStateDepth)
+}
+
+// packDir takes the entry and depth limits as arguments, so that tests need few files.
+func packDir(ctx context.Context, dir string, limitBytes int64, maxEntries, maxDepth int) ([]byte, error) {
 	limit := limitBytes
 	if limit <= 0 {
 		limit = defaultMaxStateBytes
@@ -243,7 +249,7 @@ func PackDir(ctx context.Context, dir string, limitBytes int64) ([]byte, error) 
 		totalBytes += meta + size
 		return nil
 	}
-	err = fs.WalkDir(&walkFS{FS: root.FS(), ctx: ctx, root: root}, ".", func(relSlash string, d fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(&walkFS{FS: root.FS(), ctx: ctx, root: root, maxEntries: maxEntries}, ".", func(relSlash string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -253,8 +259,8 @@ func PackDir(ctx context.Context, dir string, limitBytes int64) ([]byte, error) 
 		if relSlash == "." {
 			return nil
 		}
-		if strings.Count(relSlash, "/")+1 > maxStateDepth {
-			return fmt.Errorf("%w: more than %d levels deep", ErrStateLimitExceeded, maxStateDepth)
+		if strings.Count(relSlash, "/")+1 > maxDepth {
+			return fmt.Errorf("%w: more than %d levels deep", ErrStateLimitExceeded, maxDepth)
 		}
 		if path.Dir(relSlash) == "." && isControlFile(d.Name()) {
 			if d.IsDir() {

@@ -547,10 +547,48 @@ func TestFIFODoesNotBlock(t *testing.T) {
 		t.Fatalf("openNonblock: %v", err)
 	}
 	if err := returnsPromptly(t, func() error {
-		_, err := (&walkFS{FS: root.FS(), ctx: context.Background(), root: root}).ReadDir("fifo")
+		_, err := (&walkFS{FS: root.FS(), ctx: context.Background(), root: root, maxEntries: maxStateEntries}).ReadDir("fifo")
 		return err
 	}); err == nil {
 		t.Fatal("expected ReadDir on a FIFO to fail")
+	}
+}
+
+func TestS3HeadObject(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sig, _ := strings.Cut(r.Header.Get("Authorization"), "Signature=")
+		if r.Method != http.MethodHead || sig != expectedS3Signature(r, "sk") {
+			t.Errorf("%s %s: want a correctly signed HEAD", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/cela-state/state/sb/rev 1.tar.gz":
+		case "/cela-state/state/sb/missing":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+	cli, err := NewS3Client(model.S3Config{Endpoint: srv.URL, Bucket: "cela-state", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key             string
+		exists, wantErr bool
+	}{
+		{key: "state/sb/rev 1.tar.gz", exists: true},
+		{key: "/state/sb/rev 1.tar.gz", exists: true},
+		{key: "state/sb/missing"},
+		{key: "state/sb/denied", wantErr: true},
+	} {
+		if exists, err := cli.HeadObject(context.Background(), tc.key); exists != tc.exists || (err != nil) != tc.wantErr {
+			t.Errorf("HeadObject(%q) = %v, %v; want %v, error %v", tc.key, exists, err, tc.exists, tc.wantErr)
+		}
+	}
+	srv.Close()
+	if exists, err := cli.HeadObject(context.Background(), "state/sb/missing"); exists || err == nil {
+		t.Errorf("unreachable S3: %v, %v; want an error", exists, err)
 	}
 }
 
@@ -761,25 +799,29 @@ func tarNames(t *testing.T, archive []byte) []string {
 }
 
 func TestPackDirEntryLimit(t *testing.T) {
+	const limit = 100
+	pack := func(dir string) ([]byte, error) {
+		return packDir(context.Background(), dir, 0, limit, maxStateDepth)
+	}
 	// Two directories, so that only their sum reaches the limit.
 	dir := t.TempDir()
 	for _, sub := range []string{"a", "b"} {
 		if err := os.Mkdir(filepath.Join(dir, sub), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		writeFiles(t, filepath.Join(dir, sub), maxStateEntries/2-1)
+		writeFiles(t, filepath.Join(dir, sub), limit/2-1)
 	}
-	archive, err := PackDir(context.Background(), dir, 0)
+	archive, err := pack(dir)
 	if err != nil {
 		t.Fatalf("PackDir at the entry limit: %v", err)
 	}
-	if got := len(tarNames(t, archive)); got != maxStateEntries {
-		t.Fatalf("packed %d entries, want %d", got, maxStateEntries)
+	if got := len(tarNames(t, archive)); got != limit {
+		t.Fatalf("packed %d entries, want %d", got, limit)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "b", "extra"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(context.Background(), dir, 0); !errors.Is(err, ErrStateLimitExceeded) {
+	if _, err := pack(dir); !errors.Is(err, ErrStateLimitExceeded) {
 		t.Fatalf("expected ErrStateLimitExceeded above the entry limit, got %v", err)
 	}
 }
@@ -884,7 +926,7 @@ func TestPackDirStopsWhenCanceled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	w := &walkFS{FS: root.FS(), ctx: &countdownCtx{context.Background(), 1}, root: root}
+	w := &walkFS{FS: root.FS(), ctx: &countdownCtx{context.Background(), 1}, root: root, maxEntries: maxStateEntries}
 	if _, err := w.ReadDir("."); !errors.Is(err, context.Canceled) || w.entries != 1024 {
 		t.Fatalf("expected context.Canceled after 1024 entries, got %v after %d", err, w.entries)
 	}

@@ -86,6 +86,27 @@ func (c *S3Client) HeadBucket(ctx context.Context) error {
 	return nil
 }
 
+// HeadObject reports whether key exists.
+func (c *S3Client) HeadObject(ctx context.Context, key string) (bool, error) {
+	key = strings.TrimLeft(key, "/")
+	req, err := c.newSignedRequest(ctx, http.MethodHead, "/"+c.bucket+"/"+key, nil, "", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	}
+	return false, fmt.Errorf("S3 HEAD %s failed: HTTP %d", key, resp.StatusCode)
+}
+
 func (c *S3Client) PutObject(ctx context.Context, key string, data []byte) error {
 	key = strings.TrimLeft(key, "/")
 	req, err := c.newSignedRequest(ctx, http.MethodPut, "/"+c.bucket+"/"+key, nil, "application/gzip", data)

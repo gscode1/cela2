@@ -313,11 +313,19 @@ func ParseSandboxYAML(data []byte) (SandboxManifest, error) {
 	if err := dec.Decode(&m); err != nil && !errors.Is(err, io.EOF) {
 		return m, fmt.Errorf("parse YAML: %w", err)
 	}
-	var extra any
-	if err := dec.Decode(&extra); err == nil {
-		return m, errors.New("parse YAML: only one document is allowed")
-	} else if !errors.Is(err, io.EOF) {
-		return m, fmt.Errorf("parse YAML: %w", err)
+	// Empty documents, e.g. after a trailing "---", are harmless.
+	for {
+		var extra any
+		err := dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return m, fmt.Errorf("parse YAML: %w", err)
+		}
+		if extra != nil {
+			return m, errors.New("parse YAML: only one document is allowed")
+		}
 	}
 	if _, _, err := ManifestToModel(m, time.Now().UTC()); err != nil {
 		return m, err

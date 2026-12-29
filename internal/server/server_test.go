@@ -260,7 +260,13 @@ func newTestServer(t *testing.T, allowLocalState bool) *testServerHarness {
 		}
 		switch r.Method {
 		case http.MethodHead:
-			w.WriteHeader(http.StatusOK)
+			h.s3Mu.Lock()
+			_, ok := h.s3Objs[r.URL.Path]
+			h.s3Mu.Unlock()
+			// Every bucket exists, but not every object.
+			if !ok && strings.Count(r.URL.Path, "/") > 1 {
+				w.WriteHeader(http.StatusNotFound)
+			}
 		case http.MethodPut:
 			var buf []byte
 			tmp := make([]byte, 4096)

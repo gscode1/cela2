@@ -198,9 +198,11 @@ func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID st
 }
 
 // RecordCrashIfClaimed increments CrashCount and sets a cluster-wide exponential backoff (max 60s).
-func (s *Store) RecordCrashIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, now time.Time) (bool, error) {
+// exitCode is nil if it is unknown.
+func (s *Store) RecordCrashIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, exitCode *int, now time.Time) (bool, error) {
 	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		sb.CrashCount++
+		sb.ExitCode = exitCode
 		shift := min(sb.CrashCount-1, 5)
 		backoff := min(2*time.Second<<shift, 60*time.Second)
 		sb.RestartAfter = now.UTC().Add(backoff)

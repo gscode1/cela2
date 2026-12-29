@@ -224,7 +224,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			st, ok := stByName[o.name]
 			switch {
 			case !ok:
-				s.crashAndRelease(ctx, o, "box_missing")
+				s.crashAndRelease(ctx, o, nil, "box_missing")
 				s.purged = false
 				s.wakeReconcile()
 			case !st.Exited:
@@ -246,9 +246,9 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 					}()
 				}
 			case st.ExitCode != nil:
-				s.crashAndRelease(ctx, o, fmt.Sprintf("exit_code=%d", *st.ExitCode))
+				s.crashAndRelease(ctx, o, st.ExitCode, fmt.Sprintf("exit_code=%d", *st.ExitCode))
 			default:
-				s.crashAndRelease(ctx, o, "exit_code=unknown")
+				s.crashAndRelease(ctx, o, nil, "exit_code=unknown")
 			}
 		}
 	}
@@ -296,9 +296,9 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 }
 
 // crashAndRelease records a crash with backoff and frees the sandbox for a restart on any node.
-func (s *Server) crashAndRelease(ctx context.Context, o *ownedSandbox, detail string) {
+func (s *Server) crashAndRelease(ctx context.Context, o *ownedSandbox, exitCode *int, detail string) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_, _ = s.store.RecordCrashIfClaimed(cctx, o.name, o.claim.Revision, o.generation, time.Now().UTC())
+	_, _ = s.store.RecordCrashIfClaimed(cctx, o.name, o.claim.Revision, o.generation, exitCode, time.Now().UTC())
 	cancel()
 	s.enqueueEvent(model.Event{
 		Type:    model.EventSandboxExited,

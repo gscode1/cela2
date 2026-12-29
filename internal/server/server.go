@@ -63,7 +63,7 @@ const (
 	eventWindow              = 2 * time.Second
 	maxAggBuckets            = 64
 	maxAggBucketsPerSandbox  = 8
-	maxEgressEventsPerWindow = 16 // per node; rate-limited summaries come on top
+	maxEgressEventsPerWindow = 16 // per node; summaries and the first event of each sandbox come on top
 	maxEventHostBytes        = 128
 	maxEventDetailBytes      = 256
 
@@ -164,7 +164,7 @@ type Server struct {
 	aggMu     sync.Mutex
 	aggSeen   map[aggKey]struct{}
 	aggCounts map[aggKey]int
-	aggSent   int // egress events sent in this window, without rate-limited summaries
+	aggSent   int // egress events sent in this window, without summaries
 
 	spaceMu           sync.Mutex
 	lastSpaceRecovery time.Time
@@ -381,9 +381,10 @@ func Run(ctx context.Context, cfg Config) error {
 	errCh := make(chan error, 2)
 	proxySock := filepath.Join(cfg.RunDir, "proxy.sock")
 	proxySrv := &http.Server{
-		Handler:           s.proxy,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       10 * time.Second,
+		Handler: s.proxy,
+		// Clients are not authenticated until their headers are read, and all are local.
+		ReadHeaderTimeout: 2 * time.Second,
+		IdleTimeout:       2 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
 	// Sandboxes must not be able to hold idle connections open.
@@ -508,19 +509,20 @@ func (s *Server) enqueueEvent(ev model.Event) {
 	s.pushEvent(ev)
 }
 
-// admitBucketLocked reports whether sandbox may start another bucket in this window.
-// The caller holds s.aggMu.
+// admitBucketLocked reports whether sandbox may start another bucket in this window. The
+// first one is always admitted, so that noisy sandboxes cannot hide which host another one
+// tried to reach. The caller holds s.aggMu.
 func (s *Server) admitBucketLocked(sandbox string) bool {
-	if s.aggSent >= maxEgressEventsPerWindow || len(s.aggSeen) >= maxAggBuckets {
-		return false
-	}
 	n := 0
 	for k := range s.aggSeen {
 		if k.sandbox == sandbox {
 			n++
 		}
 	}
-	return n < maxAggBucketsPerSandbox
+	if n == 0 {
+		return true
+	}
+	return n < maxAggBucketsPerSandbox && s.aggSent < maxEgressEventsPerWindow && len(s.aggSeen) < maxAggBuckets
 }
 
 // cleanEventField drops ASCII control characters, which could forge terminal output, and
@@ -547,13 +549,7 @@ func (s *Server) flushAggregatedEvents() {
 	counts := s.aggCounts
 	s.aggCounts = make(map[aggKey]int)
 	clear(s.aggSeen)
-	// The summaries sent below count towards the new window.
 	s.aggSent = 0
-	for k := range counts {
-		if k.detail != rateLimitedDetail {
-			s.aggSent++
-		}
-	}
 	s.aggMu.Unlock()
 
 	now := time.Now().UTC()
@@ -1437,13 +1433,19 @@ func (s *Server) handleSetS3(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
-	if !sameBucket {
-		// Sandboxes may have saved to the old storage during the first pass. The switch is
-		// done, so a client that disconnects must not abort this.
-		if err := s.migrateStateToS3(context.WithoutCancel(r.Context()), oldCli, cli, copied); err != nil {
-			http.Error(w, fmt.Sprintf("S3 config changed, but migrate state saved meanwhile failed: %v", err), http.StatusBadGateway)
-			return
+	// Sandboxes may have saved to the old storage during the first pass. An unchanged bucket
+	// is checked too, because an earlier switch to it may have been interrupted here. The
+	// config is saved, so a client that disconnects must not abort this.
+	if sameBucket {
+		oldCli = cli // the previous credentials may be invalid by now
+	}
+	if err := s.migrateStateToS3(context.WithoutCancel(r.Context()), oldCli, cli, copied); err != nil {
+		result := "S3 config changed"
+		if prevErr == nil && !sameBucket && s.restoreS3Config(prev) {
+			result = "S3 config not changed"
 		}
+		http.Error(w, fmt.Sprintf("%s: migrate state failed: %v", result, err), http.StatusBadGateway)
+		return
 	}
 	ctx, cancel = storeCtx(r.Context())
 	saved, err := s.store.GetS3Config(ctx)
@@ -1453,6 +1455,17 @@ func (s *Server) handleSetS3(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, saved.Meta())
+}
+
+// restoreS3Config undoes a failed switch, so that a retry can still copy from the old bucket.
+func (s *Server) restoreS3Config(prev model.S3Config) bool {
+	ctx, cancel := storeCtx(context.Background())
+	defer cancel()
+	if err := s.store.PutS3Config(ctx, prev); err != nil {
+		fmt.Fprintf(os.Stderr, "%s restore previous S3 config failed: %v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleGetS3(w http.ResponseWriter, r *http.Request) {

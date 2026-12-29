@@ -80,15 +80,14 @@ func TestDemoChecksS3(t *testing.T) {
 	}
 }
 
-func TestDemoRefusesForeignSecret(t *testing.T) {
+func TestDemoRefusesExistingSecret(t *testing.T) {
 	for _, tt := range []struct {
 		name, secrets, err string
 	}{
 		{"none", `[]`, ""},
-		{"from an earlier demo", `[{"name":"demo-secret","host":"postman-echo.com","header":"X-Demo-Secret"}]`, ""},
+		{"from an earlier demo", `[{"name":"demo-secret","host":"postman-echo.com","header":"X-Demo-Secret"}]`, "cela secret delete demo-secret"},
 		{"other name", `[{"name":"gh","host":"api.github.com","header":"Authorization"}]`, ""},
-		{"other host", `[{"name":"demo-secret","host":"example.com","header":"x-demo-secret"}]`, `secret "demo-secret" already exists with host=example.com`},
-		{"other header", `[{"name":"demo-secret","host":"postman-echo.com","header":"x-api-key"}]`, "header=x-api-key"},
+		{"other host", `[{"name":"demo-secret","host":"example.com","header":"x-demo-secret"}]`, `secret "demo-secret" already exists`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var requests []string

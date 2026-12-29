@@ -78,12 +78,22 @@ func TestParseSandboxYAMLRejectsBadInput(t *testing.T) {
 		base + "mem: 4Gi\n":   "mem",
 		base + "grants:\n  - host: a.com\n    allow-private: true\n": "allow-private",
 		base + "---\n" + base:            "only one document",
+		base + "---\n---\n" + base:       "only one document",
 		base + "---\nsandbox: [broken\n": "parse YAML",
 		"":                               "sandbox:",
 		"# only this\n":                  "sandbox:",
 	} {
 		if _, err := ParseSandboxYAML([]byte(yaml)); err == nil || !strings.Contains(err.Error(), wantErr) {
 			t.Errorf("%q: err = %v, want it to mention %q", yaml, err, wantErr)
+		}
+	}
+}
+
+func TestParseSandboxYAMLAllowsEmptyTrailingDocuments(t *testing.T) {
+	const base = "sandbox: web\nimage: alpine:3.21\n"
+	for _, yaml := range []string{base + "---\n", base + "---\n# only a comment\n", base + "---\n---\n", base + "...\n"} {
+		if m, err := ParseSandboxYAML([]byte(yaml)); err != nil || m.Sandbox != "web" {
+			t.Errorf("%q: sandbox = %q, err = %v", yaml, m.Sandbox, err)
 		}
 	}
 }

@@ -149,7 +149,60 @@ func TestParseRunArgs(t *testing.T) {
 	}
 }
 
+// shortenResultWait speeds up tests whose sandbox still runs when its logs end.
+func shortenResultWait(t *testing.T) {
+	old := followResultWait
+	followResultWait = 50 * time.Millisecond
+	t.Cleanup(func() { followResultWait = old })
+}
+
+// TestRunFollowDetectsCrash covers a node that learns about the crash only from the store,
+// a moment after the logs have ended.
+func TestRunFollowDetectsCrash(t *testing.T) {
+	const running = `"status":"running","box_id":"b1","crash_count":1`
+	for _, tt := range []struct {
+		name  string
+		polls []string // states after the logs ended, the last one repeats
+		err   string
+	}{
+		{"exit code recorded late", []string{running, running, `"status":"pending","crash_count":2,"exit_code":3`}, "sandbox box exited with code 3"},
+		{"recorded before the claim is released", []string{running, `"status":"running","box_id":"b1","crash_count":2,"exit_code":3`}, "sandbox box exited with code 3"},
+		{"unknown exit code", []string{running, `"status":"pending","crash_count":2`}, "sandbox box crashed"},
+		{"already restarted", []string{`"status":"running","box_id":"b2","crash_count":2`}, "sandbox box crashed"},
+		{"earlier crash only", []string{running, `"status":"finished","box_id":"b1","crash_count":1,"exit_code":0`}, ""},
+		{"deleted", []string{running, ""}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			polls := tt.polls
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/logs") {
+					fmt.Fprintln(w, "hello")
+					return
+				}
+				if polls[0] == "" {
+					fmt.Fprint(w, `[]`)
+				} else {
+					fmt.Fprintf(w, `[{"name":"box",%s}]`, polls[0])
+				}
+				if len(polls) > 1 {
+					polls = polls[1:]
+				}
+			}))
+			defer srv.Close()
+			sb := model.Sandbox{Name: "box", Status: model.StatusRunning, BoxID: "b1", CrashCount: 1}
+			err := followNewSandbox(&apiClient{endpoints: []string{srv.URL}, http: srv.Client()}, sb, "", io.Discard)
+			if tt.err == "" && err != nil || tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)) {
+				t.Errorf("err = %v, want %q", err, tt.err)
+			}
+			if len(polls) != 1 {
+				t.Errorf("stopped before the final state, %d left", len(polls)-1)
+			}
+		})
+	}
+}
+
 func TestRunFollowWaitsForStart(t *testing.T) {
+	shortenResultWait(t)
 	tests := []struct {
 		name       string
 		list       string // sandbox state once polled
@@ -231,6 +284,7 @@ func TestRunFollowTimeout(t *testing.T) {
 
 // TestRunFollowSkipsReplacedBox re-applies a sandbox whose old box "b1" still has logs.
 func TestRunFollowSkipsReplacedBox(t *testing.T) {
+	shortenResultWait(t)
 	const old = `"status":"running","box_id":"b1","generation":1`
 	tests := []struct {
 		name  string

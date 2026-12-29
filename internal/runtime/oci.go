@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -36,6 +37,10 @@ const (
 // ociCacheMu makes "validate, then remove or publish" one step. Otherwise a caller that
 // found a corrupt bundle could remove the good one another caller has published since.
 var ociCacheMu sync.Mutex
+
+// errCorruptBundle marks a bundle that only a new pull can repair, unlike one that could
+// not be read just now.
+var errCorruptBundle = errors.New("corrupt OCI bundle")
 
 // EnsureOCIBundle resolves ref to a local OCI image layout directory.
 // If ref starts with "/" or "oci:", it validates and uses that existing local OCI layout directly.
@@ -102,12 +107,16 @@ func EnsureOCIBundle(ctx context.Context, ref, cacheRoot string) (string, error)
 	return dir, nil
 }
 
-// checkCachedBundle reports whether dir holds a valid bundle. If not, it removes dir.
+// checkCachedBundle reports whether dir holds a valid bundle. It removes a corrupt one.
 func checkCachedBundle(dir string) (bool, error) {
 	ociCacheMu.Lock()
 	defer ociCacheMu.Unlock()
-	if validateOCILayout(dir) == nil {
+	err := validateOCILayout(dir)
+	if err == nil {
 		return true, nil
+	}
+	if !errors.Is(err, errCorruptBundle) {
+		return false, fmt.Errorf("check cached OCI bundle: %w", err)
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return false, fmt.Errorf("remove invalid OCI bundle: %w", err)
@@ -128,29 +137,37 @@ func CleanTempOCIBundles(cacheRoot string) {
 
 // validateOCILayout checks that dir is an OCI layout whose blobs are all present with
 // their exact size. It does not hash them, which would be slow for each sandbox start.
+// The error wraps errCorruptBundle unless a file could not be read.
 func validateOCILayout(dir string) error {
 	marker, err := os.ReadFile(filepath.Join(dir, "oci-layout"))
 	if err != nil {
-		return err
+		return corruptIfMissing(err)
 	}
 	if !json.Valid(marker) {
-		return errors.New("oci-layout is not valid JSON")
+		return fmt.Errorf("%w: oci-layout is not valid JSON", errCorruptBundle)
 	}
 	return validateOCIIndex(dir, filepath.Join(dir, "index.json"))
 }
 
-func validateOCIIndex(dir, path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+func corruptIfMissing(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", errCorruptBundle, err)
 	}
-	defer f.Close()
-	index, err := v1.ParseIndexManifest(f)
+	return err
+}
+
+func validateOCIIndex(dir, path string) error {
+	// Reading comes before parsing, so that a read error cannot pass for invalid JSON.
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
+		return corruptIfMissing(err)
+	}
+	index, err := v1.ParseIndexManifest(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("%w: parse %s: %w", errCorruptBundle, path, err)
 	}
 	if len(index.Manifests) == 0 {
-		return fmt.Errorf("%s lists no manifests", path)
+		return fmt.Errorf("%w: %s lists no manifests", errCorruptBundle, path)
 	}
 	for _, desc := range index.Manifests {
 		blob, err := validateOCIBlob(dir, desc)
@@ -171,14 +188,13 @@ func validateOCIIndex(dir, path string) error {
 }
 
 func validateOCIManifest(dir, path string) error {
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return corruptIfMissing(err)
 	}
-	defer f.Close()
-	manifest, err := v1.ParseManifest(f)
+	manifest, err := v1.ParseManifest(bytes.NewReader(raw))
 	if err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
+		return fmt.Errorf("%w: parse %s: %w", errCorruptBundle, path, err)
 	}
 	for _, desc := range append(manifest.Layers, manifest.Config) {
 		if _, err := validateOCIBlob(dir, desc); err != nil {
@@ -191,15 +207,15 @@ func validateOCIManifest(dir, path string) error {
 // validateOCIBlob returns the path of the blob desc refers to.
 func validateOCIBlob(dir string, desc v1.Descriptor) (string, error) {
 	if desc.Digest.Hex == "" {
-		return "", errors.New("OCI descriptor has no digest")
+		return "", fmt.Errorf("%w: OCI descriptor has no digest", errCorruptBundle)
 	}
 	path := filepath.Join(dir, "blobs", desc.Digest.Algorithm, desc.Digest.Hex)
 	st, err := os.Stat(path)
 	if err != nil {
-		return "", err
+		return "", corruptIfMissing(err)
 	}
 	if !st.Mode().IsRegular() || st.Size() != desc.Size {
-		return "", fmt.Errorf("blob %s: %d bytes, want a file of %d", desc.Digest, st.Size(), desc.Size)
+		return "", fmt.Errorf("%w: blob %s: %d bytes, want a file of %d", errCorruptBundle, desc.Digest, st.Size(), desc.Size)
 	}
 	return path, nil
 }

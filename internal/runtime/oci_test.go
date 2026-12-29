@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -98,10 +99,47 @@ func TestValidateOCILayout(t *testing.T) {
 			if err := damage(dir); err != nil {
 				t.Fatal(err)
 			}
-			if validateOCILayout(dir) == nil {
-				t.Error("damaged layout accepted")
+			if err := validateOCILayout(dir); !errors.Is(err, errCorruptBundle) {
+				t.Errorf("damaged layout: err = %v, want errCorruptBundle", err)
+			}
+			if hit, err := checkCachedBundle(dir); hit || err != nil {
+				t.Errorf("checkCachedBundle = %v, %v; want a miss", hit, err)
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Errorf("damaged layout not removed: %v", err)
 			}
 		})
+	}
+}
+
+func TestUnreadableCachedBundleIsKept(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read every file")
+	}
+	img := randomImage(t)
+	manifest, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "bundle")
+	writeLayout(t, dir, img, false)
+	for _, path := range []string{filepath.Join(dir, "index.json"), blobPath(dir, manifest)} {
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		if hit, err := checkCachedBundle(dir); hit || !errors.Is(err, os.ErrPermission) {
+			t.Errorf("%s unreadable: checkCachedBundle = %v, %v; want a permission error", path, hit, err)
+		}
+		if err := os.Chmod(path, st.Mode()); err != nil {
+			t.Fatalf("bundle removed: %v", err)
+		}
+		if hit, err := checkCachedBundle(dir); !hit || err != nil {
+			t.Errorf("readable again: checkCachedBundle = %v, %v; want a hit", hit, err)
+		}
 	}
 }
 

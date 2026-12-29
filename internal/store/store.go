@@ -37,13 +37,16 @@ const (
 	prefixNodes           = "/nodes/"
 	prefixEvents          = "/events/"
 	prefixEventsEgress    = prefixEvents + "egress/"
+	prefixEventsState     = prefixEvents + "state/"
 	prefixEventsLifecycle = prefixEvents + "lifecycle/"
 	prefixInboundTokens   = "/inbound-tokens/"
 	keyS3Config           = "/config/s3"
 
-	// Sandboxes can trigger egress events at will, so those must not push out lifecycle events.
+	// Sandboxes can trigger egress and state events at will, so those must not push out
+	// lifecycle events.
 	maxEgressEvents    = 500
-	maxLifecycleEvents = 1500
+	maxStateEvents     = 500
+	maxLifecycleEvents = 1000
 	maxEventJSONBytes  = 1024
 
 	defaultNodeLeaseTTLSeconds = 60
@@ -436,8 +439,8 @@ func (s *Store) RecoverSpace(ctx context.Context) error {
 		return nil
 	}
 
-	if err := s.pruneEventPrefix(ctx, prefixEventsEgress, maxEgressEvents); err != nil {
-		return fmt.Errorf("prune egress events: %w", err)
+	if err := s.pruneEvents(ctx); err != nil {
+		return fmt.Errorf("prune events: %w", err)
 	}
 	cur, err := s.client.Get(ctx, prefixEvents, clientv3.WithKeysOnly())
 	if err != nil {
@@ -541,10 +544,10 @@ func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants [
 				sb.Generation++
 				sb.CrashCount = 0
 				sb.RestartAfter = time.Time{}
+				sb.ExitCode = nil
 			}
 			if finished {
 				sb.Status = model.StatusPending
-				sb.ExitCode = nil
 				sb.Error = ""
 			}
 		} else if sb.Generation == 0 {
@@ -946,7 +949,7 @@ func (s *Store) AppendEvent(ctx context.Context, ev model.Event) error {
 	}
 	// Best-effort pruning to bound etcd size.
 	if seq%50 == 0 {
-		s.pruneEvents(ctx)
+		_ = s.pruneEvents(ctx)
 	}
 	return nil
 }
@@ -955,6 +958,8 @@ func eventPrefix(eventType string) string {
 	switch eventType {
 	case model.EventEgressAllowed, model.EventEgressBlocked, model.EventEgressRevoked:
 		return prefixEventsEgress
+	case model.EventStateSaved, model.EventStateSaveFailed:
+		return prefixEventsState
 	}
 	return prefixEventsLifecycle
 }
@@ -962,6 +967,9 @@ func eventPrefix(eventType string) string {
 // marshalEvent shortens Host and Detail until the JSON fits maxEventJSONBytes. It measures
 // the JSON because escaping can make a field up to six times longer.
 func marshalEvent(ev model.Event) ([]byte, error) {
+	// Go versions encode invalid UTF-8 at different lengths, so remove it before measuring.
+	ev.Host = strings.ToValidUTF8(ev.Host, "")
+	ev.Detail = strings.ToValidUTF8(ev.Detail, "")
 	for {
 		raw, err := json.Marshal(ev)
 		if err != nil || len(raw) <= maxEventJSONBytes {
@@ -979,9 +987,12 @@ func marshalEvent(ev model.Event) ([]byte, error) {
 	}
 }
 
-func (s *Store) pruneEvents(ctx context.Context) {
-	_ = s.pruneEventPrefix(ctx, prefixEventsEgress, maxEgressEvents)
-	_ = s.pruneEventPrefix(ctx, prefixEventsLifecycle, maxLifecycleEvents)
+func (s *Store) pruneEvents(ctx context.Context) error {
+	return errors.Join(
+		s.pruneEventPrefix(ctx, prefixEventsEgress, maxEgressEvents),
+		s.pruneEventPrefix(ctx, prefixEventsState, maxStateEvents),
+		s.pruneEventPrefix(ctx, prefixEventsLifecycle, maxLifecycleEvents),
+	)
 }
 
 // pruneEventPrefix deletes all but the newest keep events under prefix.

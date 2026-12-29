@@ -28,6 +28,8 @@ With `-f`, `cela run` follows the logs and returns an error if the sandbox faile
 
 Applying a sandbox again (`cela run` or `cela apply`) restarts it only if its spec changed, but a finished sandbox always runs again. Unknown YAML fields are rejected.
 
+`cpu:` accepts `0.125` to `16` in steps of `0.001`. Leaving it out or setting it to `0` means `1`; any other value outside the range is rejected.
+
 ### No VM? Try locally
 
 From a clone of this repo, with [Lima](https://lima-vm.io) (`brew install lima`) on macOS 15+ and an Apple M3 or newer (older chips have no nested virtualization):
@@ -101,6 +103,9 @@ cela demo
 - `cela grant remove` returns `404` if the grant does not exist.
 - Cela keeps the 5 newest `/state` snapshots per sandbox, in S3 or in local state on a single node. `cela delete` also removes the sandbox's stored snapshots.
 - A `/state` save fails if it contains a symlink with an absolute target or one that leads outside `/state`. Unix sockets and FIFOs are skipped. Archives in S3 are namespaced by the cluster CA's fingerprint, so clusters can share a bucket.
+- A `/state` save also fails above 100,000 entries, below 64 directory levels, or above the `state:` limit. Besides file contents, each entry counts 512 bytes plus the length of its path and link target towards that limit, so many small files need a larger `state:`.
+- `cela s3 set` copies each sandbox's latest archive to the new bucket and can be repeated if it fails. It returns an error as long as an archive is missing, even if the bucket stays the same.
+- Cela never deletes archives in S3 that an older version saved under `state/<name>/` (without the cluster fingerprint), nor the copies left in the old bucket after `cela s3 set`. Delete them yourself once you no longer need them.
 - Whole-record AES-256-GCM sealing encrypts `/secrets/*` and `/config/s3` JSON in etcd using `/etc/cela/secrets.key` (with the etcd key as AAD, so `Host`, `Header`, `Endpoint`, and credentials are all authenticated).
 - Private LAN destinations (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) are blocked by default; opt in per host with `allow_private: true` in YAML or `cela grant add <sb> <host> --allow-private`. Loopback (`127.0.0.0/8`, `::1`) and link-local/IMDS (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) remain always blocked.
 - Pass `--config <path>` (or `CELA_CONFIG`) to target a different config file, and `--reset` on `cela init` to wipe `/var/lib/cela`, `/run/cela`, and `/etc/cela/secrets.key`.
@@ -178,7 +183,7 @@ Limits in this version:
 
 ## Advanced demo
 
-`cela demo` runs the same script as [demo/hello.yaml](demo/hello.yaml) and checks each step. It calls `postman-echo.com` and needs no API keys. At the end it deletes its sandbox and its `demo-secret`, unless you pass `--keep`. The full 5-step demo uses [demo/researcher.yaml](demo/researcher.yaml) with an injected API key, on a 3-node cluster.
+`cela demo` runs the same script as [demo/hello.yaml](demo/hello.yaml) and checks each step. It calls `postman-echo.com` and needs no API keys. It refuses to start if a secret named `demo-secret` already exists. At the end it deletes its sandbox and that secret, unless you pass `--keep`. The full 5-step demo uses [demo/researcher.yaml](demo/researcher.yaml) with an injected API key, on a 3-node cluster.
 
 ### Option A: real Anthropic key
 
