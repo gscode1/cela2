@@ -80,12 +80,13 @@ func (c *testCluster) nodeConfig(t *testing.T, name string) Config {
 	}
 	addr := freeAddr(t)
 	return Config{
-		Name:           name,
-		ListenAddr:     addr,
-		AdvertiseURL:   "https://" + addr,
-		SecretsKeyFile: c.secretsKey,
-		DataDir:        dataDir,
-		RunDir:         runDir,
+		Name:            name,
+		ListenAddr:      addr,
+		AdvertiseURL:    "https://" + addr,
+		MemoryBudgetMiB: testMemBudgetMiB,
+		SecretsKeyFile:  c.secretsKey,
+		DataDir:         dataDir,
+		RunDir:          runDir,
 	}
 }
 
@@ -259,6 +260,7 @@ func TestControlOnlyNode(t *testing.T) {
 	control := c.nodeConfig(t, "control-1")
 	control.EtcdClientURL = "https://" + freeAddr(t)
 	control.ControlOnly = true
+	control.MemoryBudgetMiB = 0
 	c.start(t, control)
 	st := c.openStore(t, control.EtcdClientURL)
 
@@ -404,37 +406,6 @@ func TestListNodesRequiresAdminKey(t *testing.T) {
 	h.srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/nodes", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
-	}
-}
-
-func TestClaimJitter(t *testing.T) {
-	for _, tc := range []struct {
-		load int
-		bias time.Duration
-	}{
-		{0, 0},
-		{1, 50 * time.Millisecond},
-		{4, 200 * time.Millisecond},
-		{10, 500 * time.Millisecond},
-		{1000, 500 * time.Millisecond},
-	} {
-		lo := 50*time.Millisecond + tc.bias
-		for range 200 {
-			if got := claimJitter(tc.load); got < lo || got >= lo+200*time.Millisecond {
-				t.Fatalf("claimJitter(%d) = %v, want [%v, %v)", tc.load, got, lo, lo+200*time.Millisecond)
-			}
-		}
-	}
-
-	s := &Server{
-		owned:    map[string]*ownedSandbox{"a": {}, "b": {}},
-		claiming: map[string]bool{"c": true, "new": true},
-	}
-	if got := s.localLoad("new"); got != 3 {
-		t.Errorf("localLoad of a claim in progress = %d, want 3", got)
-	}
-	if got := s.localLoad("other"); got != 4 {
-		t.Errorf("localLoad = %d, want 4", got)
 	}
 }
 

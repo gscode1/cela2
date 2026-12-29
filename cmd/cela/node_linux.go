@@ -58,6 +58,7 @@ func runNodeCommand(cmd string, args []string) error {
 		etcdClientURL := fs.String("etcd-client-url", "", "embedded etcd mTLS client listener URL for worker nodes (e.g. https://192.168.7.69:2379)")
 		etcdEndpoints := fs.String("etcd-endpoints", "", "comma-separated etcd client URLs of the control nodes; runs this node as a worker without embedded etcd")
 		controlOnly := fs.Bool("control-only", false, "run etcd and the API without running sandboxes")
+		memoryBudgetMiB := fs.Int("memory-budget-mib", 0, "override sandbox RAM admission budget in MiB (0 = auto from /proc/meminfo)")
 		secretsKey := fs.String("secrets-key", "/etc/cela/secrets.key", "path to 32-byte hex key for etcd secret sealing")
 		allowLocalState := fs.Bool("allow-local-state", false, "allow local disk state saves when S3 is not configured (single-node mode)")
 		renewInterval := fs.Duration("renew-interval", 3*time.Second, "claim lease renewal interval")
@@ -90,6 +91,7 @@ func runNodeCommand(cmd string, args []string) error {
 			EtcdClientURL:    *etcdClientURL,
 			EtcdEndpoints:    endpoints,
 			ControlOnly:      *controlOnly,
+			MemoryBudgetMiB:  *memoryBudgetMiB,
 			SecretsKeyFile:   *secretsKey,
 			AllowLocalState:  *allowLocalState,
 			RenewInterval:    *renewInterval,

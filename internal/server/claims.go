@@ -29,6 +29,7 @@ type ownedSandbox struct {
 	stateDone  chan struct{}
 	stopClosed bool
 	port       int
+	memMiB     int             // RAM charge
 	runCtx     context.Context // canceled when ownership ends: aborts state saves and inbound streams
 	runCancel  context.CancelFunc
 }
@@ -84,7 +85,42 @@ func (s *Server) isOwnedOrClaiming(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, owned := s.owned[name]
-	return owned || s.claiming[name]
+	_, claiming := s.claiming[name]
+	return owned || claiming
+}
+
+// heldLocked returns the RAM charge of every sandbox that has or may have a box here.
+// One sandbox can be in several maps while it changes hands, so it counts once, at its
+// highest charge. The caller holds s.mu.
+func (s *Server) heldLocked() map[string]int {
+	held := maps.Clone(s.pendingStop)
+	for name, memMiB := range s.claiming {
+		held[name] = max(held[name], memMiB)
+	}
+	for name, o := range s.owned {
+		held[name] = max(held[name], o.memMiB)
+	}
+	return held
+}
+
+func (s *Server) reservedLocked() int {
+	total := 0
+	for _, memMiB := range s.heldLocked() {
+		total += memMiB
+	}
+	return total
+}
+
+func (s *Server) reservedMiB() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reservedLocked()
+}
+
+// fitsLocked reports whether name may hold charge instead of what it holds now.
+// The caller holds s.mu.
+func (s *Server) fitsLocked(name string, charge int) bool {
+	return s.memBudgetMiB <= 0 || s.reservedLocked()-s.heldLocked()[name]+charge <= s.memBudgetMiB
 }
 
 // tryMarkFinishing reports whether the caller may start finishExited for this claim.
@@ -131,8 +167,14 @@ func (s *Server) dropLostLogBoxes(statuses map[string]runtime.BoxStatus) bool {
 	return len(s.logBoxes) < before
 }
 
-func (s *Server) setOwnedStarting(name string, claim model.Claim, sentAt time.Duration, generation int64, port int, runCtx context.Context, runCancel context.CancelFunc) {
+// trySetOwnedStarting turns a claim in progress into ownership, unless the sandbox no
+// longer fits: its memory may have been raised since it was admitted.
+func (s *Server) trySetOwnedStarting(name string, claim model.Claim, sentAt time.Duration, generation int64, port, memMiB int, runCtx context.Context, runCancel context.CancelFunc) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.fitsLocked(name, memMiB) {
+		return false
+	}
 	s.owned[name] = &ownedSandbox{
 		name:       name,
 		claim:      claim,
@@ -140,11 +182,16 @@ func (s *Server) setOwnedStarting(name string, claim model.Claim, sentAt time.Du
 		fenceAt:    sentAt + s.cfg.SelfFenceTimeout,
 		starting:   true,
 		port:       port,
+		memMiB:     memMiB,
 		runCtx:     runCtx,
 		runCancel:  runCancel,
 	}
+	// The claim in progress outlives a delete during the start, so it must hold the new charge.
+	if _, ok := s.claiming[name]; ok {
+		s.claiming[name] = memMiB
+	}
 	delete(s.logBoxes, name) // the new box replaces the exited one
-	s.mu.Unlock()
+	return true
 }
 
 func (s *Server) markOwnedStarted(name string, rev int64, boxID string, stateStop, stateDone chan struct{}) bool {
@@ -162,20 +209,24 @@ func (s *Server) markOwnedStarted(name string, rev int64, boxID string, stateSto
 	return true
 }
 
-func (s *Server) markPendingStop(name string, pending bool) {
+// markPendingStop keeps memMiB reserved until the box is really gone.
+func (s *Server) markPendingStop(name string, memMiB int) {
 	s.mu.Lock()
-	if pending {
-		s.pendingStop[name] = true
-	} else {
-		delete(s.pendingStop, name)
-	}
+	s.pendingStop[name] = memMiB
+	s.mu.Unlock()
+}
+
+func (s *Server) clearPendingStop(name string) {
+	s.mu.Lock()
+	delete(s.pendingStop, name)
 	s.mu.Unlock()
 }
 
 func (s *Server) isPendingStop(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pendingStop[name]
+	_, ok := s.pendingStop[name]
+	return ok
 }
 
 func (s *Server) listPendingStops() []string {
@@ -230,7 +281,9 @@ func (s *Server) purgeKeepNames() []string {
 	for name := range s.owned {
 		keep[name] = true
 	}
-	maps.Copy(keep, s.claiming)
+	for name := range s.claiming {
+		keep[name] = true
+	}
 	maps.Copy(keep, s.logBoxes)
 	return slices.Collect(maps.Keys(keep))
 }
@@ -327,6 +380,7 @@ func (s *Server) fenceSandbox(name string, rev int64, reason string) {
 	}
 	o.fencing = true
 	o.fenceAt = 0
+	memMiB := o.memMiB
 	runCancel := o.runCancel
 	if o.stateStop != nil && !o.stopClosed {
 		close(o.stateStop)
@@ -343,11 +397,11 @@ func (s *Server) fenceSandbox(name string, rev int64, reason string) {
 	stopErr := s.sandboxd.Stop(stopCtx, name)
 	cancel()
 	if stopErr != nil {
-		s.markPendingStop(name, true)
+		s.markPendingStop(name, memMiB)
 		fmt.Fprintf(os.Stderr, "%s self-fenced sandbox=%s rev=%d reason=%q stop_err=%v\n",
 			time.Now().UTC().Format(time.RFC3339Nano), name, rev, reason, stopErr)
 	} else {
-		s.markPendingStop(name, false)
+		s.clearPendingStop(name)
 		fmt.Fprintf(os.Stderr, "%s self-fenced sandbox=%s rev=%d reason=%q\n",
 			time.Now().UTC().Format(time.RFC3339Nano), name, rev, reason)
 	}
@@ -375,6 +429,7 @@ func (s *Server) stopAndRelease(ctx context.Context, name string, claim model.Cl
 	}
 	o.fencing = true
 	o.fenceAt = 0
+	memMiB := o.memMiB
 	runCancel := o.runCancel
 	if o.stateStop != nil && !o.stopClosed {
 		close(o.stateStop)
@@ -390,11 +445,11 @@ func (s *Server) stopAndRelease(ctx context.Context, name string, claim model.Cl
 	stopErr := s.sandboxd.Stop(stopCtx, name)
 	cancel()
 	if stopErr != nil {
-		s.markPendingStop(name, true)
+		s.markPendingStop(name, memMiB)
 		fmt.Fprintf(os.Stderr, "%s stop failed sandbox=%s rev=%d err=%v (will retry)\n",
 			time.Now().UTC().Format(time.RFC3339Nano), name, claim.Revision, stopErr)
 	} else {
-		s.markPendingStop(name, false)
+		s.clearPendingStop(name)
 		relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		_ = s.store.ReleaseClaim(relCtx, name, claim)
 		cancel()

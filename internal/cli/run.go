@@ -19,6 +19,9 @@ import (
 
 const runUsage = "usage: cela run <name> --image <ref> [--cpu 1] [--memory 512Mi] [--state 10Mi] [--port 8080] [--env K=V]... [--grant host[:port][=secret][,private]]... [-f] [-- cmd [args...]]"
 
+// followStartTimeout is a variable so tests need not wait 30 seconds.
+var followStartTimeout = 30 * time.Second
+
 func cmdRun(c *apiClient, args []string) error {
 	m, follow, err := parseRunArgs(args)
 	if err != nil {
@@ -35,6 +38,9 @@ func cmdRun(c *apiClient, args []string) error {
 		return err
 	}
 	fmt.Printf("%s  %s  node=%s  box=%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID)
+	if sb.Error != "" {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", sb.Name, sb.Error)
+	}
 	if follow {
 		// The generation changes only when the sandbox restarts. A plain re-apply keeps its box.
 		staleBoxID := ""
@@ -51,7 +57,7 @@ func cmdRun(c *apiClient, args []string) error {
 // one runs, the API may still report the old box and serve its logs.
 func followNewSandbox(c *apiClient, sb model.Sandbox, staleBoxID string, w io.Writer) error {
 	ctx := context.Background()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(followStartTimeout)
 	for {
 		stale := staleBoxID != "" && sb.BoxID == staleBoxID
 		// Applying clears the error, so one that is set belongs to the new box.
@@ -75,6 +81,9 @@ func followNewSandbox(c *apiClient, sb model.Sandbox, staleBoxID string, w io.Wr
 			}
 		}
 		if time.Now().After(deadline) {
+			if sb.Error != "" {
+				return fmt.Errorf("sandbox %s has not started yet (%s); follow it later with: cela logs %s -f", sb.Name, sb.Error, sb.Name)
+			}
 			return fmt.Errorf("sandbox %s has not started yet; follow it later with: cela logs %s -f", sb.Name, sb.Name)
 		}
 		time.Sleep(200 * time.Millisecond)

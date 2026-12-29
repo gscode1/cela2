@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -185,20 +186,126 @@ func TestBadArgsSendNoRequest(t *testing.T) {
 func TestNodes(t *testing.T) {
 	seen := time.Now().Add(-150 * time.Second).UTC().Format(time.RFC3339)
 	c, requests := startAPI(t, http.StatusOK, `[
-		{"name":"cela-1","api_url":"https://10.0.0.1:8443","role":"control","updated_at":"`+seen+`"},
-		{"name":"old","api_url":"https://10.0.0.2:8443","updated_at":"0001-01-01T00:00:00Z"}]`)
+		{"name":"cela-1","api_url":"https://10.0.0.1:8443","role":"control","updated_at":"`+seen+`","mem_budget_mib":7168,"mem_reserved_mib":1664,"sandboxes":2},
+		{"name":"cela-2","api_url":"https://10.0.0.2:8443","role":"control-only","updated_at":"`+seen+`"},
+		{"name":"idle","api_url":"https://10.0.0.3:8443","role":"worker","updated_at":"`+seen+`","mem_budget_mib":512},
+		{"name":"old","api_url":"https://10.0.0.4:8443","role":"worker","updated_at":"`+seen+`"},
+		{"name":"busy","api_url":"https://10.0.0.6:8443","role":"worker","updated_at":"`+seen+`","sandboxes":2},
+		{"name":"older","api_url":"https://10.0.0.5:8443","updated_at":"0001-01-01T00:00:00Z"}]`)
 	out, err := captureStdout(t, func() error { return cmdNodes(c, nil) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "NAME    ROLE     API                    LAST_SEEN\n" +
-		"cela-1  control  https://10.0.0.1:8443  2m ago\n" +
-		"old     -        https://10.0.0.2:8443  -\n"
+	want := "NAME    ROLE          SANDBOXES  MEMORY         API                    LAST_SEEN\n" +
+		"cela-1  control       2          1664/7168 MiB  https://10.0.0.1:8443  2m ago\n" +
+		"cela-2  control-only  -          -              https://10.0.0.2:8443  2m ago\n" +
+		"idle    worker        0          0/512 MiB      https://10.0.0.3:8443  2m ago\n" +
+		"old     worker        -          -              https://10.0.0.4:8443  2m ago\n" +
+		"busy    worker        2          -              https://10.0.0.6:8443  2m ago\n" +
+		"older   -             -          -              https://10.0.0.5:8443  -\n"
 	if out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
 	}
 	if got := strings.Join(*requests, ", "); got != "GET /v1/nodes" {
 		t.Errorf("requests = %q", got)
+	}
+}
+
+// captureOutput returns what fn writes to stdout and stderr.
+func captureOutput(t *testing.T, fn func() error) (stdout, stderr string, err error) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	old := os.Stderr
+	os.Stderr = f
+	defer func() { os.Stderr = old }()
+	stdout, fnErr := captureStdout(t, fn)
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stdout, string(b), fnErr
+}
+
+func TestListPrintsErrorsToStderr(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantStdout string
+		wantStderr string
+	}{
+		{
+			name: "with errors",
+			body: `[{"name":"big","status":"pending","image":"alpine","error":"needs 9000 MiB"},
+				{"name":"web","status":"running","node":"cela-1","box_id":"b1","port":8080,"image":"nginx"},
+				{"name":"bad","status":"error","node":"cela-1","image":"nope","error":"pull failed"}]`,
+			wantStdout: "NAME  STATUS   NODE    BOX  PORT  IMAGE\n" +
+				"big   pending               -     alpine\n" +
+				"web   running  cela-1  b1   8080  nginx\n" +
+				"bad   error    cela-1       -     nope\n",
+			wantStderr: "big: needs 9000 MiB\nbad: pull failed\n",
+		},
+		{
+			name: "without errors",
+			body: `[{"name":"web","status":"running","node":"cela-1","box_id":"b1","port":8080,"image":"nginx"}]`,
+			wantStdout: "NAME  STATUS   NODE    BOX  PORT  IMAGE\n" +
+				"web   running  cela-1  b1   8080  nginx\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := startAPI(t, http.StatusOK, tt.body)
+			stdout, stderr, err := captureOutput(t, func() error { return cmdList(c, nil) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stdout != tt.wantStdout {
+				t.Errorf("stdout:\n%s\nwant:\n%s", stdout, tt.wantStdout)
+			}
+			if stderr != tt.wantStderr {
+				t.Errorf("stderr = %q, want %q", stderr, tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestApplyAndRunPrintErrorToStderr(t *testing.T) {
+	manifest := filepath.Join(t.TempDir(), "box.yaml")
+	if err := os.WriteFile(manifest, []byte("sandbox: box\nimage: alpine\nmemory: 512Mi\nstate: 10Mi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commands := []struct {
+		name string
+		cmd  func(*apiClient, []string) error
+		args []string
+	}{
+		{"apply", cmdApply, []string{manifest}},
+		{"run", cmdRun, []string{"box", "--image", "alpine"}},
+	}
+	responses := []struct {
+		name, body, wantStdout, wantStderr string
+	}{
+		{"pending with error", `{"name":"box","status":"pending","error":"needs 9000 MiB"}`,
+			"box  pending  node=  box=\n", "box: needs 9000 MiB\n"},
+		{"running", `{"name":"box","status":"running","node":"cela-1","box_id":"b1"}`,
+			"box  running  node=cela-1  box=b1\n", ""},
+	}
+	for _, cmd := range commands {
+		for _, resp := range responses {
+			t.Run(cmd.name+" "+resp.name, func(t *testing.T) {
+				c, _ := startAPI(t, http.StatusOK, resp.body)
+				stdout, stderr, err := captureOutput(t, func() error { return cmd.cmd(c, cmd.args) })
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stdout != resp.wantStdout || stderr != resp.wantStderr {
+					t.Errorf("stdout = %q, stderr = %q; want %q, %q", stdout, stderr, resp.wantStdout, resp.wantStderr)
+				}
+			})
+		}
 	}
 }
 

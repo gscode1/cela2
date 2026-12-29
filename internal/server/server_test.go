@@ -39,6 +39,8 @@ type fakeSandboxd struct {
 	logs     map[string]string // sandbox -> log output; others get a 404
 	purges   int
 
+	onStop     func(name string) // called at the start of every stop request
+	failStart  atomic.Bool
 	failStop   atomic.Bool
 	failStatus atomic.Bool
 	ln         net.Listener
@@ -66,6 +68,10 @@ func startFakeSandboxd(t *testing.T, sockPath string) *fakeSandboxd {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if f.failStart.Load() {
+			http.Error(w, "injected start failure", http.StatusInternalServerError)
+			return
+		}
 		f.mu.Lock()
 		f.seq++
 		id := fmt.Sprintf("fake-box-%d", f.seq)
@@ -74,11 +80,17 @@ func startFakeSandboxd(t *testing.T, sockPath string) *fakeSandboxd {
 		_ = json.NewEncoder(w).Encode(sandboxd.StartResponse{BoxID: id})
 	})
 	mux.HandleFunc("POST /v1/stop/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		f.mu.Lock()
+		onStop := f.onStop
+		f.mu.Unlock()
+		if onStop != nil {
+			onStop(name)
+		}
 		if f.failStop.Load() {
 			http.Error(w, "injected stop failure", http.StatusInternalServerError)
 			return
 		}
-		name := r.PathValue("name")
 		f.mu.Lock()
 		delete(f.boxes, name)
 		f.stopHits[name]++
@@ -336,13 +348,29 @@ func newTestServer(t *testing.T, allowLocalState bool) *testServerHarness {
 	return h
 }
 
+// testMemBudgetMiB has room for seven default sandboxes and spares tests /proc/meminfo.
+const testMemBudgetMiB = 4096
+
+// setOwnedStarting makes s own a sandbox of the default size that it never had to admit.
+func (s *Server) setOwnedStarting(name string, claim model.Claim, sentAt time.Duration, generation int64, port int, runCtx context.Context, runCancel context.CancelFunc) {
+	if !s.trySetOwnedStarting(name, claim, sentAt, generation, port, runtime.SandboxMemoryChargeMiB(0), runCtx, runCancel) {
+		panic("test node has no memory left for " + name)
+	}
+}
+
 // newTestNode builds one server; nodes sharing bundle and st form a cluster.
 func newTestNode(t *testing.T, cfg Config, bundle *pki.Bundle, st *store.Store, sandboxdSock string) *Server {
 	t.Helper()
 	caPool := x509.NewCertPool()
 	caPool.AddCert(bundle.CACert)
+	memBudgetMiB := cfg.MemoryBudgetMiB
+	if !cfg.ControlOnly && memBudgetMiB == 0 {
+		memBudgetMiB = testMemBudgetMiB
+	}
 	s := &Server{
 		cfg:            cfg,
+		memBudgetMiB:   memBudgetMiB,
+		applyWait:      15 * time.Second,
 		pki:            bundle,
 		store:          st,
 		sandboxd:       sandboxd.NewClient(sandboxdSock),
@@ -353,8 +381,8 @@ func newTestNode(t *testing.T, cfg Config, bundle *pki.Bundle, st *store.Store, 
 		aggCounts:      make(map[aggKey]int),
 		inboundTokens:  make(map[string]*inboundTokenEntry),
 		owned:          make(map[string]*ownedSandbox),
-		pendingStop:    make(map[string]bool),
-		claiming:       make(map[string]bool),
+		pendingStop:    make(map[string]int),
+		claiming:       make(map[string]int),
 		logBoxes:       make(map[string]bool),
 		backoffUntil:   make(map[string]time.Time),
 		imageState:     make(map[string]string),
@@ -809,7 +837,7 @@ func TestAbortStartKeepsClaimWhenStopFails(t *testing.T) {
 	for name, failStop := range map[string]bool{"stopped": false, "stuck": true} {
 		claim := claimStarting(t, h.srv, name, 0)
 		h.fake.failStop.Store(failStop)
-		h.srv.abortStart(name, claim, 1, func() {}, errors.New("boom"))
+		h.srv.abortStart(name, claim, 1, runtime.SandboxMemoryChargeMiB(0), func() {}, errors.New("boom"))
 		if held := claimHeld(t, h.srv, claim); held != failStop || h.srv.isPendingStop(name) != failStop {
 			t.Errorf("%s: claim held=%v pendingStop=%v, want both %v", name, held, h.srv.isPendingStop(name), failStop)
 		}
@@ -894,7 +922,7 @@ func TestReconcileRemovesStaleBoxes(t *testing.T) {
 	if _, err := h.srv.store.AcquireClaim(ctx, "moved", "node-2", 25); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.tryMarkClaiming("booting")
+	h.srv.tryMarkClaiming("booting", runtime.SandboxMemoryChargeMiB(0))
 
 	h.srv.reconcileOnce(ctx)
 	for name, want := range map[string]int{"orphan": 1, "moved": 1, "deleted": 1, "elsewhere": 1, "finished": 0, "booting": 0} {
@@ -1083,6 +1111,7 @@ func TestExit0SlowS3DoesNotBlockReconcile(t *testing.T) {
 	h := newTestServer(t, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	h.srv.purged = true // as after the startup purge
 	skipImagePulls(h.srv)
 	claim := runExited(t, h, "job")
 	h.s3Hang.Store(true)
@@ -1108,7 +1137,7 @@ func TestExit0SlowS3DoesNotBlockReconcile(t *testing.T) {
 	if _, err := h.srv.store.ApplySandbox(ctx, next, nil); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.markPendingStop("stuck", true)
+	h.srv.markPendingStop("stuck", runtime.SandboxMemoryChargeMiB(0))
 	h.srv.reconcileOnce(ctx)
 	if h.fake.stops("stuck") != 1 || h.srv.isPendingStop("stuck") {
 		t.Fatal("pending stop not retried during a slow save")

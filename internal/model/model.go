@@ -119,6 +119,10 @@ type NodeRecord struct {
 	APIURL    string    `json:"api_url"`
 	Role      string    `json:"role,omitempty"` // "control", "control-only", or "worker"
 	UpdatedAt time.Time `json:"updated_at"`
+
+	MemBudgetMiB   int `json:"mem_budget_mib,omitempty"`   // 0: control-only or older version
+	MemReservedMiB int `json:"mem_reserved_mib,omitempty"` // filled in by GET /v1/nodes from claims, not stored
+	Sandboxes      int `json:"sandboxes,omitempty"`        // filled in by GET /v1/nodes from claims, not stored
 }
 
 type S3Config struct {
