@@ -127,7 +127,9 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 	// Remove any previous instance with the same name so starts are clean.
 	// Not Stop, which would wait for this very start.
 	_ = r.stopTracked(ctx, req.Name)
-	_ = r.rt.ForceRemove(ctx, req.Name)
+	if err := r.removeBoxByExactName(ctx, req.Name); err != nil {
+		return "", fmt.Errorf("remove previous box: %w", err)
+	}
 
 	network := boxlite.NetworkSpec{
 		Outbound: boxlite.OutboundNetworkSpec{
@@ -251,6 +253,24 @@ func (r *BoxLiteRuntime) discard(name string, box *boxlite.Box) {
 	r.mu.Lock()
 	r.boxes[name] = mb
 	r.mu.Unlock()
+}
+
+// removeBoxByExactName removes the boxes BoxLite has stored under name. ForceRemove(name)
+// would not do: BoxLite also matches ID prefixes, so it could remove another sandbox.
+func (r *BoxLiteRuntime) removeBoxByExactName(ctx context.Context, name string) error {
+	infos, err := r.rt.ListInfo(ctx)
+	if err != nil {
+		return fmt.Errorf("boxlite ListInfo: %w", err)
+	}
+	for _, info := range infos {
+		if info.Name != name {
+			continue
+		}
+		if err := r.rt.ForceRemove(ctx, info.ID); !isRemoved(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // isRemoved reports whether a ForceRemove that returned err left no box behind.
@@ -387,31 +407,63 @@ func (r *BoxLiteRuntime) Exec(ctx context.Context, name string, cmd string, args
 	if err != nil {
 		return ExecResult{}, err
 	}
-	defer ex.Close()
 	// Commands like `cat` must see EOF instead of hanging.
-	err = ex.Stdin.Close()
-	var code int
-	if err == nil {
-		code, err = ex.Wait(ctx)
-	}
-	if err != nil {
-		// Closing the handle does not promise to end the guest process.
-		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = ex.Kill(kctx)
+	if err := ex.Stdin.Close(); err != nil {
+		killExecution(ex)
+		go ex.Close() // blocks until the guest process has ended
 		return ExecResult{}, err
 	}
-	return ExecResult{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+	// Wait ignores ctx once the command has exited but a background child still holds
+	// its output open, so it must not block the caller.
+	type waitResult struct {
+		code int
+		err  error
+	}
+	done := make(chan waitResult, 1)
+	go func() {
+		code, err := ex.Wait(ctx)
+		done <- waitResult{code, err}
+		close(done)
+	}()
+	var res waitResult
+	select {
+	case res = <-done:
+	case <-ctx.Done():
+		res.err = ctx.Err()
+	}
+	if res.err != nil {
+		killExecution(ex)
+		// Close races with Wait and blocks until the guest process has ended. A Wait held
+		// up by a background child returns when that child or the box ends.
+		go func() {
+			<-done
+			_ = ex.Close()
+		}()
+		return ExecResult{}, res.err
+	}
+	_ = ex.Close()
+	return ExecResult{ExitCode: res.code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+// killExecution ends the guest process, which closing the handle does not promise to do.
+// It ignores the caller's context, which may be the reason for the kill.
+func killExecution(ex *boxlite.Execution) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = ex.Kill(ctx)
 }
 
 // cappedBuffer keeps the first maxExecOutputBytes and discards the rest, so that a
 // command with endless output can finish without exhausting host memory.
 type cappedBuffer struct {
+	mu        sync.Mutex // BoxLite writes from its own goroutine
 	buf       []byte
 	truncated bool
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	keep := min(len(p), maxExecOutputBytes-len(b.buf))
 	b.buf = append(b.buf, p[:keep]...)
 	b.truncated = b.truncated || keep < len(p)
@@ -419,6 +471,8 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.truncated {
 		return string(b.buf) + execTruncatedMarker
 	}
