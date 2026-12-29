@@ -1,4 +1,4 @@
-# Cela 2.0 (`v0.1.0-alpha.2`)
+# Cela 2.0 (`v0.1.0-alpha.3`)
 
 A Kubernetes-free microVM agent sandbox platform running on 1 or 3 Linux control nodes plus any number of worker nodes, with embedded etcd, a live egress grant and secret-injection proxy, monotonic claim failover, and S3-backed `/state` saves.
 
@@ -14,7 +14,7 @@ cela init root@<vm-ip>     # or: cela init ubuntu@<vm-ip>  (auto-installs bwrap,
 cela demo
 ```
 
-`install.sh` downloads `v0.1.0-alpha.2` (override with `CELA_VERSION`), verifies `SHA256SUMS`, and installs to `~/.local/bin`. It warns you if that directory is not on your `PATH`.
+`install.sh` downloads `v0.1.0-alpha.3` (override with `CELA_VERSION`), verifies `SHA256SUMS`, and installs to `~/.local/bin`. It warns you if that directory is not on your `PATH`.
 
 A released `cela` downloads the matching node binary automatically. A CLI [built from source](#build-from-source) has no default release, so pass `--binary`, `--version`, or `--base-url` to `cela init` and `cela join`.
 
@@ -213,8 +213,8 @@ cela events                                 # blocked example.org, state saves, 
 cela exec researcher env                    # secret value is absent
 cela grant add researcher example.com       # live allow without restart
 cela grant remove researcher example.com    # live revoke without restart
-# Kill owner node:
-systemctl kill -s SIGKILL cela.service cela-sandbox.service
+# Kill owner node (stop cancels Restart=on-failure so it stays down):
+systemctl kill -s SIGKILL cela.service cela-sandbox.service; systemctl stop cela.service cela-sandbox.service
 # Sandbox resumes from the last .commit save on another node, finishes exit 0
 cela delete researcher
 ```
