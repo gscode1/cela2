@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/gscode1/cela2/internal/model"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
@@ -28,17 +30,27 @@ import (
 )
 
 const (
-	prefixSandboxes     = "/sandboxes/"
-	prefixGrants        = "/grants/"
-	prefixSecrets       = "/secrets/"
-	prefixClaims        = "/claims/"
-	prefixNodes         = "/nodes/"
-	prefixEvents        = "/events/"
-	prefixInboundTokens = "/inbound-tokens/"
-	keyS3Config         = "/config/s3"
-	maxEvents           = 2000
+	prefixSandboxes       = "/sandboxes/"
+	prefixGrants          = "/grants/"
+	prefixSecrets         = "/secrets/"
+	prefixClaims          = "/claims/"
+	prefixNodes           = "/nodes/"
+	prefixEvents          = "/events/"
+	prefixEventsEgress    = prefixEvents + "egress/"
+	prefixEventsLifecycle = prefixEvents + "lifecycle/"
+	prefixInboundTokens   = "/inbound-tokens/"
+	keyS3Config           = "/config/s3"
+
+	// Sandboxes can trigger egress events at will, so those must not push out lifecycle events.
+	maxEgressEvents    = 500
+	maxLifecycleEvents = 1500
+	maxEventJSONBytes  = 1024
 
 	defaultNodeLeaseTTLSeconds = 60
+	defaultQuotaBackendBytes   = 256 * 1024 * 1024
+
+	// etcd requires advertised URLs to be TCP host:port. Nothing listens on this one.
+	unroutableURL = "http://127.0.0.1:1"
 )
 
 // Config selects one of two modes: control nodes run embedded etcd, while workers set
@@ -47,13 +59,15 @@ type Config struct {
 	Name             string
 	DataDir          string
 	ClientSocketPath string
-	PeerURLs         []string // defaults to unix://<DataDir>/etcd-peer.sock
-	InitialCluster   string   // defaults to single-node Name=PeerURLs[0]
+	PeerURLs         []string // defaults to a Unix socket, peer.sock next to ClientSocketPath
+	InitialCluster   string   // defaults to this node only
 	PeerCAFile       string
 	PeerCertFile     string
 	PeerKeyFile      string
 	SecretsKeyFile   string
 	StartupTimeout   time.Duration
+
+	QuotaBackendBytes int64 // control only: etcd database size limit; defaults to 256 MiB
 
 	ClientURL      string   // control only: also serve clients over mTLS, e.g. https://192.168.7.69:2379
 	Endpoints      []string // worker only: https client URLs of the control nodes
@@ -154,6 +168,9 @@ func openControl(cfg Config) (*Store, error) {
 	if cfg.Name == "" {
 		cfg.Name = "cela-1"
 	}
+	if cfg.QuotaBackendBytes == 0 {
+		cfg.QuotaBackendBytes = defaultQuotaBackendBytes
+	}
 	if cfg.StartupTimeout == 0 {
 		if cfg.InitialCluster != "" {
 			cfg.StartupTimeout = 60 * time.Second
@@ -185,12 +202,11 @@ func openControl(cfg Config) (*Store, error) {
 	_ = os.Remove(cfg.ClientSocketPath)
 
 	peerURLs := cfg.PeerURLs
+	var peerSock string
 	if len(peerURLs) == 0 {
-		addr, err := freeLoopbackAddr()
-		if err != nil {
-			return nil, fmt.Errorf("pick peer port: %w", err)
-		}
-		peerURLs = []string{"http://" + addr}
+		peerURLs = []string{unroutableURL}
+		peerSock = filepath.Join(filepath.Dir(cfg.ClientSocketPath), "peer.sock")
+		_ = os.Remove(peerSock)
 	}
 
 	ec := embed.NewConfig()
@@ -198,10 +214,10 @@ func openControl(cfg Config) (*Store, error) {
 	ec.Dir = filepath.Join(cfg.DataDir, "etcd")
 	ec.LogLevel = "warn"
 	ec.Logger = "zap"
-	ec.QuotaBackendBytes = 256 * 1024 * 1024 // 256 MiB
-	ec.MaxTxnOps = 1024                      // ApplySandbox writes all grants in one transaction; the default is 128
+	ec.QuotaBackendBytes = cfg.QuotaBackendBytes
+	ec.MaxTxnOps = 1024 // ApplySandbox writes all grants in one transaction; the default is 128
 	ec.AutoCompactionMode = "periodic"
-	ec.AutoCompactionRetention = "1h"
+	ec.AutoCompactionRetention = "5m"
 	// Nothing uses the REST gateway, so do not expose it on the client listeners.
 	ec.EnableGRPCGateway = false
 
@@ -211,7 +227,7 @@ func openControl(cfg Config) (*Store, error) {
 	}
 	// etcd v3.6 listens on unix:// (0600) and never binds AdvertiseClientUrls;
 	// setting an unroutable placeholder satisfies checkHostURLs without opening TCP.
-	advClientURL, _ := url.Parse("http://127.0.0.1:1")
+	advClientURL, _ := url.Parse(unroutableURL)
 	ec.ListenClientUrls = []url.URL{*clientURL}
 	ec.AdvertiseClientUrls = []url.URL{*advClientURL}
 	if cfg.ClientURL != "" {
@@ -229,6 +245,12 @@ func openControl(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("parse peer URLs: %w", err)
 	}
 	ec.ListenPeerUrls = peerListenURLs(parsedPeers)
+	if peerSock != "" {
+		// etcd v3.6 rejects unix:///path peer URLs: configurePeerListeners listens on u.Host and
+		// ignores the path, so Host carries it, and checkHostURLs requires host:port for
+		// advertised URLs, so those use the placeholder. A single node has no peers to dial it.
+		ec.ListenPeerUrls = []url.URL{{Scheme: "unix", Host: peerSock}}
+	}
 	ec.AdvertisePeerUrls = parsedPeers
 	if cfg.InitialCluster != "" {
 		ec.InitialCluster = cfg.InitialCluster
@@ -261,6 +283,12 @@ func openControl(cfg Config) (*Store, error) {
 		e.Close()
 		return nil, err
 	}
+	if peerSock != "" {
+		if err := os.Chmod(peerSock, 0o600); err != nil {
+			e.Close()
+			return nil, err
+		}
+	}
 
 	cli, err := clientv3.New(clientv3.Config{
 		Endpoints:   []string{"unix://" + cfg.ClientSocketPath},
@@ -271,7 +299,14 @@ func openControl(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("connect embedded etcd: %w", err)
 	}
 
-	return &Store{etcd: e, client: cli, sealer: sealer, nodeLeaseTTL: cfg.NodeLeaseTTLSeconds}, nil
+	st := &Store{etcd: e, client: cli, sealer: sealer, nodeLeaseTTL: cfg.NodeLeaseTTLSeconds}
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.StartupTimeout)
+	defer cancel()
+	// Reads and deletes still work without free space, so a failure must not keep the node down.
+	if err := st.RecoverSpace(ctx); err != nil {
+		e.GetLogger().Sugar().Warnf("recover etcd space: %v", err)
+	}
+	return st, nil
 }
 
 // openSealer returns nil if no key file is configured and none is required.
@@ -373,6 +408,57 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) Client() *clientv3.Client { return s.client }
+
+// HealthCheck does a linearizable read, which fails unless etcd has a quorum.
+func (s *Store) HealthCheck(ctx context.Context) error {
+	_, err := s.client.Get(clientv3.WithRequireLeader(ctx), "/healthz", clientv3.WithKeysOnly())
+	return err
+}
+
+// RecoverSpace makes etcd writable again after its database hit the size quota, and does
+// nothing otherwise. Defragmenting shrinks only the local database, so every control node
+// must call it. On workers it is a no-op.
+func (s *Store) RecoverSpace(ctx context.Context) error {
+	if s.etcd == nil {
+		return nil
+	}
+	resp, err := s.client.AlarmList(ctx)
+	if err != nil {
+		return fmt.Errorf("list etcd alarms: %w", err)
+	}
+	var full []*clientv3.AlarmMember
+	for _, a := range resp.Alarms {
+		if a.Alarm == etcdserverpb.AlarmType_NOSPACE {
+			full = append(full, (*clientv3.AlarmMember)(a))
+		}
+	}
+	if len(full) == 0 {
+		return nil
+	}
+
+	if err := s.pruneEventPrefix(ctx, prefixEventsEgress, maxEgressEvents); err != nil {
+		return fmt.Errorf("prune egress events: %w", err)
+	}
+	cur, err := s.client.Get(ctx, prefixEvents, clientv3.WithKeysOnly())
+	if err != nil {
+		return fmt.Errorf("read etcd revision: %w", err)
+	}
+	// Defragment can only reclaim what the compaction has already removed from disk. Another
+	// control node may have compacted this revision first.
+	_, err = s.client.Compact(ctx, cur.Header.Revision, clientv3.WithCompactPhysical())
+	if err != nil && !errors.Is(err, rpctypes.ErrCompacted) {
+		return fmt.Errorf("compact etcd: %w", err)
+	}
+	if _, err := s.client.Defragment(ctx, s.client.Endpoints()[0]); err != nil {
+		return fmt.Errorf("defragment etcd: %w", err)
+	}
+	for _, a := range full {
+		if _, err := s.client.AlarmDisarm(ctx, a); err != nil {
+			return fmt.Errorf("disarm etcd NOSPACE alarm: %w", err)
+		}
+	}
+	return nil
+}
 
 func (s *Store) PutSandbox(ctx context.Context, sb model.Sandbox) error {
 	raw, err := json.Marshal(sb)
@@ -523,12 +609,13 @@ func sandboxSpecChanged(prev, next model.Sandbox) bool {
 
 // DeleteSandbox transactionally removes the sandbox, its grants, its claim, and its
 // inbound token, then revokes the claim's lease so the old owner stops renewing immediately.
-func (s *Store) DeleteSandbox(ctx context.Context, name string) error {
+// It returns the store revision of the delete and whether the sandbox existed.
+func (s *Store) DeleteSandbox(ctx context.Context, name string) (rev int64, deleted bool, err error) {
 	var leaseID int64
 	if claim, err := s.GetClaim(ctx, name); err == nil {
 		leaseID = claim.LeaseID
 	}
-	_, err := s.client.Txn(ctx).Then(
+	resp, err := s.client.Txn(ctx).Then(
 		clientv3.OpDelete(prefixSandboxes+name),
 		clientv3.OpDelete(prefixGrants+name+"/", clientv3.WithPrefix()),
 		clientv3.OpDelete(prefixClaims+name),
@@ -537,7 +624,10 @@ func (s *Store) DeleteSandbox(ctx context.Context, name string) error {
 	if leaseID != 0 {
 		s.revokeBestEffort(clientv3.LeaseID(leaseID))
 	}
-	return err
+	if err != nil {
+		return 0, false, err
+	}
+	return resp.Header.Revision, resp.Responses[0].GetResponseDeleteRange().Deleted > 0, nil
 }
 
 func (s *Store) validateGrantSecret(ctx context.Context, g model.Grant) error {
@@ -847,11 +937,11 @@ func (s *Store) AppendEvent(ctx context.Context, ev model.Event) error {
 	if ev.ID == "" {
 		ev.ID = fmt.Sprintf("%020d-%06d", ev.Time.UnixNano(), seq%1000000)
 	}
-	raw, err := json.Marshal(ev)
+	raw, err := marshalEvent(ev)
 	if err != nil {
 		return err
 	}
-	if _, err := s.client.Put(ctx, prefixEvents+ev.ID, string(raw)); err != nil {
+	if _, err := s.client.Put(ctx, eventPrefix(ev.Type)+ev.ID, string(raw)); err != nil {
 		return err
 	}
 	// Best-effort pruning to bound etcd size.
@@ -861,39 +951,86 @@ func (s *Store) AppendEvent(ctx context.Context, ev model.Event) error {
 	return nil
 }
 
-func (s *Store) pruneEvents(ctx context.Context) {
-	resp, err := s.client.Get(ctx, prefixEvents, clientv3.WithPrefix(), clientv3.WithKeysOnly())
-	if err != nil || len(resp.Kvs) <= maxEvents {
-		return
+func eventPrefix(eventType string) string {
+	switch eventType {
+	case model.EventEgressAllowed, model.EventEgressBlocked, model.EventEgressRevoked:
+		return prefixEventsEgress
 	}
-	cutoff := len(resp.Kvs) - maxEvents
-	for i := 0; i < cutoff; i++ {
-		_, _ = s.client.Delete(ctx, string(resp.Kvs[i].Key))
+	return prefixEventsLifecycle
+}
+
+// marshalEvent shortens Host and Detail until the JSON fits maxEventJSONBytes. It measures
+// the JSON because escaping can make a field up to six times longer.
+func marshalEvent(ev model.Event) ([]byte, error) {
+	for {
+		raw, err := json.Marshal(ev)
+		if err != nil || len(raw) <= maxEventJSONBytes {
+			return raw, err
+		}
+		field := &ev.Detail
+		if len(ev.Host) > len(ev.Detail) {
+			field = &ev.Host
+		}
+		if *field == "" {
+			return nil, fmt.Errorf("event exceeds %d bytes", maxEventJSONBytes)
+		}
+		// The cut may split a UTF-8 character.
+		*field = strings.ToValidUTF8((*field)[:len(*field)/2], "")
 	}
 }
 
+func (s *Store) pruneEvents(ctx context.Context) {
+	_ = s.pruneEventPrefix(ctx, prefixEventsEgress, maxEgressEvents)
+	_ = s.pruneEventPrefix(ctx, prefixEventsLifecycle, maxLifecycleEvents)
+}
+
+// pruneEventPrefix deletes all but the newest keep events under prefix.
+func (s *Store) pruneEventPrefix(ctx context.Context, prefix string, keep int) error {
+	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly())
+	if err != nil || len(resp.Kvs) <= keep {
+		return err
+	}
+	oldestKept := string(resp.Kvs[len(resp.Kvs)-keep].Key)
+	_, err = s.client.Delete(ctx, prefix, clientv3.WithRange(oldestKept))
+	return err
+}
+
 func (s *Store) ListEvents(ctx context.Context, limit int) ([]model.Event, error) {
+	events, _, err := s.ListEventsWithRev(ctx, limit)
+	return events, err
+}
+
+// ListEventsWithRev returns the newest limit events (all if limit is 0), oldest first, and
+// the store revision they were read at.
+func (s *Store) ListEventsWithRev(ctx context.Context, limit int) ([]model.Event, int64, error) {
 	resp, err := s.client.Get(ctx, prefixEvents, clientv3.WithPrefix())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	kvs := resp.Kvs
-	if limit > 0 && len(kvs) > limit {
-		kvs = kvs[len(kvs)-limit:]
-	}
-	out := make([]model.Event, 0, len(kvs))
-	for _, kv := range kvs {
+	out := make([]model.Event, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
 		var ev model.Event
 		if err := json.Unmarshal(kv.Value, &ev); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, ev)
 	}
-	return out, nil
+	// The keys are ordered by prefix first, but IDs start with the time.
+	slices.SortFunc(out, func(a, b model.Event) int { return strings.Compare(a.ID, b.ID) })
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, resp.Header.Revision, nil
 }
 
 func (s *Store) WatchPrefix(ctx context.Context, prefix string) clientv3.WatchChan {
 	return s.client.Watch(ctx, prefix, clientv3.WithPrefix())
+}
+
+// WatchPrefixFromRev also delivers past changes, starting with those made at rev. To
+// continue after a list without gaps, pass the list's revision + 1.
+func (s *Store) WatchPrefixFromRev(ctx context.Context, prefix string, rev int64) clientv3.WatchChan {
+	return s.client.Watch(ctx, prefix, clientv3.WithPrefix(), clientv3.WithRev(rev))
 }
 
 // PutNode stores the record under a lease that each call renews, so a node that stops
@@ -1011,14 +1148,4 @@ func (s *Store) GetS3Config(ctx context.Context) (model.S3Config, error) {
 
 func grantKey(sandbox, id string) string {
 	return prefixGrants + sandbox + "/" + id
-}
-
-func freeLoopbackAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr, nil
 }

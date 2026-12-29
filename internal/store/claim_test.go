@@ -336,7 +336,7 @@ func TestApplyGenerationDeleteLeaseAndCrashBackoff(t *testing.T) {
 	}
 
 	// DeleteSandbox revokes the old lease; RenewClaim fails even after re-apply.
-	if err := st.DeleteSandbox(ctx, "app"); err != nil {
+	if _, _, err := st.DeleteSandbox(ctx, "app"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ApplySandbox(ctx, sbSpec, g3); err != nil {

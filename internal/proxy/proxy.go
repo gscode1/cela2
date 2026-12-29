@@ -304,12 +304,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sandbox, ok := p.authenticate(r)
 	if !ok {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="cela"`)
-		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+		reject(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
 	if p.opts.OwnerCheck != nil && !p.opts.OwnerCheck(sandbox) {
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Detail: "lease lost"})
-		http.Error(w, "sandbox lease is no longer valid", http.StatusForbidden)
+		reject(w, "sandbox lease is no longer valid", http.StatusForbidden)
 		return
 	}
 	if len(r.Host) > maxHostPortLen {
@@ -319,14 +319,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect {
 		host := model.NormalizeHost(r.URL.Hostname())
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Detail: "only HTTPS CONNECT is allowed"})
-		http.Error(w, "only HTTPS CONNECT is allowed", http.StatusForbidden)
+		reject(w, "only HTTPS CONNECT is allowed", http.StatusForbidden)
 		return
 	}
 
 	rawHost, portStr, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: r.Host, Detail: "destination needs host:port"})
-		http.Error(w, "destination needs host:port", http.StatusBadRequest)
+		reject(w, "destination needs host:port", http.StatusBadRequest)
 		return
 	}
 	host := model.NormalizeHost(rawHost)
@@ -337,7 +337,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Detail: "invalid port"})
-		http.Error(w, "invalid port", http.StatusBadRequest)
+		reject(w, "invalid port", http.StatusBadRequest)
 		return
 	}
 	snap := p.snap.Load()
@@ -345,22 +345,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		if err := model.ValidateHost(host); err != nil {
 			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: err.Error()})
-			http.Error(w, "forbidden: "+err.Error(), http.StatusForbidden)
+			reject(w, "forbidden: "+err.Error(), http.StatusForbidden)
 			return
 		}
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: "no grant"})
-		http.Error(w, fmt.Sprintf("forbidden: %s is not allowed by grants", host), http.StatusForbidden)
+		reject(w, fmt.Sprintf("forbidden: %s is not allowed by grants", host), http.StatusForbidden)
 		return
 	}
 	if err := model.ValidateHostForGrant(host, grant.AllowPrivate); err != nil {
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: err.Error()})
-		http.Error(w, "forbidden: "+err.Error(), http.StatusForbidden)
+		reject(w, "forbidden: "+err.Error(), http.StatusForbidden)
 		return
 	}
 
 	if !p.acquireConn(sandbox) {
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: "too many connections"})
-		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		reject(w, "too many connections", http.StatusTooManyRequests)
 		return
 	}
 	defer p.releaseConn(sandbox)
@@ -369,18 +369,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sec, ok := snap.secrets[grant.Secret]
 		if !ok {
 			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: "secret not found"})
-			http.Error(w, "forbidden: secret not found", http.StatusForbidden)
+			reject(w, "forbidden: secret not found", http.StatusForbidden)
 			return
 		}
 		if !strings.EqualFold(sec.Host, host) {
 			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: "secret host mismatch"})
-			http.Error(w, "forbidden: secret host mismatch", http.StatusForbidden)
+			reject(w, "forbidden: secret host mismatch", http.StatusForbidden)
 			return
 		}
 		dialAddr, isTest, err := p.resolveChecked(r.Context(), host, port, grant.AllowPrivate)
 		if err != nil {
 			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: err.Error()})
-			http.Error(w, "forbidden: "+err.Error(), http.StatusForbidden)
+			reject(w, "forbidden: "+err.Error(), http.StatusForbidden)
 			return
 		}
 		p.serveMITM(w, sandbox, host, port, dialAddr, isTest, grant.AllowPrivate, sec)
@@ -390,7 +390,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dialAddr, _, err := p.resolveChecked(r.Context(), host, port, grant.AllowPrivate)
 	if err != nil {
 		p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: err.Error()})
-		http.Error(w, "forbidden: "+err.Error(), http.StatusForbidden)
+		reject(w, "forbidden: "+err.Error(), http.StatusForbidden)
 		return
 	}
 	p.serveTunnel(w, sandbox, host, port, dialAddr, grant.AllowPrivate)
@@ -398,7 +398,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) rejectLongHost(w http.ResponseWriter, sandbox, host string) {
 	p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Detail: "host too long"})
-	http.Error(w, "host too long", http.StatusBadRequest)
+	reject(w, "host too long", http.StatusBadRequest)
+}
+
+// reject also closes the connection, so a refused guest cannot keep it open.
+func reject(w http.ResponseWriter, msg string, code int) {
+	w.Header().Set("Connection", "close")
+	http.Error(w, msg, code)
 }
 
 func (p *Proxy) resolveChecked(ctx context.Context, host string, port int, allowPrivate bool) (string, bool, error) {
@@ -621,6 +627,12 @@ func (p *Proxy) serveMITM(w http.ResponseWriter, sandbox, host string, port int,
 		if reason := p.judge(entry); reason != "" {
 			_ = req.Body.Close()
 			p.emit(model.Event{Type: model.EventEgressRevoked, Sandbox: sandbox, Host: host, Port: port, Detail: reason})
+			return
+		}
+		// An upstream that answers TRACE echoes the request back, including the secret.
+		if m := strings.ToUpper(req.Method); m == http.MethodTrace || m == http.MethodConnect {
+			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: m + " is not allowed"})
+			_, _ = io.WriteString(tlsConn, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
 		}
 		sec, ok := p.snap.Load().secrets[initialSec.Name]

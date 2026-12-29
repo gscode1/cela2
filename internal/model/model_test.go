@@ -77,11 +77,47 @@ func TestParseSandboxYAMLRejectsBadInput(t *testing.T) {
 		base + "cpu: -.inf\n": "finite",
 		base + "mem: 4Gi\n":   "mem",
 		base + "grants:\n  - host: a.com\n    allow-private: true\n": "allow-private",
-		"":              "sandbox:",
-		"# only this\n": "sandbox:",
+		base + "---\n" + base:            "only one document",
+		base + "---\nsandbox: [broken\n": "parse YAML",
+		"":                               "sandbox:",
+		"# only this\n":                  "sandbox:",
 	} {
 		if _, err := ParseSandboxYAML([]byte(yaml)); err == nil || !strings.Contains(err.Error(), wantErr) {
 			t.Errorf("%q: err = %v, want it to mention %q", yaml, err, wantErr)
 		}
+	}
+}
+
+func TestManifestToModelCPU(t *testing.T) {
+	for _, tc := range []struct {
+		cpu, want float64 // want 0: rejected
+	}{
+		{0, 1}, {0.125, 0.125}, {0.5, 0.5}, {1.001, 1.001}, {2.345, 2.345}, {15.999, 15.999}, {16, 16},
+		{-1, 0}, {-0.001, 0}, {0.001, 0}, {0.124, 0}, {16.001, 0}, {1e300, 0}, {0.5001, 0}, {1.0005, 0},
+	} {
+		sb, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine:3.21", CPU: tc.cpu}, time.Now().UTC())
+		if (err != nil) != (tc.want == 0) || sb.CPU != tc.want {
+			t.Errorf("cpu %v: got %v, err = %v, want %v", tc.cpu, sb.CPU, err, tc.want)
+		}
+	}
+}
+
+func TestNormalizeHost(t *testing.T) {
+	for host, want := range map[string]string{
+		" Example.COM. ":     "example.com",
+		"FD00:0:0:0:0:0:0:1": "fd00::1",
+		"fd00::0001":         "fd00::1",
+		"::ffff:10.0.0.5":    "10.0.0.5",
+		"::ffff:a00:5":       "10.0.0.5",
+		"10.0.0.5":           "10.0.0.5",
+		"fe80::1%eth0":       "fe80::1%eth0",
+		"010.0.0.5":          "010.0.0.5",
+	} {
+		if got := NormalizeHost(host); got != want {
+			t.Errorf("NormalizeHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+	if a, b := GrantID("fd00:0::1", 443), GrantID("FD00::1", 443); a != b {
+		t.Errorf("one address has two grant IDs: %s and %s", a, b)
 	}
 }
