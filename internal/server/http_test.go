@@ -39,9 +39,15 @@ const (
 // serveNode exposes a node over TLS configured like the API listener in Run.
 func serveNode(t *testing.T, s *Server) *httptest.Server {
 	t.Helper()
+	return serveAsNode(t, s, s.routes())
+}
+
+// serveAsNode exposes any handler with the certificates of a node in the cluster of s.
+func serveAsNode(t *testing.T, s *Server, handler http.Handler) *httptest.Server {
+	t.Helper()
 	caPool := x509.NewCertPool()
 	caPool.AddCert(s.pki.CACert)
-	ts := httptest.NewUnstartedServer(s.routes())
+	ts := httptest.NewUnstartedServer(handler)
 	ts.TLS = &tls.Config{
 		Certificates: []tls.Certificate{s.pki.ServerCert},
 		ClientCAs:    caPool,
@@ -867,6 +873,7 @@ func TestInboundScopedToken(t *testing.T) {
 			}()
 			<-waiting
 			status(admin, http.MethodDelete, web+"/token", http.StatusNoContent)
+			status(admin, http.MethodDelete, web+"/token", http.StatusNotFound)
 			wantCut()
 			if got := <-slow; got != http.StatusUnauthorized {
 				t.Errorf("pending request ended with status %d, want 401", got)

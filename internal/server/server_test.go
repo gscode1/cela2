@@ -372,6 +372,7 @@ func newTestNode(t *testing.T, cfg Config, bundle *pki.Bundle, st *store.Store, 
 		memBudgetMiB:   memBudgetMiB,
 		applyWait:      15 * time.Second,
 		pki:            bundle,
+		clusterID:      clusterID(bundle),
 		store:          st,
 		sandboxd:       sandboxd.NewClient(sandboxdSock),
 		nodeHTTPClient: &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
@@ -387,6 +388,7 @@ func newTestNode(t *testing.T, cfg Config, bundle *pki.Bundle, st *store.Store, 
 		backoffUntil:   make(map[string]time.Time),
 		imageState:     make(map[string]string),
 		imageRetry:     make(map[string]time.Time),
+		imageErr:       make(map[string]string),
 	}
 	px, err := proxy.New(proxy.Options{
 		Minter:     pki.NewCertMinter(bundle.CACert, bundle.CAKey),
@@ -464,7 +466,7 @@ func TestDeleteAndReapplyFencesStaleRenew(t *testing.T) {
 	}
 
 	// Simulate delete + rapid re-apply.
-	if err := h.srv.store.DeleteSandbox(ctx, "r1"); err != nil {
+	if _, _, err := h.srv.store.DeleteSandbox(ctx, "r1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.srv.store.ApplySandbox(ctx, sb, nil); err != nil {
@@ -715,7 +717,7 @@ func TestRejectedSaveDeletesArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The claim is gone from the store, but this node does not know yet.
-	if err := h.srv.store.DeleteSandbox(ctx, "job"); err != nil {
+	if _, _, err := h.srv.store.DeleteSandbox(ctx, "job"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.srv.saveSandboxState(ctx, "job", claim, 1<<20, ""); !errors.Is(err, store.ErrClaimLost) {
@@ -982,7 +984,7 @@ func TestExit0AfterSpecChangeDoesNotFinishNewSpec(t *testing.T) {
 	// Applied after reconcileOnce listed the sandboxes.
 	next := applySandbox(t, h.srv, "job", testPort)
 
-	h.srv.finishExited(ctx, o, 1<<20, runtime.BoxStatus{Name: "job", BoxID: "box-job", Exited: true})
+	h.srv.finishExited(ctx, o, 1<<20, "", runtime.BoxStatus{Name: "job", BoxID: "box-job", Exited: true})
 	sb := getSandbox(t, h.srv, "job")
 	if sb.DesiredState != model.DesiredRunning || sb.Generation != next.Generation || sb.LatestStateKey == "" {
 		t.Fatalf("new spec overwritten: %+v", sb)
@@ -1030,11 +1032,15 @@ func TestFailedUploadIsCleanedUp(t *testing.T) {
 	}
 }
 
-func TestEnqueueEventClampsStrings(t *testing.T) {
+func TestEnqueueEventCleansStrings(t *testing.T) {
 	s := &Server{eventCh: make(chan model.Event, 1)}
 	s.enqueueEvent(model.Event{Type: model.EventStateSaveFailed, Host: strings.Repeat("h", 9999), Detail: strings.Repeat("d", 9999)})
-	if ev := <-s.eventCh; len(ev.Host) != 253 || len(ev.Detail) != 512 {
-		t.Fatalf("host %d bytes, detail %d bytes, want 253 and 512", len(ev.Host), len(ev.Detail))
+	if ev := <-s.eventCh; len(ev.Host) != 128 || len(ev.Detail) != 256 {
+		t.Fatalf("host %d bytes, detail %d bytes, want 128 and 256", len(ev.Host), len(ev.Detail))
+	}
+	s.enqueueEvent(model.Event{Type: model.EventStateSaveFailed, Host: "a\x00\r\n.example\x7f", Detail: "\x1b[31mżółw\t ok"})
+	if ev := <-s.eventCh; ev.Host != "a.example" || ev.Detail != "[31mżółw ok" {
+		t.Fatalf("host = %q, detail = %q, want no control characters", ev.Host, ev.Detail)
 	}
 }
 
@@ -1201,14 +1207,19 @@ func TestAckCommitSkippedAfterRestart(t *testing.T) {
 func TestCommittedWriteErrorBacksOff(t *testing.T) {
 	h := newTestServer(t, false)
 	claim := runSandbox(t, h.srv, "job", 0)
-	committed := filepath.Join(h.srv.stateDir("job"), ".committed")
-	// A file cannot be renamed over a directory.
-	if err := os.MkdirAll(committed, 0o755); err != nil {
+	dir := h.srv.stateDir("job")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(h.srv.stateDir("job"), ".commit"), []byte("v1"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".commit"), []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The ack cannot be written to a read-only directory. Root can still write it, so as
+	// root this test does not reach the backoff.
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go h.srv.runStateWatcher(ctx, "job", claim, 1<<20, make(chan struct{}), done)
@@ -1220,11 +1231,11 @@ func TestCommittedWriteErrorBacksOff(t *testing.T) {
 	if n := h.s3Puts.Load(); n > 2 {
 		t.Fatalf("%d uploads within a second", n)
 	}
-	if err := os.Remove(committed); err != nil {
+	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the ack", func() bool {
-		data, _ := os.ReadFile(committed)
+		data, _ := os.ReadFile(filepath.Join(dir, ".committed"))
 		return string(data) == "v1\n"
 	})
 }
@@ -1356,7 +1367,7 @@ func TestReconcileFencesReplacedClaim(t *testing.T) {
 	skipImagePulls(h.srv)
 	runSandbox(t, h.srv, "web", 0)
 	h.fake.addBox(runtime.BoxStatus{Name: "web", BoxID: "box-web", Running: true})
-	if err := h.srv.store.DeleteSandbox(ctx, "web"); err != nil {
+	if _, _, err := h.srv.store.DeleteSandbox(ctx, "web"); err != nil {
 		t.Fatal(err)
 	}
 	applySandbox(t, h.srv, "web", 0)

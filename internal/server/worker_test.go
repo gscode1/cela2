@@ -372,7 +372,7 @@ func TestSetS3MigratesLocalState(t *testing.T) {
 	failPuts.Store(true)
 	resp := setS3()
 	wantStatus(t, resp, http.StatusBadGateway)
-	if body, _ := io.ReadAll(resp.Body); !strings.Contains(string(body), "migrate local state to S3 failed") {
+	if body, _ := io.ReadAll(resp.Body); !strings.Contains(string(body), "migrate state failed") {
 		t.Errorf("body = %q", body)
 	}
 	if _, err := h.srv.store.GetS3Config(ctx); !errors.Is(err, model.ErrNotFound) {

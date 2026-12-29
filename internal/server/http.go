@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,6 +21,21 @@ import (
 )
 
 type sandboxNameKey struct{}
+
+// guestRoundTripper removes Set-Cookie and Location from informational (1xx) guest
+// responses. ReverseProxy forwards those without calling ModifyResponse, which scopes
+// both headers to the sandbox.
+type guestRoundTripper struct{ http.RoundTripper }
+
+func (t guestRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	// This hook runs before the one that ReverseProxy has put into the context.
+	trace := &httptrace.ClientTrace{Got1xxResponse: func(_ int, header textproto.MIMEHeader) error {
+		header.Del("Set-Cookie")
+		header.Del("Location")
+		return nil
+	}}
+	return t.RoundTripper.RoundTrip(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+}
 
 func sandboxNameFromCtx(ctx context.Context) string {
 	name, _ := ctx.Value(sandboxNameKey{}).(string)
@@ -133,13 +150,15 @@ func (s *Server) handleCreateInboundToken(w http.ResponseWriter, r *http.Request
 	}
 	token := inboundTokenPrefix + random
 	sum := sha256.Sum256([]byte(token))
-	err = s.store.PutInboundTokenHash(r.Context(), name, hex.EncodeToString(sum[:]))
+	ctx, cancel := storeCtx(r.Context())
+	err = s.store.PutInboundTokenHash(ctx, name, hex.EncodeToString(sum[:]))
+	cancel()
 	if errors.Is(err, model.ErrNotFound) {
 		http.Error(w, fmt.Sprintf("sandbox %q not found", name), http.StatusNotFound)
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	_ = s.reloadInboundTokens(r.Context())
@@ -152,11 +171,18 @@ func (s *Server) handleRevokeInboundToken(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if _, err := s.store.DeleteInboundToken(r.Context(), name); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	ctx, cancel := storeCtx(r.Context())
+	deleted, err := s.store.DeleteInboundToken(ctx, name)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	_ = s.reloadInboundTokens(r.Context())
+	if !deleted {
+		http.Error(w, fmt.Sprintf("sandbox %q has no token", name), http.StatusNotFound)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -264,7 +290,7 @@ func (s *Server) proxyToSandbox(w http.ResponseWriter, r *http.Request, name str
 
 	guestHost := fmt.Sprintf("localhost:%d", port)
 	rp := &httputil.ReverseProxy{
-		Transport:     s.getGuestTransport(),
+		Transport:     guestRoundTripper{s.getGuestTransport()},
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
