@@ -2,31 +2,45 @@ package runtime
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"debug/elf"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/crane"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
 const (
 	libkrunfwArm64URL    = "https://github.com/boxlite-ai/libkrunfw/releases/download/v5.4.0/libkrunfw-aarch64.tgz"
 	libkrunfwArm64SHA256 = "e52a05f83baf1e0f6d3e58b96837bcd8729820ecea74a55a1903bd47e0505c57"
 )
+
+// ociCacheMu makes "validate, then remove or publish" one step. Otherwise a caller that
+// found a corrupt bundle could remove the good one another caller has published since.
+var ociCacheMu sync.Mutex
+
+// errCorruptBundle marks a bundle that only a new pull can repair, unlike one that could
+// not be read just now.
+var errCorruptBundle = errors.New("corrupt OCI bundle")
 
 // EnsureOCIBundle resolves ref to a local OCI image layout directory.
 // If ref starts with "/" or "oci:", it validates and uses that existing local OCI layout directly.
@@ -40,9 +54,10 @@ func EnsureOCIBundle(ctx context.Context, ref, cacheRoot string) (string, error)
 	}
 
 	sum := sha256.Sum256([]byte(ref + "\x00" + runtime.GOARCH))
-	dir := filepath.Join(cacheRoot, hex.EncodeToString(sum[:8])+"-"+runtime.GOARCH)
-	if fileExists(filepath.Join(dir, "oci-layout")) && fileExists(filepath.Join(dir, "index.json")) {
-		return dir, nil
+	base := hex.EncodeToString(sum[:8]) + "-" + runtime.GOARCH
+	dir := filepath.Join(cacheRoot, base)
+	if hit, err := checkCachedBundle(dir); err != nil || hit {
+		return dir, err
 	}
 	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
 		return "", err
@@ -54,21 +69,178 @@ func EnsureOCIBundle(ctx context.Context, ref, cacheRoot string) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("pull %s: %w", ref, err)
 	}
-	tmpDir := dir + ".tmp." + strconv.Itoa(os.Getpid())
-	_ = os.RemoveAll(tmpDir)
+	tmpDir, err := os.MkdirTemp(cacheRoot, base+".tmp.*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmpDir) // a no-op once published
+	// MkdirTemp creates private directories, but bundles are world-readable.
+	if err := os.Chmod(tmpDir, 0o755); err != nil {
+		return "", err
+	}
 	p, err := layout.Write(tmpDir, empty.Index)
 	if err != nil {
 		return "", fmt.Errorf("create OCI layout: %w", err)
 	}
 	if err := p.AppendImage(img); err != nil {
-		_ = os.RemoveAll(tmpDir)
 		return "", fmt.Errorf("append image: %w", err)
 	}
+	// A bundle that fails here would be pulled again on every use.
+	if err := validateOCILayout(tmpDir); err != nil {
+		return "", fmt.Errorf("pulled OCI bundle: %w", err)
+	}
+	if err := syncDirTree(tmpDir); err != nil {
+		return "", fmt.Errorf("sync OCI bundle: %w", err)
+	}
+	ociCacheMu.Lock()
+	defer ociCacheMu.Unlock()
 	if err := os.Rename(tmpDir, dir); err != nil {
-		_ = os.RemoveAll(tmpDir)
+		// Another caller may have published the same image first.
+		if validateOCILayout(dir) == nil {
+			return dir, nil
+		}
 		return "", fmt.Errorf("publish OCI bundle: %w", err)
 	}
+	if err := syncPath(cacheRoot); err != nil {
+		return "", fmt.Errorf("sync OCI cache: %w", err)
+	}
 	return dir, nil
+}
+
+// checkCachedBundle reports whether dir holds a valid bundle. It removes a corrupt one.
+func checkCachedBundle(dir string) (bool, error) {
+	ociCacheMu.Lock()
+	defer ociCacheMu.Unlock()
+	err := validateOCILayout(dir)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, errCorruptBundle) {
+		return false, fmt.Errorf("check cached OCI bundle: %w", err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return false, fmt.Errorf("remove invalid OCI bundle: %w", err)
+	}
+	return false, nil
+}
+
+// CleanTempOCIBundles removes what interrupted pulls left in cacheRoot. Call it only
+// while no pull is running, since it cannot tell a stale directory from one in use.
+func CleanTempOCIBundles(cacheRoot string) {
+	entries, _ := os.ReadDir(cacheRoot)
+	for _, e := range entries {
+		if e.IsDir() && strings.Contains(e.Name(), ".tmp.") {
+			_ = os.RemoveAll(filepath.Join(cacheRoot, e.Name()))
+		}
+	}
+}
+
+// validateOCILayout checks that dir is an OCI layout whose blobs are all present with
+// their exact size. It does not hash them, which would be slow for each sandbox start.
+// The error wraps errCorruptBundle unless a file could not be read.
+func validateOCILayout(dir string) error {
+	marker, err := os.ReadFile(filepath.Join(dir, "oci-layout"))
+	if err != nil {
+		return corruptIfMissing(err)
+	}
+	if !json.Valid(marker) {
+		return fmt.Errorf("%w: oci-layout is not valid JSON", errCorruptBundle)
+	}
+	return validateOCIIndex(dir, filepath.Join(dir, "index.json"))
+}
+
+func corruptIfMissing(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", errCorruptBundle, err)
+	}
+	return err
+}
+
+func validateOCIIndex(dir, path string) error {
+	// Reading comes before parsing, so that a read error cannot pass for invalid JSON.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return corruptIfMissing(err)
+	}
+	index, err := v1.ParseIndexManifest(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("%w: parse %s: %w", errCorruptBundle, path, err)
+	}
+	if len(index.Manifests) == 0 {
+		return fmt.Errorf("%w: %s lists no manifests", errCorruptBundle, path)
+	}
+	for _, desc := range index.Manifests {
+		blob, err := validateOCIBlob(dir, desc)
+		if err != nil {
+			return err
+		}
+		switch desc.MediaType {
+		case types.OCIImageIndex, types.DockerManifestList:
+			err = validateOCIIndex(dir, blob)
+		case types.OCIManifestSchema1, types.DockerManifestSchema2:
+			err = validateOCIManifest(dir, blob)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateOCIManifest(dir, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return corruptIfMissing(err)
+	}
+	manifest, err := v1.ParseManifest(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("%w: parse %s: %w", errCorruptBundle, path, err)
+	}
+	for _, desc := range append(manifest.Layers, manifest.Config) {
+		if _, err := validateOCIBlob(dir, desc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateOCIBlob returns the path of the blob desc refers to.
+func validateOCIBlob(dir string, desc v1.Descriptor) (string, error) {
+	if desc.Digest.Hex == "" {
+		return "", fmt.Errorf("%w: OCI descriptor has no digest", errCorruptBundle)
+	}
+	path := filepath.Join(dir, "blobs", desc.Digest.Algorithm, desc.Digest.Hex)
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", corruptIfMissing(err)
+	}
+	if !st.Mode().IsRegular() || st.Size() != desc.Size {
+		return "", fmt.Errorf("%w: blob %s: %d bytes, want a file of %d", errCorruptBundle, desc.Digest, st.Size(), desc.Size)
+	}
+	return path, nil
+}
+
+// syncDirTree flushes every regular file and directory in dir to disk, so that a bundle
+// published by rename cannot turn out truncated after a power loss.
+func syncDirTree(dir string) error {
+	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return nil
+		}
+		return syncPath(path)
+	})
+}
+
+func syncPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // EnsureKernelImage extracts the raw ARM64 Linux Image from libkrunfw.so.5 so
@@ -111,7 +283,8 @@ func downloadLibkrunfwArm64(ctx context.Context, destPath string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 2 * time.Minute}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("download libkrunfw: %w", err)
 	}

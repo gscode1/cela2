@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"github.com/gscode1/cela2/internal/model"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func TestStoreCRUDAndSecretHostCheck(t *testing.T) {
@@ -107,7 +110,7 @@ func TestStoreCRUDAndSecretHostCheck(t *testing.T) {
 	if err := st.PutGrant(ctx, model.Grant{Sandbox: "r1", Host: "example.org", Port: 443}); err != nil {
 		t.Fatalf("PutGrant: %v", err)
 	}
-	if err := st.DeleteSandbox(ctx, "r1"); err != nil {
+	if _, _, err := st.DeleteSandbox(ctx, "r1"); err != nil {
 		t.Fatalf("DeleteSandbox: %v", err)
 	}
 	grants, err = st.ListGrantsForSandbox(ctx, "r1")
@@ -288,7 +291,7 @@ func TestInboundTokens(t *testing.T) {
 	if err := st.PutInboundTokenHash(ctx, "web", hashA); err != nil {
 		t.Fatalf("PutInboundTokenHash: %v", err)
 	}
-	if err := st.DeleteSandbox(ctx, "web"); err != nil {
+	if _, _, err := st.DeleteSandbox(ctx, "web"); err != nil {
 		t.Fatalf("DeleteSandbox: %v", err)
 	}
 	hashes, err := st.ListInboundTokenHashes(ctx)
@@ -302,6 +305,86 @@ func TestInboundTokens(t *testing.T) {
 	}
 	if _, err := st.ListInboundTokenHashes(ctx); err == nil {
 		t.Fatal("expected corrupt stored hash to return an error")
+	}
+}
+
+func freeLoopbackAddr() (string, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr, nil
+}
+
+// singleNodeConfig returns the config of a control node without PeerURLs.
+func singleNodeConfig(t *testing.T) Config {
+	t.Helper()
+	sockDir, err := os.MkdirTemp("/tmp", "c2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	return Config{
+		DataDir:          filepath.Join(t.TempDir(), "data"),
+		ClientSocketPath: filepath.Join(sockDir, "etcd.sock"),
+	}
+}
+
+func checkPeerSocketOnly(t *testing.T, st *Store, cfg Config) {
+	t.Helper()
+	peerSock := filepath.Join(filepath.Dir(cfg.ClientSocketPath), "peer.sock")
+	fi, err := os.Stat(peerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Type() != os.ModeSocket || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("peer.sock mode = %v, want a 0600 socket", fi.Mode())
+	}
+	if len(st.etcd.Peers) != 1 {
+		t.Fatalf("got %d peer listeners, want 1", len(st.etcd.Peers))
+	}
+	if addr := st.etcd.Peers[0].Addr(); addr.Network() != "unix" || addr.String() != peerSock {
+		t.Fatalf("peer listener = %s %s, want unix %s", addr.Network(), addr, peerSock)
+	}
+}
+
+func TestSingleNodePeerSocket(t *testing.T) {
+	cfg := singleNodeConfig(t)
+	// A crash leaves the old socket file behind.
+	stale := filepath.Join(filepath.Dir(cfg.ClientSocketPath), "peer.sock")
+	if err := os.WriteFile(stale, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checkPeerSocketOnly(t, mustOpen(t, cfg), cfg)
+}
+
+// Older versions gave a single node a random loopback TCP peer port.
+func TestSingleNodeReopensTCPPeerData(t *testing.T) {
+	ctx := testContext(t)
+	cfg := singleNodeConfig(t)
+	tcpCfg := cfg
+	tcpCfg.PeerURLs = []string{freeURL(t, "http")}
+	// Each subtest closes its store when it ends.
+	t.Run("create with TCP", func(t *testing.T) {
+		st := mustOpen(t, tcpCfg)
+		if err := st.PutSandbox(ctx, model.Sandbox{Name: "old"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// The second reopen starts from data already used with the socket.
+	for range 2 {
+		t.Run("reopen with socket", func(t *testing.T) {
+			st := mustOpen(t, cfg)
+			checkPeerSocketOnly(t, st, cfg)
+			if _, err := st.GetSandbox(ctx, "old"); err != nil {
+				t.Fatalf("read old data: %v", err)
+			}
+			if err := st.PutSandbox(ctx, model.Sandbox{Name: "new"}); err != nil {
+				t.Fatalf("write after reopen: %v", err)
+			}
+		})
 	}
 }
 
@@ -383,7 +466,7 @@ func TestStaleGenerationRejected(t *testing.T) {
 			return st.FinishSandboxIfClaimed(ctx, "job", "node-1", "box", 0, claim.Revision, gen)
 		},
 		"crash": func(gen int64) (bool, error) {
-			return st.RecordCrashIfClaimed(ctx, "job", claim.Revision, gen, time.Now())
+			return st.RecordCrashIfClaimed(ctx, "job", claim.Revision, gen, nil, time.Now())
 		},
 		"reset": func(gen int64) (bool, error) {
 			return st.ResetCrashCountIfClaimed(ctx, "job", claim.Revision, gen)
@@ -448,7 +531,7 @@ func TestPutGrantRequiresSandbox(t *testing.T) {
 	if err := st.PutSandbox(ctx, model.Sandbox{Name: "web"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.DeleteSandbox(ctx, "web"); err != nil {
+	if _, _, err := st.DeleteSandbox(ctx, "web"); err != nil {
 		t.Fatal(err)
 	}
 	for _, secret := range []string{"", "key"} {
@@ -552,4 +635,286 @@ func TestListSecretsBestEffort(t *testing.T) {
 	if _, _, err := st.ListSecretsBestEffort(canceled); err == nil {
 		t.Fatal("expected a transport error")
 	}
+}
+
+func TestDeleteSandboxReportsRevision(t *testing.T) {
+	st, ctx := openTestStore(t)
+	if err := st.PutSandbox(ctx, model.Sandbox{Name: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.client.Get(ctx, prefixSandboxes+"web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, deleted, err := st.DeleteSandbox(ctx, "web")
+	if err != nil || !deleted || rev != before.Header.Revision+1 {
+		t.Fatalf("rev=%d deleted=%v err=%v, want the revision after %d", rev, deleted, err, before.Header.Revision)
+	}
+	// Leftovers of a sandbox that is already gone do not count as deleting it.
+	if _, err := st.client.Put(ctx, prefixInboundTokens+"web", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if rev2, deleted, err := st.DeleteSandbox(ctx, "web"); err != nil || deleted || rev2 <= rev {
+		t.Fatalf("repeated delete: rev=%d deleted=%v err=%v", rev2, deleted, err)
+	}
+}
+
+func TestHealthCheck(t *testing.T) {
+	st, ctx := openTestStore(t)
+	if err := st.HealthCheck(ctx); err != nil {
+		t.Fatalf("healthy store: %v", err)
+	}
+	st.etcd.Server.Stop()
+	sctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := st.HealthCheck(sctx); err == nil {
+		t.Fatal("expected an error after etcd stopped")
+	}
+}
+
+func countKeys(t *testing.T, ctx context.Context, st *Store, prefix string) int {
+	t.Helper()
+	resp, err := st.client.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(resp.Count)
+}
+
+func TestEventsSplitAndPrunedSeparately(t *testing.T) {
+	st, ctx := openTestStore(t)
+	const extra = 7
+	for prefix, n := range map[string]int{
+		prefixEventsEgress:    maxEgressEvents + extra,
+		prefixEventsState:     maxStateEvents + extra,
+		prefixEventsLifecycle: maxLifecycleEvents + extra,
+	} {
+		for i := 0; i < n; i += 500 {
+			var ops []clientv3.Op
+			for j := i; j < min(i+500, n); j++ {
+				id := fmt.Sprintf("%020d", j)
+				ops = append(ops, clientv3.OpPut(prefix+id, `{"id":"`+id+`"}`))
+			}
+			if _, err := st.client.Txn(ctx).Then(ops...).Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := st.pruneEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for prefix, want := range map[string]int{
+		prefixEventsEgress:    maxEgressEvents,
+		prefixEventsState:     maxStateEvents,
+		prefixEventsLifecycle: maxLifecycleEvents,
+	} {
+		if got := countKeys(t, ctx, st, prefix); got != want {
+			t.Errorf("%s has %d events after pruning, want %d", prefix, got, want)
+		}
+		resp, err := st.client.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithLimit(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf("%s%020d", prefix, extra); string(resp.Kvs[0].Key) != want {
+			t.Errorf("oldest kept event = %s, want %s", resp.Kvs[0].Key, want)
+		}
+	}
+}
+
+func TestStateEventFloodKeepsLifecycleEvents(t *testing.T) {
+	st, ctx := openTestStore(t)
+	if err := st.AppendEvent(ctx, model.Event{Type: model.EventSandboxStarted, Sandbox: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	// More than all lifecycle and state events that are kept, and all newer than the one above.
+	prefix, start := eventPrefix(model.EventStateSaveFailed), time.Now().UnixNano()
+	for range 4 {
+		var ops []clientv3.Op
+		for range 500 {
+			start++
+			id := fmt.Sprintf("%020d", start)
+			ops = append(ops, clientv3.OpPut(prefix+id, `{"id":"`+id+`","type":"`+model.EventStateSaveFailed+`"}`))
+		}
+		if _, err := st.client.Txn(ctx).Then(ops...).Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.pruneEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.ListEvents(ctx, 0)
+	if err != nil || len(events) != maxStateEvents+1 || events[0].Type != model.EventSandboxStarted {
+		t.Fatalf("%d events left, err=%v, want %s and the newest %d", len(events), err, model.EventSandboxStarted, maxStateEvents)
+	}
+}
+
+func TestListAndWatchEvents(t *testing.T) {
+	st, ctx := openTestStore(t)
+	start := time.Now().UTC()
+	appendEvent := func(offset int, typ string) {
+		t.Helper()
+		ev := model.Event{Time: start.Add(time.Duration(offset) * time.Second), Type: typ}
+		if err := st.AppendEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Interleaved, so the key order differs from the time order.
+	want := []string{
+		model.EventSandboxStarted, model.EventEgressBlocked, model.EventStateSaved,
+		model.EventEgressAllowed, model.EventEgressRevoked, model.EventSandboxExited,
+	}
+	for i, typ := range want {
+		appendEvent(i, typ)
+	}
+	for prefix, want := range map[string]int{prefixEventsEgress: 3, prefixEventsState: 1, prefixEventsLifecycle: 2} {
+		if got := countKeys(t, ctx, st, prefix); got != want {
+			t.Fatalf("%s has %d events, want %d", prefix, got, want)
+		}
+	}
+
+	types := func(events []model.Event) (out []string) {
+		for _, ev := range events {
+			out = append(out, ev.Type)
+		}
+		return out
+	}
+	all, err := st.ListEvents(ctx, 0)
+	if err != nil || !slices.Equal(types(all), want) {
+		t.Fatalf("ListEvents = %v err=%v, want %v", types(all), err, want)
+	}
+	newest, rev, err := st.ListEventsWithRev(ctx, 4)
+	if err != nil || !slices.Equal(types(newest), want[2:]) {
+		t.Fatalf("ListEventsWithRev = %v err=%v, want %v", types(newest), err, want[2:])
+	}
+
+	// An event appended between the list and the watch must still arrive, and only that one.
+	appendEvent(10, model.EventGrantAdded)
+	select {
+	case resp := <-st.WatchPrefixFromRev(ctx, prefixEvents, rev+1):
+		if err := resp.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Events) != 1 || !strings.Contains(string(resp.Events[0].Kv.Value), model.EventGrantAdded) {
+			t.Fatalf("watch delivered %v, want one %s", resp.Events, model.EventGrantAdded)
+		}
+	case <-ctx.Done():
+		t.Fatal("the watch missed the event")
+	}
+}
+
+func TestEventSizeCap(t *testing.T) {
+	st, ctx := openTestStore(t)
+	for name, ev := range map[string]model.Event{
+		"escaped":   {Host: strings.Repeat("&", 253), Detail: strings.Repeat("<", 512)},
+		"multibyte": {Detail: strings.Repeat("€", 5000)},
+		"mixed":     {Host: "bad-" + strings.Repeat("\xff", 253), Detail: "bad-" + strings.Repeat("\xff", 512)},
+		"control":   {Host: strings.Repeat("\x00", 2000)},
+	} {
+		ev.Type, ev.Sandbox = model.EventEgressBlocked, "web"
+		if err := st.AppendEvent(ctx, ev); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if err := st.AppendEvent(ctx, model.Event{Type: model.EventStateSaved, Detail: "short & kept"}); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing is left of these fields, but the event itself must be stored.
+	if err := st.AppendEvent(ctx, model.Event{
+		Type: model.EventStateSaved, Sandbox: "invalid", Host: strings.Repeat("\xff", 253), Detail: strings.Repeat("\xff", 512),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := st.client.Get(ctx, prefixEvents, clientv3.WithPrefix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range resp.Kvs {
+		if strings.Contains(string(kv.Value), "\uFFFD") || strings.Contains(string(kv.Value), `\ufffd`) {
+			t.Errorf("stored a replacement character: %s", kv.Value)
+		}
+		if len(kv.Value) > maxEventJSONBytes {
+			t.Errorf("stored event has %d bytes, want at most %d", len(kv.Value), maxEventJSONBytes)
+		}
+	}
+	events, err := st.ListEvents(ctx, 0)
+	if err != nil || len(events) != 6 {
+		t.Fatalf("got %d events, err=%v, want 6", len(events), err)
+	}
+	mixed := false
+	for _, ev := range events[:4] {
+		if ev.Sandbox != "web" || ev.Host+ev.Detail == "" {
+			t.Errorf("event badly shortened: %+v", ev)
+		}
+		mixed = mixed || ev.Host == "bad-" && ev.Detail == "bad-"
+	}
+	if !mixed {
+		t.Errorf("valid part of a mixed field lost: %+v", events[:4])
+	}
+	if ev := events[5]; ev.Sandbox != "invalid" || ev.Host != "" || ev.Detail != "" {
+		t.Errorf("event with only invalid UTF-8: %+v", ev)
+	}
+	if events[4].Detail != "short & kept" {
+		t.Errorf("small event changed: %+v", events[4])
+	}
+	if err := st.AppendEvent(ctx, model.Event{Type: strings.Repeat("t", 2000)}); err == nil {
+		t.Error("expected an error for an event that cannot be shortened enough")
+	}
+}
+
+// fillStore overwrites one key until etcd refuses writes, so nearly all space is history.
+func fillStore(t *testing.T, ctx context.Context, st *Store) {
+	t.Helper()
+	val := strings.Repeat("x", 64*1024)
+	for range 500 {
+		if _, err := st.client.Put(ctx, "/fill", val); errors.Is(err, rpctypes.ErrNoSpace) {
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("the quota was never reached")
+}
+
+func checkWritable(t *testing.T, ctx context.Context, st *Store) {
+	t.Helper()
+	// Large enough to raise the alarm again unless space was really freed.
+	if _, err := st.client.Put(ctx, "/after", strings.Repeat("y", 256*1024)); err != nil {
+		t.Fatalf("write after recovery: %v", err)
+	}
+	alarms, err := st.client.AlarmList(ctx)
+	if err != nil || len(alarms.Alarms) != 0 {
+		t.Fatalf("alarms = %v err=%v, want none", alarms, err)
+	}
+}
+
+func TestRecoverSpace(t *testing.T) {
+	ctx := testContext(t)
+	cfg := singleNodeConfig(t)
+	cfg.QuotaBackendBytes = 2 * 1024 * 1024
+
+	// Each subtest closes its store when it ends.
+	t.Run("on demand", func(t *testing.T) {
+		st := mustOpen(t, cfg)
+		if err := st.RecoverSpace(ctx); err != nil {
+			t.Fatalf("without an alarm: %v", err)
+		}
+		if err := st.PutSandbox(ctx, model.Sandbox{Name: "web"}); err != nil {
+			t.Fatal(err)
+		}
+		fillStore(t, ctx, st)
+		if err := st.PutSandbox(ctx, model.Sandbox{Name: "x"}); !errors.Is(err, rpctypes.ErrNoSpace) {
+			t.Fatalf("write to a full store: %v, want ErrNoSpace", err)
+		}
+		if err := st.RecoverSpace(ctx); err != nil {
+			t.Fatalf("RecoverSpace: %v", err)
+		}
+		checkWritable(t, ctx, st)
+		if _, err := st.GetSandbox(ctx, "web"); err != nil {
+			t.Fatalf("recovery lost data: %v", err)
+		}
+		fillStore(t, ctx, st) // for the next subtest
+	})
+	t.Run("on open", func(t *testing.T) {
+		checkWritable(t, ctx, mustOpen(t, cfg))
+	})
 }

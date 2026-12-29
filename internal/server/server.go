@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -28,6 +29,9 @@ import (
 	"github.com/gscode1/cela2/internal/sandboxd"
 	"github.com/gscode1/cela2/internal/state"
 	"github.com/gscode1/cela2/internal/store"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type Config struct {
@@ -55,9 +59,19 @@ type Config struct {
 }
 
 const (
-	maxAggBuckets       = 256
-	maxEventHostBytes   = 253
-	maxEventDetailBytes = 512
+	// Sandboxes can cause egress events at will, and each one is an etcd write.
+	eventWindow              = 2 * time.Second
+	maxAggBuckets            = 64
+	maxAggBucketsPerSandbox  = 8
+	maxEgressEventsPerWindow = 16 // per node; summaries and the first event of each sandbox come on top
+	maxEventHostBytes        = 128
+	maxEventDetailBytes      = 256
+
+	// spaceRecoveryInterval limits how often a full etcd database is defragmented.
+	spaceRecoveryInterval = 30 * time.Second
+
+	storeTimeout  = 5 * time.Second
+	healthTimeout = 2 * time.Second
 
 	policyResyncInterval = 30 * time.Second
 	minWatchBackoff      = 500 * time.Millisecond
@@ -76,6 +90,9 @@ type inboundTokenEntry struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 }
+
+// rateLimitedDetail marks the bucket that collects what the limits above kept out.
+const rateLimitedDetail = "<rate-limited>"
 
 type aggKey struct {
 	typ     string
@@ -133,6 +150,7 @@ type Server struct {
 	sandboxd       *sandboxd.Client // nil on control-only nodes
 	nodeHTTPClient *http.Client
 	certDir        string
+	clusterID      string        // keeps the state of clusters that share a bucket apart
 	memBudgetMiB   int           // 0 on control-only nodes
 	applyWait      time.Duration // how long an apply waits for the sandbox to start
 
@@ -146,6 +164,10 @@ type Server struct {
 	aggMu     sync.Mutex
 	aggSeen   map[aggKey]struct{}
 	aggCounts map[aggKey]int
+	aggSent   int // egress events sent in this window, without summaries
+
+	spaceMu           sync.Mutex
+	lastSpaceRecovery time.Time
 
 	policyMu         sync.Mutex
 	policyReloadSeq  uint64 // last reload started
@@ -168,6 +190,7 @@ type Server struct {
 	backoffUntil map[string]time.Time
 	imageState   map[string]string // image -> "" | "pulling" | "ready"
 	imageRetry   map[string]time.Time
+	imageErr     map[string]string // image -> last pull error, until a pull succeeds
 }
 
 func Run(ctx context.Context, cfg Config) error {
@@ -274,14 +297,16 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	stCfg := store.Config{
-		Name:              cfg.Name,
-		DataDir:           cfg.DataDir,
-		ClientSocketPath:  filepath.Join(cfg.RunDir, "etcd.sock"),
-		InitialCluster:    cfg.InitialCluster,
-		SecretsKeyFile:    cfg.SecretsKeyFile,
-		ClientURL:         cfg.EtcdClientURL,
-		Endpoints:         cfg.EtcdEndpoints,
-		RequireSecretsKey: len(cfg.EtcdEndpoints) > 0,
+		Name:             cfg.Name,
+		DataDir:          cfg.DataDir,
+		ClientSocketPath: filepath.Join(cfg.RunDir, "etcd.sock"),
+		InitialCluster:   cfg.InitialCluster,
+		SecretsKeyFile:   cfg.SecretsKeyFile,
+		ClientURL:        cfg.EtcdClientURL,
+		Endpoints:        cfg.EtcdEndpoints,
+		// A new key could not open the secrets that an existing etcd already holds.
+		RequireSecretsKey: len(cfg.EtcdEndpoints) > 0 ||
+			cfg.SecretsKeyFile != "" && dirExists(filepath.Join(cfg.DataDir, "etcd")),
 	}
 	if cfg.PeerURL != "" {
 		stCfg.PeerURLs = []string{cfg.PeerURL}
@@ -310,6 +335,7 @@ func Run(ctx context.Context, cfg Config) error {
 		sandboxd:       sbClient,
 		nodeHTTPClient: &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
 		certDir:        certDir,
+		clusterID:      clusterID(bundle),
 		memBudgetMiB:   memBudgetMiB,
 		applyWait:      15 * time.Second,
 		eventCh:        make(chan model.Event, 512),
@@ -324,6 +350,7 @@ func Run(ctx context.Context, cfg Config) error {
 		backoffUntil:   make(map[string]time.Time),
 		imageState:     make(map[string]string),
 		imageRetry:     make(map[string]time.Time),
+		imageErr:       make(map[string]string),
 	}
 
 	if !cfg.ControlOnly {
@@ -353,9 +380,19 @@ func Run(ctx context.Context, cfg Config) error {
 
 	errCh := make(chan error, 2)
 	proxySock := filepath.Join(cfg.RunDir, "proxy.sock")
-	proxySrv := &http.Server{Handler: s.proxy, ReadHeaderTimeout: 15 * time.Second}
+	proxySrv := &http.Server{
+		Handler: s.proxy,
+		// Clients are not authenticated until their headers are read, and all are local.
+		ReadHeaderTimeout: 2 * time.Second,
+		IdleTimeout:       2 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	// Sandboxes must not be able to hold idle connections open.
+	proxySrv.SetKeepAlivesEnabled(false)
 	if !cfg.ControlOnly {
 		state.CleanUnpackTempDirs(filepath.Join(cfg.DataDir, "state"))
+		// Before runReconcile, which starts the first pull.
+		runtime.CleanTempOCIBundles(filepath.Join(cfg.DataDir, "images"))
 
 		go s.runRenewalLoop(ctx)
 		go s.runWatchdog(ctx)
@@ -449,38 +486,55 @@ func (s *Server) enqueueEvent(ev model.Event) {
 	if ev.Time.IsZero() {
 		ev.Time = time.Now().UTC()
 	}
-	ev.Host = clampString(ev.Host, maxEventHostBytes)
-	ev.Detail = clampString(ev.Detail, maxEventDetailBytes)
-	if ev.Type == model.EventEgressBlocked || ev.Type == model.EventEgressAllowed {
-		key := aggKey{typ: ev.Type, sandbox: ev.Sandbox, host: ev.Host, port: ev.Port, detail: ev.Detail}
-		s.aggMu.Lock()
-		if _, seen := s.aggSeen[key]; !seen {
-			if len(s.aggSeen) >= maxAggBuckets {
-				key = aggKey{typ: ev.Type, sandbox: ev.Sandbox, detail: "<rate-limited>"}
-				ev.Host = ""
-				ev.Port = 0
-				ev.Detail = "<rate-limited>"
-			}
-		}
-		if _, seen := s.aggSeen[key]; !seen {
-			s.aggSeen[key] = struct{}{}
-			s.aggMu.Unlock()
-			s.pushEvent(ev)
-			return
-		}
-		s.aggCounts[key]++
-		s.aggMu.Unlock()
+	ev.Host = cleanEventField(ev.Host, maxEventHostBytes)
+	ev.Detail = cleanEventField(ev.Detail, maxEventDetailBytes)
+	if ev.Type != model.EventEgressBlocked && ev.Type != model.EventEgressAllowed {
+		s.pushEvent(ev)
 		return
 	}
+
+	key := aggKey{typ: ev.Type, sandbox: ev.Sandbox, host: ev.Host, port: ev.Port, detail: ev.Detail}
+	s.aggMu.Lock()
+	defer s.aggMu.Unlock()
+	if _, seen := s.aggSeen[key]; seen {
+		s.aggCounts[key]++
+		return
+	}
+	if !s.admitBucketLocked(ev.Sandbox) {
+		s.aggCounts[aggKey{typ: ev.Type, sandbox: ev.Sandbox, detail: rateLimitedDetail}]++
+		return
+	}
+	s.aggSeen[key] = struct{}{}
+	s.aggSent++
 	s.pushEvent(ev)
 }
 
-// clampString copies what it keeps, so a queued event does not pin a huge guest-supplied string.
-func clampString(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
+// admitBucketLocked reports whether sandbox may start another bucket in this window. The
+// first one is always admitted, so that noisy sandboxes cannot hide which host another one
+// tried to reach. The caller holds s.aggMu.
+func (s *Server) admitBucketLocked(sandbox string) bool {
+	n := 0
+	for k := range s.aggSeen {
+		if k.sandbox == sandbox {
+			n++
+		}
 	}
-	return strings.Clone(s[:maxBytes])
+	if n == 0 {
+		return true
+	}
+	return n < maxAggBucketsPerSandbox && s.aggSent < maxEgressEventsPerWindow && len(s.aggSeen) < maxAggBuckets
+}
+
+// cleanEventField drops ASCII control characters, which could forge terminal output, and
+// limits the length. The copy keeps a queued event from pinning a huge guest-supplied string.
+func cleanEventField(s string, maxBytes int) string {
+	out := make([]byte, 0, min(len(s), maxBytes))
+	for i := 0; i < len(s) && len(out) < maxBytes; i++ {
+		if c := s[i]; c >= 0x20 && c != 0x7f {
+			out = append(out, c)
+		}
+	}
+	return string(out)
 }
 
 func (s *Server) pushEvent(ev model.Event) {
@@ -492,16 +546,10 @@ func (s *Server) pushEvent(ev model.Event) {
 
 func (s *Server) flushAggregatedEvents() {
 	s.aggMu.Lock()
-	if len(s.aggCounts) == 0 {
-		if len(s.aggSeen) > 0 {
-			clear(s.aggSeen)
-		}
-		s.aggMu.Unlock()
-		return
-	}
 	counts := s.aggCounts
 	s.aggCounts = make(map[aggKey]int)
 	clear(s.aggSeen)
+	s.aggSent = 0
 	s.aggMu.Unlock()
 
 	now := time.Now().UTC()
@@ -523,7 +571,7 @@ func (s *Server) flushAggregatedEvents() {
 }
 
 func (s *Server) runEventAggregator(ctx context.Context) {
-	t := time.NewTicker(2 * time.Second)
+	t := time.NewTicker(eventWindow)
 	defer t.Stop()
 	for {
 		select {
@@ -542,10 +590,36 @@ func (s *Server) runEventWriter(ctx context.Context) {
 			return
 		case ev := <-s.eventCh:
 			wctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = s.store.AppendEvent(wctx, ev)
+			err := s.store.AppendEvent(wctx, ev)
 			cancel()
+			// Blocking the writer is fine: no event can be written meanwhile anyway.
+			s.recoverSpaceIfFull(err)
 		}
 	}
+}
+
+// recoverSpaceIfFull frees space in the local etcd if err says that the database is full.
+// Workers have none, so every control node must notice it on its own writes.
+func (s *Server) recoverSpaceIfFull(err error) {
+	if !errors.Is(err, rpctypes.ErrNoSpace) || len(s.cfg.EtcdEndpoints) > 0 {
+		return
+	}
+	s.spaceMu.Lock()
+	due := time.Since(s.lastSpaceRecovery) >= spaceRecoveryInterval
+	if due {
+		s.lastSpaceRecovery = time.Now()
+	}
+	s.spaceMu.Unlock()
+	if !due {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	result := "done"
+	if err := s.store.RecoverSpace(ctx); err != nil {
+		result = fmt.Sprintf("failed: %v", err)
+	}
+	fmt.Fprintf(os.Stderr, "%s etcd database full, space recovery %s\n", time.Now().UTC().Format(time.RFC3339Nano), result)
 }
 
 func (s *Server) reloadPolicy(ctx context.Context) (err error) {
@@ -563,6 +637,8 @@ func (s *Server) reloadPolicy(ctx context.Context) (err error) {
 	seq := s.policyReloadSeq
 	s.policyMu.Unlock()
 
+	ctx, cancel := storeCtx(ctx)
+	defer cancel()
 	grants, err := s.store.ListGrants(ctx)
 	if err != nil {
 		return err
@@ -595,6 +671,8 @@ func (s *Server) reloadInboundTokens(ctx context.Context) error {
 	seq := s.tokenReloadSeq
 	s.tokenMu.Unlock()
 
+	ctx, cancel := storeCtx(ctx)
+	defer cancel()
 	hashes, err := s.store.ListInboundTokenHashes(ctx)
 	if err != nil {
 		return err
@@ -686,9 +764,7 @@ func keepWatching(ctx context.Context, watch func(context.Context)) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /v1/sandboxes", s.auth(s.handleApplySandbox))
 	mux.HandleFunc("GET /v1/sandboxes", s.auth(s.handleListSandboxes))
 	mux.HandleFunc("DELETE /v1/sandboxes/{name}", s.auth(s.handleDeleteSandbox))
@@ -708,6 +784,17 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/events", s.auth(s.handleEvents))
 	mux.HandleFunc("GET /v1/nodes", s.auth(s.handleListNodes))
 	return mux
+}
+
+// handleHealthz fails without an etcd quorum, since the node can do little without it.
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
+	defer cancel()
+	if err := s.store.HealthCheck(ctx); err != nil {
+		writeRetry503(w, "etcd is unavailable")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -732,10 +819,16 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	prev, prevErr := s.store.GetSandbox(r.Context(), sb.Name)
-	sb, err = s.store.ApplySandbox(r.Context(), sb, yamlGrants)
+	prev, prevErr := s.getSandbox(r.Context(), sb.Name)
+	if prevErr != nil && !errors.Is(prevErr, model.ErrNotFound) {
+		writeStoreError(w, prevErr, http.StatusInternalServerError)
+		return
+	}
+	actx, cancel := storeCtx(r.Context())
+	sb, err = s.store.ApplySandbox(actx, sb, yamlGrants)
+	cancel()
 	if err != nil {
-		writeStoreError(w, err)
+		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
 	// Push policy synchronously so grants exist before the microVM boots.
@@ -746,7 +839,7 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 	specChanged := prevErr == nil && prev.Generation != sb.Generation
 	if !specChanged && sb.Status == model.StatusRunning && sb.BoxID != "" {
 		// A claim by another node means that sb still describes the previous box.
-		if c, err := s.store.GetClaim(r.Context(), sb.Name); err == nil && c.Node == sb.Node {
+		if c, err := s.getClaim(r.Context(), sb.Name); err == nil && c.Node == sb.Node {
 			writeJSON(w, http.StatusOK, sb)
 			return
 		}
@@ -759,7 +852,7 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 
 	deadline := time.Now().Add(s.applyWait)
 	for time.Now().Before(deadline) {
-		cur, err := s.store.GetSandbox(r.Context(), sb.Name)
+		cur, err := s.getSandbox(r.Context(), sb.Name)
 		if err == nil {
 			ready := cur.Status == model.StatusRunning && cur.BoxID != "" && cur.BoxID != oldBoxID
 			if ready || cur.DesiredState == model.DesiredFinished {
@@ -774,18 +867,21 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	cur, err := s.store.GetSandbox(r.Context(), sb.Name)
+	cur, err := s.getSandbox(r.Context(), sb.Name)
 	if err == nil {
 		sb = cur
 	}
 	if sb.DesiredState == model.DesiredRunning {
-		c, err := s.store.GetClaim(r.Context(), sb.Name)
+		c, err := s.getClaim(r.Context(), sb.Name)
 		switch {
 		case errors.Is(err, model.ErrNotFound):
 			// The record may still describe a box that is gone.
 			sb.Status = model.StatusPending
 			sb.Node = ""
 			sb.BoxID = ""
+			if sb.Error == "" {
+				sb.Error = s.imagePullError(sb.Image)
+			}
 			if sb.Error == "" {
 				sb.Error = s.lookupPendingReason(r.Context(), sb)
 			}
@@ -804,6 +900,8 @@ func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 
 // lookupPendingReason is best effort: without the cluster state there is no reason to give.
 func (s *Server) lookupPendingReason(ctx context.Context, sb model.Sandbox) string {
+	ctx, cancel := storeCtx(ctx)
+	defer cancel()
 	nodes, nodesErr := s.store.ListNodes(ctx)
 	claims, claimsErr := s.store.ListClaims(ctx)
 	sandboxes, sandboxesErr := s.store.ListSandboxes(ctx)
@@ -872,12 +970,14 @@ func pendingMemoryReason(sb model.Sandbox, nodes []model.NodeRecord, claims []mo
 }
 
 func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListSandboxes(r.Context())
+	ctx, cancel := storeCtx(r.Context())
+	defer cancel()
+	list, err := s.store.ListSandboxes(ctx)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
-	claims, claimsErr := s.store.ListClaims(r.Context())
+	claims, claimsErr := s.store.ListClaims(ctx)
 	claimByName := make(map[string]model.Claim, len(claims))
 	for _, c := range claims {
 		claimByName[c.Sandbox] = c
@@ -890,7 +990,12 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 	for _, st := range statuses {
 		byName[st.Name] = st
 	}
-	listNodes := sync.OnceValues(func() ([]model.NodeRecord, error) { return s.store.ListNodes(r.Context()) })
+	listNodes := sync.OnceValues(func() ([]model.NodeRecord, error) {
+		// sandboxd may have used up the time of the first context.
+		ctx, cancel := storeCtx(r.Context())
+		defer cancel()
+		return s.store.ListNodes(ctx)
+	})
 	for i := range list {
 		sb := &list[i]
 		if c, ok := claimByName[sb.Name]; ok {
@@ -904,6 +1009,9 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 			sb.Status = model.StatusPending
 			sb.Node = ""
 			sb.BoxID = ""
+			if sb.Error == "" {
+				sb.Error = s.imagePullError(sb.Image)
+			}
 			if sb.Error == "" {
 				if nodes, err := listNodes(); err == nil {
 					sb.Error = pendingMemoryReason(*sb, nodes, claims, list, time.Now())
@@ -932,16 +1040,25 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.store.DeleteSandbox(r.Context(), name); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	ctx, cancel := storeCtx(r.Context())
+	deleteRev, deleted, err := s.store.DeleteSandbox(ctx, name)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	if !deleted {
+		// An earlier delete may have been committed although its answer got lost.
+		s.deleteSandboxStateArchives(name, deleteRev)
+		http.Error(w, fmt.Sprintf("sandbox %q not found", name), http.StatusNotFound)
 		return
 	}
 	_ = s.reloadInboundTokens(r.Context())
-	if s.proxy != nil {
-		s.proxy.UnregisterSandbox(name)
-	}
 	s.mu.Lock()
 	o, wasOwned := s.owned[name]
+	// The sandbox may have been applied again and claimed here since the delete.
+	replaced := wasOwned && o.claim.Revision > deleteRev
+	wasOwned = wasOwned && !replaced
 	if wasOwned {
 		if o.stateStop != nil && !o.stopClosed {
 			close(o.stateStop)
@@ -956,9 +1073,14 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 			s.pendingStop[name] = o.memMiB
 		}
 	}
-	delete(s.logBoxes, name)
+	if !replaced {
+		delete(s.logBoxes, name)
+	}
 	s.mu.Unlock()
-	if s.sandboxd != nil {
+	if s.proxy != nil && !replaced {
+		s.proxy.UnregisterSandbox(name)
+	}
+	if s.sandboxd != nil && !replaced {
 		// A client that disconnects must not abort the stop.
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		stopErr := s.sandboxd.Stop(stopCtx, name)
@@ -968,8 +1090,11 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 			s.clearPendingStop(name)
 		}
 	}
-	_ = os.RemoveAll(s.stateDir(name))
-	s.deleteSandboxStateArchives(name)
+	// If it is in use again, reconcileOnce or the next start cleans up.
+	if !s.isOwnedOrClaiming(name) {
+		_ = os.RemoveAll(s.stateDir(name))
+	}
+	s.deleteSandboxStateArchives(name, deleteRev)
 	s.wakeReconcile()
 	s.enqueueEvent(model.Event{Type: model.EventSandboxDeleted, Sandbox: name})
 	w.WriteHeader(http.StatusNoContent)
@@ -996,8 +1121,13 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	// The last node to run the sandbox may still have its logs, also when sandboxd is down here.
 	if err != nil && !forwarded {
-		if target := s.resolveOwnerNode(r.Context(), name); target != "" && target != s.cfg.Name {
+		target, ownerErr := s.resolveOwnerNode(r.Context(), name)
+		if target != "" && target != s.cfg.Name {
 			s.forwardToNode(w, r, target)
+			return
+		}
+		if ownerErr != nil {
+			writeStoreError(w, ownerErr, http.StatusInternalServerError)
 			return
 		}
 	}
@@ -1013,8 +1143,8 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	fw := &flushWriter{w: w}
-	if err := copyFlush(fw, logs); err != nil {
-		fmt.Fprintf(fw, "[cela] logs error: %v\n", err)
+	if readErr, _ := copyFlush(fw, logs); readErr != nil {
+		fmt.Fprintf(fw, "[cela] logs error: %v\n", readErr)
 	}
 }
 
@@ -1022,8 +1152,13 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !s.isOwnedValid(name) {
 		if r.Header.Get("X-Cela-Forwarded") == "" {
-			if target := s.resolveOwnerNode(r.Context(), name); target != "" && target != s.cfg.Name {
+			target, err := s.resolveOwnerNode(r.Context(), name)
+			if target != "" && target != s.cfg.Name {
 				s.forwardToNode(w, r, target)
+				return
+			}
+			if err != nil {
+				writeStoreError(w, err, http.StatusInternalServerError)
 				return
 			}
 		}
@@ -1043,21 +1178,30 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) resolveOwnerNode(ctx context.Context, name string) string {
+// resolveOwnerNode returns "" if no node is known for the sandbox, and an error only if
+// etcd is unavailable.
+func (s *Server) resolveOwnerNode(ctx context.Context, name string) (string, error) {
 	// A worker cut off from etcd would otherwise wait until the client gives up.
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if c, err := s.store.GetClaim(ctx, name); err == nil && c.Node != "" {
-		return c.Node
+		return c.Node, nil
 	}
-	if sb, err := s.store.GetSandbox(ctx, name); err == nil && sb.Node != "" {
-		return sb.Node
+	sb, err := s.store.GetSandbox(ctx, name)
+	if isStoreUnavailable(err) {
+		return "", err
 	}
-	return ""
+	return sb.Node, nil
 }
 
 func (s *Server) forwardToNode(w http.ResponseWriter, r *http.Request, targetName string) {
-	nodeRec, err := s.store.GetNode(r.Context(), targetName)
+	ctx, cancel := storeCtx(r.Context())
+	nodeRec, err := s.store.GetNode(ctx, targetName)
+	cancel()
+	if isStoreUnavailable(err) {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
 	if err != nil || nodeRec.APIURL == "" {
 		http.Error(w, fmt.Sprintf("owner node %q unreachable", targetName), http.StatusBadGateway)
 		return
@@ -1083,33 +1227,37 @@ func (s *Server) forwardToNode(w http.ResponseWriter, r *http.Request, targetNam
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(resp.StatusCode)
-	_ = copyFlush(&flushWriter{w: w}, resp.Body)
+	if readErr, _ := copyFlush(&flushWriter{w: w}, resp.Body); readErr != nil {
+		// Returning would end the response normally, as if it were complete.
+		panic(http.ErrAbortHandler)
+	}
 }
 
-// copyFlush streams r to fw, flushing each chunk so followers see it at once.
-func copyFlush(fw *flushWriter, r io.Reader) error {
+// copyFlush streams r to fw, flushing each chunk so followers see it at once. At most one
+// of the errors is set, depending on which side failed.
+func copyFlush(fw *flushWriter, r io.Reader) (readErr, writeErr error) {
 	buf := make([]byte, 4096)
 	for {
 		n, rerr := r.Read(buf)
 		if n > 0 {
 			if _, werr := fw.Write(buf[:n]); werr != nil {
-				return werr
+				return nil, werr
 			}
 			fw.Flush()
 		}
 		if errors.Is(rerr, io.EOF) {
-			return nil
+			return nil, nil
 		}
 		if rerr != nil {
-			return rerr
+			return rerr, nil
 		}
 	}
 }
 
 func (s *Server) handleAddGrant(w http.ResponseWriter, r *http.Request) {
 	sandbox := r.PathValue("name")
-	if _, err := s.store.GetSandbox(r.Context(), sandbox); err != nil {
-		writeStoreError(w, err)
+	if _, err := s.getSandbox(r.Context(), sandbox); err != nil {
+		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
 	var spec model.GrantSpec
@@ -1129,8 +1277,11 @@ func (s *Server) handleAddGrant(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    time.Now().UTC(),
 	}
 	g.ID = model.GrantID(g.Host, g.Port)
-	if err := s.store.PutGrant(r.Context(), g); err != nil {
-		writeStoreError(w, err)
+	ctx, cancel := storeCtx(r.Context())
+	err := s.store.PutGrant(ctx, g)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
 	_ = s.reloadPolicy(r.Context())
@@ -1150,9 +1301,11 @@ func (s *Server) handleRemoveGrant(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	deleted, err := s.store.DeleteGrant(r.Context(), sandbox, host, port)
+	ctx, cancel := storeCtx(r.Context())
+	deleted, err := s.store.DeleteGrant(ctx, sandbox, host, port)
+	cancel()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	_ = s.reloadPolicy(r.Context())
@@ -1170,23 +1323,30 @@ func (s *Server) handleSetSecret(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.store.PutSecret(r.Context(), sec); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	ctx, cancel := storeCtx(r.Context())
+	err := s.store.PutSecret(ctx, sec)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
 	_ = s.reloadPolicy(r.Context())
-	saved, err := s.store.GetSecret(r.Context(), sec.Name)
+	ctx, cancel = storeCtx(r.Context())
+	saved, err := s.store.GetSecret(ctx, sec.Name)
+	cancel()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, saved.Meta())
 }
 
 func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
-	secs, err := s.store.ListSecrets(r.Context())
+	ctx, cancel := storeCtx(r.Context())
+	defer cancel()
+	secs, err := s.store.ListSecrets(ctx)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	out := make([]model.SecretMeta, 0, len(secs))
@@ -1202,13 +1362,15 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	deleted, err := s.store.DeleteSecret(r.Context(), name)
+	ctx, cancel := storeCtx(r.Context())
+	deleted, err := s.store.DeleteSecret(ctx, name)
+	cancel()
 	switch {
 	case errors.Is(err, model.ErrSecretInUse):
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	case err != nil:
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	case !deleted:
 		http.Error(w, "secret not found", http.StatusNotFound)
@@ -1224,9 +1386,10 @@ func (s *Server) handleSetS3(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(cfg.Region) == "" {
-		cfg.Region = "us-east-1"
-	}
+	// The same form as in the store, so that it can be compared with the previous config.
+	cfg.Endpoint = strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+	cfg.Bucket = strings.Trim(strings.TrimSpace(cfg.Bucket), "/")
+	cfg.Region = cmp.Or(strings.TrimSpace(cfg.Region), "us-east-1")
 	cli, err := state.NewS3Client(cfg)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1239,28 +1402,78 @@ func (s *Server) handleSetS3(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("S3 bucket check failed: %v", err), http.StatusBadGateway)
 		return
 	}
-	if s.cfg.AllowLocalState {
-		if err := s.migrateLocalStateToS3(r.Context(), cli); err != nil {
-			http.Error(w, fmt.Sprintf("migrate local state to S3 failed: %v", err), http.StatusBadGateway)
+	ctx, cancel := storeCtx(r.Context())
+	prev, prevErr := s.store.GetS3Config(ctx)
+	cancel()
+	if isStoreUnavailable(prevErr) {
+		writeStoreError(w, prevErr, http.StatusInternalServerError)
+		return
+	}
+	var oldCli *state.S3Client
+	if prevErr == nil {
+		if oldCli, err = state.NewS3Client(prev); err != nil {
+			http.Error(w, fmt.Sprintf("previous S3 config: %v", err), http.StatusInternalServerError)
 			return
 		}
 	}
-	if err := s.store.PutS3Config(r.Context(), cfg); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	// An unreadable previous config, e.g. after secrets.key was replaced, must stay
+	// replaceable. The migration then succeeds only if the new bucket has all archives.
+	sameBucket := prevErr == nil && prev.Endpoint == cfg.Endpoint && prev.Bucket == cfg.Bucket && prev.Region == cfg.Region
+	copied := make(map[string]bool)
+	if !sameBucket {
+		if err := s.migrateStateToS3(r.Context(), oldCli, cli, copied); err != nil {
+			http.Error(w, fmt.Sprintf("S3 config not changed: migrate state failed: %v", err), http.StatusBadGateway)
+			return
+		}
+	}
+	ctx, cancel = storeCtx(r.Context())
+	err = s.store.PutS3Config(ctx, cfg)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
-	saved, err := s.store.GetS3Config(r.Context())
+	// Sandboxes may have saved to the old storage during the first pass. An unchanged bucket
+	// is checked too, because an earlier switch to it may have been interrupted here. The
+	// config is saved, so a client that disconnects must not abort this.
+	if sameBucket {
+		oldCli = cli // the previous credentials may be invalid by now
+	}
+	if err := s.migrateStateToS3(context.WithoutCancel(r.Context()), oldCli, cli, copied); err != nil {
+		result := "S3 config changed"
+		if prevErr == nil && !sameBucket && s.restoreS3Config(prev) {
+			result = "S3 config not changed"
+		}
+		http.Error(w, fmt.Sprintf("%s: migrate state failed: %v", result, err), http.StatusBadGateway)
+		return
+	}
+	ctx, cancel = storeCtx(r.Context())
+	saved, err := s.store.GetS3Config(ctx)
+	cancel()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, saved.Meta())
 }
 
+// restoreS3Config undoes a failed switch, so that a retry can still copy from the old bucket.
+func (s *Server) restoreS3Config(prev model.S3Config) bool {
+	ctx, cancel := storeCtx(context.Background())
+	defer cancel()
+	if err := s.store.PutS3Config(ctx, prev); err != nil {
+		fmt.Fprintf(os.Stderr, "%s restore previous S3 config failed: %v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleGetS3(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.store.GetS3Config(r.Context())
+	ctx, cancel := storeCtx(r.Context())
+	defer cancel()
+	cfg, err := s.store.GetS3Config(ctx)
 	if err != nil {
-		writeStoreError(w, err)
+		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
 	writeJSON(w, http.StatusOK, cfg.Meta())
@@ -1273,9 +1486,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	events, err := s.store.ListEvents(r.Context(), limit)
+	ctx, cancel := storeCtx(r.Context())
+	events, rev, err := s.store.ListEventsWithRev(ctx, limit)
+	cancel()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	if r.URL.Query().Get("follow") != "1" {
@@ -1292,7 +1507,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if fl != nil {
 		fl.Flush()
 	}
-	wch := s.store.WatchPrefix(r.Context(), "/events/")
+	wch := s.store.WatchPrefixFromRev(r.Context(), "/events/", rev+1)
 	for {
 		select {
 		case <-r.Context().Done():
@@ -1318,33 +1533,73 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
-	nodes, err := s.store.ListNodes(r.Context())
+	ctx, cancel := storeCtx(r.Context())
+	defer cancel()
+	nodes, err := s.store.ListNodes(ctx)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
-	claims, err := s.store.ListClaims(r.Context())
+	claims, err := s.store.ListClaims(ctx)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
-	sandboxes, err := s.store.ListSandboxes(r.Context())
+	sandboxes, err := s.store.ListSandboxes(ctx)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, overlayNodeUsage(nodes, claims, sandboxes))
 }
 
-func writeStoreError(w http.ResponseWriter, err error) {
+// storeCtx bounds one store access of an API handler. Without a quorum, etcd calls would
+// otherwise hang until the client gives up.
+func storeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, storeTimeout)
+}
+
+func (s *Server) getSandbox(ctx context.Context, name string) (model.Sandbox, error) {
+	ctx, cancel := storeCtx(ctx)
+	defer cancel()
+	return s.store.GetSandbox(ctx, name)
+}
+
+func (s *Server) getClaim(ctx context.Context, name string) (model.Claim, error) {
+	ctx, cancel := storeCtx(ctx)
+	defer cancel()
+	return s.store.GetClaim(ctx, name)
+}
+
+// isStoreUnavailable reports whether err means that etcd could not answer in time, e.g.
+// without a quorum. Use it only for store errors: S3 calls can also time out.
+func isStoreUnavailable(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	code := status.Code(err)
+	var etcdErr rpctypes.EtcdError // has no gRPC status
+	if errors.As(err, &etcdErr) {
+		code = etcdErr.Code()
+	}
+	return code == codes.Unavailable || code == codes.DeadlineExceeded
+}
+
+// writeStoreError answers with fallback unless the error has a status of its own.
+func writeStoreError(w http.ResponseWriter, err error, fallback int) {
 	switch {
+	case isStoreUnavailable(err):
+		writeRetry503(w, fmt.Sprintf("cluster state unavailable: %v", err))
 	case errors.Is(err, model.ErrNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, model.ErrSecretNotFound), errors.Is(err, model.ErrSecretHostMismatch):
-		http.Error(w, err.Error(), http.StatusBadRequest)
 	default:
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, err.Error(), fallback)
 	}
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

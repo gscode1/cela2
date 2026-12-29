@@ -17,6 +17,8 @@ import (
 	"github.com/gscode1/cela2/internal/store"
 )
 
+const imagePullTimeout = 10 * time.Minute
+
 func (s *Server) wakeReconcile() {
 	select {
 	case s.reconcileCh <- struct{}{}:
@@ -44,13 +46,15 @@ func (s *Server) publishNode(ctx context.Context) {
 	}
 	wctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_ = s.store.PutNode(wctx, model.NodeRecord{
+	err := s.store.PutNode(wctx, model.NodeRecord{
 		Name:         s.cfg.Name,
 		APIURL:       s.cfg.AdvertiseURL,
 		Role:         s.cfg.role(),
 		UpdatedAt:    time.Now().UTC(),
 		MemBudgetMiB: s.memBudgetMiB,
 	})
+	// A control node may write no events while those of others fill the database.
+	s.recoverSpaceIfFull(err)
 }
 
 func (s *Server) watchCluster(ctx context.Context) {
@@ -220,7 +224,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			st, ok := stByName[o.name]
 			switch {
 			case !ok:
-				s.crashAndRelease(ctx, o, "box_missing")
+				s.crashAndRelease(ctx, o, nil, "box_missing")
 				s.purged = false
 				s.wakeReconcile()
 			case !st.Exited:
@@ -238,13 +242,13 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 				if s.tryMarkFinishing(o.name, o.claim.Revision) {
 					go func() {
 						defer s.clearFinishing(o.name, o.claim.Revision)
-						s.finishExited(ctx, o, sb.StateLimitBytes, st)
+						s.finishExited(ctx, o, sb.StateLimitBytes, sb.LatestStateKey, st)
 					}()
 				}
 			case st.ExitCode != nil:
-				s.crashAndRelease(ctx, o, fmt.Sprintf("exit_code=%d", *st.ExitCode))
+				s.crashAndRelease(ctx, o, st.ExitCode, fmt.Sprintf("exit_code=%d", *st.ExitCode))
 			default:
-				s.crashAndRelease(ctx, o, "exit_code=unknown")
+				s.crashAndRelease(ctx, o, nil, "exit_code=unknown")
 			}
 		}
 	}
@@ -292,9 +296,9 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 }
 
 // crashAndRelease records a crash with backoff and frees the sandbox for a restart on any node.
-func (s *Server) crashAndRelease(ctx context.Context, o *ownedSandbox, detail string) {
+func (s *Server) crashAndRelease(ctx context.Context, o *ownedSandbox, exitCode *int, detail string) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_, _ = s.store.RecordCrashIfClaimed(cctx, o.name, o.claim.Revision, o.generation, time.Now().UTC())
+	_, _ = s.store.RecordCrashIfClaimed(cctx, o.name, o.claim.Revision, o.generation, exitCode, time.Now().UTC())
 	cancel()
 	s.enqueueEvent(model.Event{
 		Type:    model.EventSandboxExited,
@@ -306,8 +310,9 @@ func (s *Server) crashAndRelease(ctx context.Context, o *ownedSandbox, detail st
 }
 
 // finishExited saves the final state of a sandbox that exited with 0 and marks it finished.
+// latestStateKey is empty if the sandbox never saved.
 // On a transient error it returns with the sandbox still owned, so the next reconcile retries.
-func (s *Server) finishExited(ctx context.Context, o *ownedSandbox, stateLimitBytes int64, st runtime.BoxStatus) {
+func (s *Server) finishExited(ctx context.Context, o *ownedSandbox, stateLimitBytes int64, latestStateKey string, st runtime.BoxStatus) {
 	retryLater := func(step string, err error) {
 		fmt.Fprintf(os.Stderr, "%s %s failed sandbox=%s err=%v (will retry)\n",
 			time.Now().UTC().Format(time.RFC3339Nano), step, o.name, err)
@@ -325,7 +330,8 @@ func (s *Server) finishExited(ctx context.Context, o *ownedSandbox, stateLimitBy
 		retryLater("exit-0 state backend lookup", err)
 		return
 	}
-	if save {
+	// An emptied /state must replace the last save, or the next run gets the deleted files back.
+	if save && latestStateKey == "" {
 		save, err = state.HasUserFiles(s.stateDir(o.name))
 		if err != nil {
 			retryLater("exit-0 state check", err)
@@ -472,18 +478,22 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 	_ = s.reloadPolicy(pCtx)
 	cancel()
 
-	ociDir, err := runtime.EnsureOCIBundle(ctx, sb.Image, filepath.Join(s.cfg.DataDir, "images"))
+	// Usually cached, but the image may have changed since reconcileOnce saw it ready.
+	pullCtx, cancel := context.WithTimeout(runCtx, imagePullTimeout)
+	ociDir, err := runtime.EnsureOCIBundle(pullCtx, sb.Image, filepath.Join(s.cfg.DataDir, "images"))
+	cancel()
+	if s.isFencingOrGone(name, claim.Revision) {
+		runCancel()
+		return
+	}
 	if err != nil {
+		s.recordImagePull(sb.Image, err)
 		runCancel()
 		s.deleteOwnedIfRev(name, claim.Revision)
 		s.setBackoff(name, 2*time.Second)
 		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = s.store.ReleaseClaim(rctx, name, claim)
 		rcancel()
-		return
-	}
-	if s.isFencingOrGone(name, claim.Revision) {
-		runCancel()
 		return
 	}
 
@@ -653,24 +663,40 @@ func (s *Server) ensureImageAsync(ctx context.Context, image string) {
 	s.mu.Unlock()
 
 	go func() {
-		pCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		pCtx, cancel := context.WithTimeout(ctx, imagePullTimeout)
 		_, err := runtime.EnsureOCIBundle(pCtx, image, filepath.Join(s.cfg.DataDir, "images"))
 		cancel()
-		s.mu.Lock()
-		if err == nil {
-			s.imageState[image] = "ready"
-			delete(s.imageRetry, image)
-		} else {
-			s.imageState[image] = ""
-			s.imageRetry[image] = time.Now().Add(5 * time.Second)
-			fmt.Fprintf(os.Stderr, "%s image pull %s failed: %v\n",
-				time.Now().UTC().Format(time.RFC3339Nano), image, err)
-		}
-		s.mu.Unlock()
+		s.recordImagePull(image, err)
 		if err == nil {
 			s.wakeReconcile()
 		}
 	}()
+}
+
+func (s *Server) recordImagePull(image string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.imageState[image] = "ready"
+		delete(s.imageRetry, image)
+		delete(s.imageErr, image)
+		return
+	}
+	s.imageState[image] = ""
+	s.imageRetry[image] = time.Now().Add(5 * time.Second)
+	s.imageErr[image] = err.Error()
+	fmt.Fprintf(os.Stderr, "%s image pull %s failed: %v\n",
+		time.Now().UTC().Format(time.RFC3339Nano), image, err)
+}
+
+// imagePullError explains why this node cannot start sandboxes with image, or returns "".
+func (s *Server) imagePullError(image string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if msg := s.imageErr[image]; msg != "" && s.imageState[image] != "ready" {
+		return fmt.Sprintf("image pull failed on %s: %s", s.cfg.Name, msg)
+	}
+	return ""
 }
 
 func (s *Server) isImageReady(image string) bool {

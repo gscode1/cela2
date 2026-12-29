@@ -20,7 +20,10 @@ import (
 	"github.com/gscode1/cela2/internal/runtime"
 )
 
-const halfCloseTimeout = 30 * time.Second
+const (
+	halfCloseTimeout = 30 * time.Second
+	maxBridgeConns   = 4096 // shared by all sandboxes of the node
+)
 
 type Config struct {
 	ControlSocket string // e.g. /run/cela/sandboxd.sock
@@ -162,21 +165,34 @@ func verifyLoopbackOnly() error {
 	if len(ifaces) == 0 {
 		return errors.New("no network interfaces present")
 	}
-	var nonLoop []string
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagLoopback == 0 {
-			nonLoop = append(nonLoop, iface.Name)
-		}
-	}
-	if len(nonLoop) > 0 {
-		return fmt.Errorf("non-loopback interfaces visible: %s", strings.Join(nonLoop, ", "))
+	if up := nonLoopbackUp(ifaces); len(up) > 0 {
+		return fmt.Errorf("non-loopback interfaces up: %s", strings.Join(up, ", "))
 	}
 	return nil
 }
 
-// serveBridge relays each connection to the proxy socket until ln is closed. Every
-// sandbox's egress depends on it, so it must survive errors such as EMFILE.
+// nonLoopbackUp returns the names of the non-loopback interfaces that are up. Loaded
+// tunnel modules add a down tunl0, gre0 or sit0 to every new network namespace.
+func nonLoopbackUp(ifaces []net.Interface) []string {
+	var names []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback == 0 && iface.Flags&net.FlagUp != 0 {
+			names = append(names, iface.Name)
+		}
+	}
+	return names
+}
+
 func serveBridge(ln net.Listener, proxySocket string) {
+	serveBridgeLimit(ln, proxySocket, maxBridgeConns)
+}
+
+// serveBridgeLimit relays up to limit connections at a time to the proxy socket until ln
+// is closed. Every sandbox's egress depends on it, so it must survive errors such as
+// EMFILE. Connections over the limit are closed at once.
+func serveBridgeLimit(ln net.Listener, proxySocket string, limit int) {
+	slots := make(chan struct{}, limit)
+	var lastFullWarn time.Time
 	failing := false
 	for {
 		client, err := ln.Accept()
@@ -192,7 +208,18 @@ func serveBridge(ln net.Listener, proxySocket string) {
 			continue
 		}
 		failing = false
+		select {
+		case slots <- struct{}{}:
+		default:
+			_ = client.Close()
+			if time.Since(lastFullWarn) >= 5*time.Second {
+				lastFullWarn = time.Now()
+				fmt.Fprintf(os.Stderr, "sandboxd: warn: bridge at its limit of %d connections, closing new ones\n", limit)
+			}
+			continue
+		}
 		go func() {
+			defer func() { <-slots }()
 			defer client.Close()
 			up, err := net.DialTimeout("unix", proxySocket, 5*time.Second)
 			if err != nil {

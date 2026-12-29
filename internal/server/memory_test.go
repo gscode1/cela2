@@ -211,7 +211,7 @@ func TestMemoryReleasedWhenSandboxEnds(t *testing.T) {
 			t.Fatalf("start did not fail: %+v", sb)
 		}
 		wantReserved(t, s, 0)
-		if err := s.store.DeleteSandbox(ctx, "broken"); err != nil {
+		if _, _, err := s.store.DeleteSandbox(ctx, "broken"); err != nil {
 			t.Fatal(err)
 		}
 	})

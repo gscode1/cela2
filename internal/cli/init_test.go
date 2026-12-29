@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -326,6 +328,65 @@ func TestBinarySourceValidate(t *testing.T) {
 	}
 }
 
+func TestVersionFlagWinsOverBaseURLEnv(t *testing.T) {
+	const envURL, flagURL = "https://env.example/r", "https://flag.example/r"
+	for _, tt := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"env only", nil, envURL},
+		{"version flag", []string{"--version", "v9"}, releasesURL + "v9"},
+		{"base URL flag", []string{"--base-url", flagURL}, flagURL},
+		{"both flags", []string{"--version", "v9", "--base-url", flagURL}, flagURL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("CELA_BASE_URL", envURL)
+			t.Setenv("CELA_VERSION", "v1")
+			fs := flag.NewFlagSet("init", flag.ContinueOnError)
+			var bin binarySource
+			bin.addFlags(fs)
+			if err := fs.Parse(tt.args); err != nil {
+				t.Fatal(err)
+			}
+			bin.applyPrecedence(fs)
+			if got := bin.releaseURL(); got != tt.want {
+				t.Errorf("release URL = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestInitRefusesMixedArchitectures(t *testing.T) {
+	logPath := fakeSSH(t)
+	// Answers only the host check; the log shows whether anything came after it.
+	const script = `#!/bin/sh
+echo call >> "$CELA_TEST_LOG"
+case "$*" in
+*root@10.0.0.1*) echo m1 aarch64 0 ;;
+*root@10.0.0.2*) echo m2 x86_64 0 ;;
+*) echo m3 aarch64 0 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(filepath.Dir(logPath), "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := cmdInit(filepath.Join(t.TempDir(), "config.yaml"), []string{"--version", "v1", "root@10.0.0.1", "root@10.0.0.2", "root@10.0.0.3"})
+	wantErr(t, err, "root@10.0.0.2 has CPU architecture x86_64 but root@10.0.0.1 has aarch64: all nodes must match")
+	if log, err := os.ReadFile(logPath); err != nil || string(log) != "call\ncall\n" {
+		t.Errorf("log = %q, %v; want only two host checks", log, err)
+	}
+}
+
+func TestSSHDetectsDeadConnections(t *testing.T) {
+	args := strings.Join(sshBaseArgs, " ")
+	for _, want := range []string{"-o ServerAliveInterval=5", "-o ServerAliveCountMax=3"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("ssh args %q lack %q", args, want)
+		}
+	}
+}
+
 func TestInitRefusesUnresolvableHost(t *testing.T) {
 	logPath := fakeSSH(t)
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -407,21 +468,50 @@ func TestBackupConfigIfDifferentCA(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !tt.backup {
-				if _, err := os.Stat(path + ".bak"); got != "" || out != "" || !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("got %q, output %q, stat %v; want no backup", got, out, err)
+				if backups, _ := filepath.Glob(path + ".bak*"); got != "" || out != "" || len(backups) != 0 {
+					t.Errorf("got %q, output %q, files %q; want no backup", got, out, backups)
 				}
 				return
 			}
-			if got != path+".bak" || out != "backed up previous config to "+got+"\n" {
+			if !regexp.MustCompile(`^\.bak\.\d{8}T\d{6}Z$`).MatchString(strings.TrimPrefix(got, path)) || out != "backed up previous config to "+got+"\n" {
 				t.Errorf("got %q, output %q", got, out)
 			}
-			if data, err := os.ReadFile(path + ".bak"); err != nil || string(data) != tt.content {
+			if data, err := os.ReadFile(got); err != nil || string(data) != tt.content {
 				t.Errorf("backup = %q, %v; want %q", data, err, tt.content)
 			}
-			if st, err := os.Stat(path + ".bak"); err != nil || st.Mode().Perm() != 0o600 {
+			if st, err := os.Stat(got); err != nil || st.Mode().Perm() != 0o600 {
 				t.Errorf("backup stat = %v, %v; want mode 600", st, err)
 			}
 		})
+	}
+}
+
+func TestBackupConfigKeepsEarlierBackups(t *testing.T) {
+	keys, err := generateClusterKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	backups := make(map[string]string) // content by path
+	// Fast enough that several backups share a timestamp.
+	for i := range 4 {
+		content := fmt.Sprintf("admin_key: key-%d\n", i)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		backup, err := backupConfigIfDifferentCA(path, keys.caCert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backups[backup] = content
+	}
+	if len(backups) != 4 {
+		t.Errorf("backups = %q, want 4 different files", backups)
+	}
+	for backup, want := range backups {
+		if got, err := os.ReadFile(backup); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", backup, got, err, want)
+		}
 	}
 }
 
@@ -630,7 +720,6 @@ func TestCheckExistingEtcd(t *testing.T) {
 		{"fresh 3 nodes", 3, "", false, ""},
 		{"upgrade 3 nodes", 3, "n1 n2 n3", true, ""},
 		{"1 to 3", 3, "n1", false, "n1 already runs etcd but n2, n3 does not"},
-		{"2 of 3", 3, "n1 n3", false, "n1, n3 already runs etcd but n2 does not"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			nodes := []initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}[:tt.nodes]
@@ -652,6 +741,14 @@ func TestCheckExistingEtcd(t *testing.T) {
 				}
 			}
 		})
+	}
+	// One lost control node: --reset would wipe a cluster that still works.
+	_, err := checkExistingEtcd([]initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}, func(n initNode, _ string) (bool, error) {
+		return n.target != "n2", nil
+	})
+	wantErr(t, err, "2 control nodes still hold cluster data (n1, n3) but n2 does not: replacing a lost control node in place is unsupported")
+	if err != nil && strings.Contains(err.Error(), "--reset") {
+		t.Errorf("err = %v, must not suggest --reset", err)
 	}
 	if _, err := checkExistingEtcd([]initNode{{target: "n1"}}, func(initNode, string) (bool, error) {
 		return false, errors.New("ssh failed")
@@ -685,6 +782,9 @@ func TestCheckExistingUnits(t *testing.T) {
 		{name: "worker", units: []string{worker}, noEtcd: true, err: []string{"n1 is already configured as a worker node", "cela join", "--reset"}},
 		{name: "worker as third node", units: []string{"", "", worker}, target: m1 + "," + m2 + "," + m3, noEtcd: true, err: []string{"n3 is already configured as a worker node"}},
 		{name: "1 node", units: []string{single}},
+		{name: "1 node with another address", units: []string{strings.ReplaceAll(single, "10.0.0.1", "10.0.0.7")},
+			err: []string{"n1 was set up as https://10.0.0.7:8443, not https://10.0.0.1:8443", "--reset"}},
+		{name: "1 node with another address without etcd", units: []string{strings.ReplaceAll(single, "10.0.0.1", "10.0.0.7")}, noEtcd: true},
 		{name: "3 nodes", units: []string{three, three, three}, target: m1 + "," + m2 + "," + m3},
 		{name: "3 nodes in another order", units: []string{three, three, three}, target: m3 + "," + m1 + "," + m2},
 		{name: "one unit missing", units: []string{three, "", three}, target: m1 + "," + m2 + "," + m3},
@@ -696,7 +796,7 @@ func TestCheckExistingUnits(t *testing.T) {
 		{name: "interrupted init with other hosts", units: []string{three}, noEtcd: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			nodes := []initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}[:len(tt.units)]
+			nodes := []initNode{{target: "n1", host: "10.0.0.1"}, {target: "n2", host: "10.0.0.2"}, {target: "n3", host: "10.0.0.3"}}[:len(tt.units)]
 			units := make(map[string]string)
 			for i, unit := range tt.units {
 				units[nodes[i].target] = unit

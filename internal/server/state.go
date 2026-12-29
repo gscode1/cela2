@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -16,12 +17,23 @@ import (
 	"time"
 
 	"github.com/gscode1/cela2/internal/model"
+	"github.com/gscode1/cela2/internal/pki"
 	"github.com/gscode1/cela2/internal/state"
 	"github.com/gscode1/cela2/internal/store"
 )
 
 // maxStateSnapshots is how many state archives are kept per sandbox.
 const maxStateSnapshots = 5
+
+// clusterID is the same on every node, because all of them share the CA.
+func clusterID(bundle *pki.Bundle) string {
+	sum := sha256.Sum256(bundle.CACert.Raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+func (s *Server) statePrefix(name string) string {
+	return "state/" + s.clusterID + "/" + name + "/"
+}
 
 func (s *Server) stateDir(name string) string {
 	return filepath.Join(s.cfg.DataDir, "state", name)
@@ -74,32 +86,81 @@ func (s *Server) readLocalState(key string) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
-// migrateLocalStateToS3 uploads the latest local archive of every sandbox, because other
-// nodes can restore only from S3.
-func (s *Server) migrateLocalStateToS3(ctx context.Context, cli *state.S3Client) error {
-	sandboxes, err := s.store.ListSandboxes(ctx)
+// migrateStateToS3 copies the latest archive of every sandbox to the bucket behind to,
+// because nodes restore only from the configured one. It fails if an archive is in neither.
+// from is the previous bucket, or nil if there was none, or to if the bucket stays the same.
+// Keys in copied are skipped, and new ones are added to it.
+func (s *Server) migrateStateToS3(ctx context.Context, from, to *state.S3Client, copied map[string]bool) error {
+	lctx, cancel := storeCtx(ctx)
+	sandboxes, err := s.store.ListSandboxes(lctx)
+	cancel()
 	if err != nil {
 		return err
 	}
 	for _, sb := range sandboxes {
-		if sb.LatestStateKey == "" {
+		key := sb.LatestStateKey
+		if key == "" || copied[key] {
 			continue
 		}
-		archive, err := s.readLocalState(sb.LatestStateKey)
-		if errors.Is(err, os.ErrNotExist) {
-			continue // saved to S3 already
+		err := s.copyStateArchive(ctx, key, from, to)
+		if errors.Is(err, state.ErrObjectNotFound) {
+			// A busy sandbox may have saved since the list above, which prunes old archives.
+			cur, gerr := s.getSandbox(ctx, sb.Name)
+			if errors.Is(gerr, model.ErrNotFound) {
+				continue // deleted, together with its archives
+			}
+			if gerr == nil && cur.LatestStateKey != key {
+				if key = cur.LatestStateKey; key == "" {
+					continue // deleted and applied again
+				}
+				err = s.copyStateArchive(ctx, key, from, to)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("sandbox %s: %w", sb.Name, err)
 		}
-		putCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err = cli.PutObject(putCtx, sb.LatestStateKey, archive)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("sandbox %s: %w", sb.Name, err)
-		}
+		copied[key] = true
 	}
 	return nil
+}
+
+func (s *Server) copyStateArchive(ctx context.Context, key string, from, to *state.S3Client) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if from == to {
+		if exists, err := to.HeadObject(ctx, key); err != nil || exists {
+			return err
+		}
+	}
+	archive, err := s.readPreviousState(ctx, key, from)
+	if err == nil {
+		return to.PutObject(ctx, key, archive)
+	}
+	// An earlier attempt or the user may have copied it already.
+	exists, headErr := to.HeadObject(ctx, key)
+	if headErr != nil {
+		return fmt.Errorf("archive %s: old storage: %w; new bucket: %w", key, err, headErr)
+	}
+	if !exists {
+		return fmt.Errorf("archive %s is not in the new bucket, and reading the old copy failed: %w", key, err)
+	}
+	return nil
+}
+
+func (s *Server) readPreviousState(ctx context.Context, key string, from *state.S3Client) ([]byte, error) {
+	err := state.ErrObjectNotFound
+	if from != nil {
+		var archive []byte
+		if archive, err = from.GetObject(ctx, key, 0); err == nil {
+			return archive, nil
+		}
+	}
+	if s.cfg.AllowLocalState && errors.Is(err, state.ErrObjectNotFound) {
+		if local, lerr := s.readLocalState(key); !errors.Is(lerr, os.ErrNotExist) {
+			return local, lerr
+		}
+	}
+	return nil, err
 }
 
 func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte) error {
@@ -137,7 +198,7 @@ func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte
 }
 
 func (s *Server) listStateArchives(ctx context.Context, name string) ([]string, error) {
-	prefix := "state/" + name + "/"
+	prefix := s.statePrefix(name)
 	s3Cfg, err := s.store.GetS3Config(ctx)
 	if err == nil {
 		cli, cerr := state.NewS3Client(s3Cfg)
@@ -149,6 +210,10 @@ func (s *Server) listStateArchives(ctx context.Context, name string) ([]string, 
 	if !errors.Is(err, model.ErrNotFound) {
 		return nil, err
 	}
+	return s.listLocalState(prefix)
+}
+
+func (s *Server) listLocalState(prefix string) ([]string, error) {
 	dir, err := s.localStatePath(prefix)
 	if err != nil {
 		return nil, err
@@ -182,7 +247,11 @@ func (s *Server) removeStateArchives(ctx context.Context, keys []string) error {
 	if !errors.Is(err, model.ErrNotFound) {
 		return err
 	}
-	err = nil
+	return s.removeLocalState(keys)
+}
+
+func (s *Server) removeLocalState(keys []string) error {
+	var err error
 	for _, key := range keys {
 		p, perr := s.localStatePath(key)
 		if perr == nil {
@@ -215,19 +284,42 @@ func (s *Server) pruneSandboxStateArchives(name, keepKey string, keepN int) {
 			err = s.removeStateArchives(ctx, stale)
 		}
 	}
-	logStateCleanup("state/"+name+"/", err)
+	logStateCleanup(s.statePrefix(name), err)
 }
 
-func (s *Server) deleteSandboxStateArchives(name string) {
+// deleteSandboxStateArchives deletes the archives saved up to maxRev, the revision of the
+// delete. Later ones belong to a new sandbox with the same name.
+func (s *Server) deleteSandboxStateArchives(name string, maxRev int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	keys, err := s.listStateArchives(ctx, name)
-	if err == nil && len(keys) > 0 {
-		err = s.removeStateArchives(ctx, keys)
+	if err == nil {
+		if keys = stateKeysUpTo(keys, maxRev); len(keys) > 0 {
+			err = s.removeStateArchives(ctx, keys)
+		}
 	}
-	// Archives saved locally before S3 was configured are not listed above.
-	err = errors.Join(err, os.RemoveAll(filepath.Join(s.cfg.DataDir, "local-state", "state", name)))
-	logStateCleanup("state/"+name+"/", err)
+	// Local archives are not listed above if they were saved before S3 was configured, or by
+	// a version that had no cluster ID in the key. A bucket may hold such keys of another
+	// cluster, so there they stay.
+	for _, prefix := range []string{s.statePrefix(name), "state/" + name + "/"} {
+		local, lerr := s.listLocalState(prefix)
+		err = errors.Join(err, lerr, s.removeLocalState(stateKeysUpTo(local, maxRev)))
+		if dir, derr := s.localStatePath(prefix); derr == nil {
+			_ = os.Remove(dir) // fails unless empty
+		}
+	}
+	logStateCleanup(s.statePrefix(name), err)
+}
+
+// stateKeysUpTo returns the keys saved under a claim revision of at most maxRev.
+func stateKeysUpTo(keys []string, maxRev int64) []string {
+	var out []string
+	for _, key := range keys {
+		if rev, _, ok := parseStateKeyOrder(key); ok && rev <= maxRev {
+			out = append(out, key)
+		}
+	}
+	return out
 }
 
 func logStateCleanup(target string, err error) {
@@ -314,7 +406,7 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 	if !s.isOwnedValid(name) {
 		return "", store.ErrClaimLost
 	}
-	archive, err := state.PackDir(s.stateDir(name), limitBytes)
+	archive, err := state.PackDir(ctx, s.stateDir(name), limitBytes)
 	if err != nil {
 		s.enqueueEvent(model.Event{
 			Type:    model.EventStateSaveFailed,
@@ -324,7 +416,7 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 		return "", err
 	}
 
-	key := fmt.Sprintf("state/%s/rev-%d-%d-%s.tar.gz", name, claim.Revision, time.Now().UTC().UnixNano(), randomStateHex4())
+	key := fmt.Sprintf("%srev-%d-%d-%s.tar.gz", s.statePrefix(name), claim.Revision, time.Now().UTC().UnixNano(), randomStateHex4())
 	if err := s.putStateArchive(ctx, key, archive); err != nil {
 		// The upload may still have landed, and no record references it yet.
 		s.deleteStateArchive(key)
@@ -366,7 +458,8 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 
 	detail := fmt.Sprintf("key=%s bytes=%d rev=%d", key, len(archive), claim.Revision)
 	if commitVal != "" {
-		detail += " commit=" + commitVal
+		// Quoted, because the guest could otherwise forge host log lines.
+		detail += fmt.Sprintf(" commit=%q", commitVal)
 	}
 	fmt.Fprintf(os.Stderr, "%s saved sandbox=%s node=%s %s\n",
 		time.Now().UTC().Format(time.RFC3339Nano), name, s.cfg.Name, detail)
@@ -450,13 +543,13 @@ func (s *Server) runStateWatcher(saveCtx context.Context, name string, claim mod
 		}
 		if errors.Is(err, state.ErrStateLimitExceeded) || errors.Is(err, state.ErrInvalidState) {
 			lastLimitErrVal = val
-			fmt.Fprintf(os.Stderr, "%s state save rejected sandbox=%s commit=%s err=%v\n",
+			fmt.Fprintf(os.Stderr, "%s state save rejected sandbox=%s commit=%q err=%v\n",
 				time.Now().UTC().Format(time.RFC3339Nano), name, val, err)
 			continue
 		}
 		if val != lastTransientVal {
 			lastTransientVal = val
-			fmt.Fprintf(os.Stderr, "%s state save error sandbox=%s commit=%s err=%v\n",
+			fmt.Fprintf(os.Stderr, "%s state save error sandbox=%s commit=%q err=%v\n",
 				time.Now().UTC().Format(time.RFC3339Nano), name, val, err)
 		}
 		select {

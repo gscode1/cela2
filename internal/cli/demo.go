@@ -132,6 +132,9 @@ func cmdDemo(c *apiClient, args []string) error {
 	if existing != nil {
 		return fmt.Errorf("sandbox %q already exists: run `cela delete %s` or choose another --name", *name, *name)
 	}
+	if err := checkDemoSecret(ctx, c); err != nil {
+		return err
+	}
 	// Events outlive sandboxes; remember old ones so a previous run cannot satisfy the checks.
 	var oldEvents []model.Event
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/events?limit=200", nil, &oldEvents); err != nil {
@@ -152,13 +155,7 @@ func cmdDemo(c *apiClient, args []string) error {
 		return fmt.Errorf("save demo secret: %w", err)
 	}
 	if !*keep {
-		defer func() {
-			dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			if err := c.doJSON(dctx, http.MethodDelete, sbPath, nil, nil); err != nil {
-				fmt.Fprintf(os.Stderr, "cleanup failed: %v (run `cela delete %s`)\n", err, *name)
-			}
-		}()
+		defer cleanupDemo(c, *name)
 	}
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/sandboxes", model.SandboxManifest{
 		Sandbox: *name,
@@ -292,12 +289,43 @@ func cmdDemo(c *apiClient, args []string) error {
 	fmt.Printf("[5/5] State saves + exit-0 verified (%d saves, exit_code=0)\n", saves)
 
 	if *keep {
-		fmt.Printf("Kept %s; remove it with: cela delete %s\n", *name, *name)
+		fmt.Printf("Kept %s; remove it with: cela delete %s && cela secret delete %s\n", *name, *name, demoSecretName)
 	}
 	if len(c.endpoints) >= 3 {
 		fmt.Println("Tip: to test failover, run `cela demo --keep --items 60` and after [4/5] run `ssh <owner-node> systemctl kill -s SIGKILL cela.service cela-sandbox.service`")
 	}
 	return nil
+}
+
+// checkDemoSecret refuses to run if the secret exists, because the demo would overwrite it
+// and delete it at the end.
+func checkDemoSecret(ctx context.Context, c *apiClient) error {
+	var list []model.SecretMeta
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/secrets", nil, &list); err != nil {
+		return fmt.Errorf("list secrets: %w", err)
+	}
+	for _, sec := range list {
+		if sec.Name == demoSecretName {
+			return fmt.Errorf("secret %q already exists, and the demo would overwrite and delete it: if you do not need it, run `cela secret delete %s`",
+				sec.Name, sec.Name)
+		}
+	}
+	return nil
+}
+
+// cleanupDemo has its own context, because the demo's may already be cancelled. The sandbox goes
+// first, because the server refuses to delete a secret that a grant still uses.
+func cleanupDemo(c *apiClient, name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, step := range []struct{ path, command string }{
+		{"/v1/sandboxes/" + url.PathEscape(name), "cela delete " + name},
+		{"/v1/secrets/" + demoSecretName, "cela secret delete " + demoSecretName},
+	} {
+		if err := c.doJSON(ctx, http.MethodDelete, step.path, nil, nil); err != nil && !isNotFound(err) {
+			fmt.Fprintf(os.Stderr, "cleanup failed: %v (run `%s`)\n", err, step.command)
+		}
+	}
 }
 
 // checkDemoS3 fails early where the demo could not save its state: only a cluster of one node that

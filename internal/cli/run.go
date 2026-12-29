@@ -19,8 +19,11 @@ import (
 
 const runUsage = "usage: cela run <name> --image <ref> [--cpu 1] [--memory 512Mi] [--state 10Mi] [--port 8080] [--env K=V]... [--grant host[:port][=secret][,private]]... [-f] [-- cmd [args...]]"
 
-// followStartTimeout is a variable so tests need not wait 30 seconds.
-var followStartTimeout = 30 * time.Second
+// Variables, so that tests need not wait this long.
+var (
+	followStartTimeout = 30 * time.Second
+	followResultWait   = 2 * time.Second
+)
 
 func cmdRun(c *apiClient, args []string) error {
 	m, follow, err := parseRunArgs(args)
@@ -69,8 +72,10 @@ func followNewSandbox(c *apiClient, sb model.Sandbox, staleBoxID string, w io.Wr
 			resp, err := c.doStream(ctx, "/v1/sandboxes/"+url.PathEscape(sb.Name)+"/logs?follow=1")
 			if err == nil {
 				defer resp.Body.Close()
-				_, err = io.Copy(w, resp.Body)
-				return err
+				if _, err := io.Copy(w, resp.Body); err != nil {
+					return err
+				}
+				return checkFollowedResult(ctx, c, sb)
 			}
 			var apiErr *apiError
 			if !errors.As(err, &apiErr) || apiErr.status != http.StatusNotFound {
@@ -96,6 +101,40 @@ func followNewSandbox(c *apiClient, sb model.Sandbox, staleBoxID string, w io.Wr
 			return fmt.Errorf("sandbox %s was deleted", sb.Name)
 		}
 		sb = *cur
+	}
+}
+
+// checkFollowedResult returns an error if the sandbox failed, which its logs alone do not show.
+// sb is its state from before the logs were followed. The owner node records a crash only a
+// moment after the logs end, so a box that still seems to run is checked again for a while.
+func checkFollowedResult(ctx context.Context, c *apiClient, sb model.Sandbox) error {
+	deadline := time.Now().Add(followResultWait)
+	for {
+		cur, err := findSandbox(ctx, c, sb.Name)
+		if err != nil {
+			return fmt.Errorf("check how sandbox %s ended: %w", sb.Name, err)
+		}
+		if cur == nil {
+			return nil
+		}
+		reason := ""
+		if cur.Error != "" {
+			reason = ": " + cur.Error
+		}
+		if cur.ExitCode != nil && *cur.ExitCode != 0 {
+			return fmt.Errorf("sandbox %s exited with code %d%s", sb.Name, *cur.ExitCode, reason)
+		}
+		if cur.Status == model.StatusError {
+			return fmt.Errorf("sandbox %s failed%s", sb.Name, reason)
+		}
+		// By now it may have been restarted, which clears the exit code.
+		if cur.CrashCount > sb.CrashCount {
+			return fmt.Errorf("sandbox %s crashed%s", sb.Name, reason)
+		}
+		if cur.Status != model.StatusRunning || cur.BoxID != sb.BoxID || time.Now().After(deadline) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 

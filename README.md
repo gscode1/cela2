@@ -24,7 +24,11 @@ To run your own agent without writing YAML:
 cela run my-agent --image python:3.13-alpine --grant api.anthropic.com=anthropic-key -- python3 -u /app/agent.py
 ```
 
+With `-f`, `cela run` follows the logs and returns an error if the sandbox failed when they end.
+
 Applying a sandbox again (`cela run` or `cela apply`) restarts it only if its spec changed, but a finished sandbox always runs again. Unknown YAML fields are rejected.
+
+`cpu:` accepts `0.125` to `16` in steps of `0.001`. Leaving it out or setting it to `0` means `1`; any other value outside the range is rejected.
 
 ### No VM? Try locally
 
@@ -37,7 +41,7 @@ cela demo
 ```
 
 - With a `cela` built from source, set `CELA_LINUX_BIN` (a node binary you built), `CELA_VERSION` (a release to download), or `CELA_BASE_URL` (another download location).
-- Like any `cela init`, it replaces `~/.config/cela/config.yaml` and backs up a different cluster's config to `config.yaml.bak`. Set `CELA_CONFIG` to write to another file.
+- Like any `cela init`, it replaces `~/.config/cela/config.yaml` and backs up a different cluster's config to `config.yaml.bak.<timestamp>`. Set `CELA_CONFIG` to write to another file.
 - The VM skips Lima's `nerdctl` download, and `cela init` installs `bwrap` in it.
 - It is a single node without failover. The VM's address is not reachable from other VMs, so use real machines for 3 nodes or workers.
 - On Linux, run `cela init` against any VM with `/dev/kvm`. The Lima template uses Apple's `vz` driver.
@@ -62,7 +66,7 @@ No `nftables` rules, no per-sandbox network namespaces, no Kubernetes, and no se
   - On ARM64 CentOS Stream 10, `cela` automatically extracts the raw `KERNEL_BUNDLE` ARM64 `Image` from `libkrunfw.so.5.4.0` and boots BoxLite via `custom-kernel`.
 - **1 S3-compatible bucket** (MinIO, R2, S3, etc.), needed with 3 control nodes or any worker. The bucket must already exist, and its endpoint must be reachable from the nodes, not just from your laptop. A single node without workers keeps state locally.
 - **Firewall:** allow `:2379` (etcd clients) and `:2380` (etcd peers, 3 control nodes only) only between cluster nodes. Every control node opens `:2379`, even without workers. Both ports require a certificate from the cluster CA. Your laptop and all nodes need `:8443`.
-- **Laptop CLI:** pure Go (`CGO_ENABLED=0`), no BoxLite or etcd linked.
+- **Laptop CLI:** on macOS, pure Go with no BoxLite or etcd linked. The published Linux release binary is the combined node and CLI binary and needs glibc 2.34 or newer; for a static pure-Go Linux CLI, build with `CGO_ENABLED=0 go build ./cmd/cela`.
 
 ## Build from source
 
@@ -78,7 +82,7 @@ Install your node binary with `cela init --binary ./cela-linux-arm64 ...`, or pa
 
 ## 3-node cluster setup
 
-Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover. To add more machines later, see [Adding worker nodes](#adding-worker-nodes-cela-join); going from 1 to 3 control nodes in place is not supported.
+Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover. To add more machines later, see [Adding worker nodes](#adding-worker-nodes-cela-join); going from 1 to 3 control nodes in place is not supported, and neither is replacing a failed control node with `cela init`.
 
 ```bash
 cela init root@machine1 root@machine2 root@machine3
@@ -87,17 +91,21 @@ cela demo
 ```
 
 - A fresh 3-node `cela init` reminds you to run `cela s3 set`. Until you do, `cela demo` fails fast on any multi-node or control-only cluster.
-- A released `cela init` downloads the matching node binary. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64`; a source build requires one of them. Downloads are cached on your laptop, and their SHA-256 is checked again on every use.
+- A released `cela init` downloads the matching node binary. Override it with `--version`, `--base-url`, or `--binary ./cela-linux-arm64`; a source build requires one of them. An explicit `--version` wins over `CELA_BASE_URL`. Downloads are cached on your laptop, and their SHA-256 is checked again on every use.
 - It checks that every host name resolves before installing anything (use IP addresses or DNS names, not SSH config aliases), and uploads the binary with `scp -C`, showing progress.
-- It checks `/dev/kvm` and cgroup v2, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs both units, starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`). If that file belongs to a different cluster, it is first backed up to `config.yaml.bak`.
+- It checks `/dev/kvm`, cgroup v2, and that all nodes have the same CPU architecture, installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs both units, starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`). If that file belongs to a different cluster, it is first backed up to `config.yaml.bak.<timestamp>`.
 - The etcd ports `:2379` and `:2380` listen on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps them on loopback. Clients and peers need a certificate from the cluster CA.
-- Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's. It also refuses a worker node, and a host list that differs from the cluster's existing control nodes.
+- Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's. It also refuses a worker node, and a host list that differs from the cluster's existing control nodes (for a single node, a different address).
 - Re-running it is also how you upgrade. It writes all files first, then restarts one node at a time and waits for each to become healthy. With 3 nodes, it restarts nodes that are down first, and a healthy one only while the other two are healthy. Sandboxes on a restarting node restart from their last save.
 - Each node renews its own certificate on startup when it has 30 days or less left, so restart `cela.service` at least once in that window.
 - `secret set` and `s3 set` prompt without echoing so credentials stay out of shell history.
 - `cela secret list` shows each secret's name, host, header, and update time, never its value. `cela secret delete <name>` is refused with `409` while an active grant references the secret.
 - `cela grant remove` returns `404` if the grant does not exist.
 - Cela keeps the 5 newest `/state` snapshots per sandbox, in S3 or in local state on a single node. `cela delete` also removes the sandbox's stored snapshots.
+- A `/state` save fails if it contains a symlink with an absolute target or one that leads outside `/state`. Unix sockets and FIFOs are skipped. Archives in S3 are namespaced by the cluster CA's fingerprint, so clusters can share a bucket.
+- A `/state` save also fails above 100,000 entries, below 64 directory levels, or above the `state:` limit. Besides file contents, each entry counts 512 bytes plus the length of its path and link target towards that limit, so many small files need a larger `state:`.
+- `cela s3 set` copies each sandbox's latest archive to the new bucket and can be repeated if it fails. It returns an error as long as an archive is missing, even if the bucket stays the same.
+- Cela never deletes archives in S3 that an older version saved under `state/<name>/` (without the cluster fingerprint), nor the copies left in the old bucket after `cela s3 set`. Delete them yourself once you no longer need them.
 - Whole-record AES-256-GCM sealing encrypts `/secrets/*` and `/config/s3` JSON in etcd using `/etc/cela/secrets.key` (with the etcd key as AAD, so `Host`, `Header`, `Endpoint`, and credentials are all authenticated).
 - Private LAN destinations (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) are blocked by default; opt in per host with `allow_private: true` in YAML or `cela grant add <sb> <host> --allow-private`. Loopback (`127.0.0.0/8`, `::1`) and link-local/IMDS (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) remain always blocked.
 - Pass `--config <path>` (or `CELA_CONFIG`) to target a different config file, and `--reset` on `cela init` to wipe `/var/lib/cela`, `/run/cela`, and `/etc/cela/secrets.key`.
@@ -114,7 +122,7 @@ cela nodes                                  # name, role, sandboxes, memory, API
 ```
 
 - `--from` names any control node. `cela join` copies the cluster keys from it over SSH and stops if its CA differs from the one in your config.
-- It checks every worker before changing any Cela files or services; only `bwrap` may be installed during these checks. It refuses a control node (one with `/var/lib/cela/etcd`), a different CPU architecture, and a hostname already used by another node. Offline nodes drop out of this check after 60 seconds, so do not reuse the hostname of a node that is only temporarily offline.
+- It checks every worker before changing any Cela files or services; only `bwrap` may be installed during these checks. It refuses a control node (one with `/var/lib/cela/etcd`), a worker of another cluster, a different CPU architecture, and a hostname already used by another node. Offline nodes drop out of this check after 60 seconds, so do not reuse the hostname of a node that is only temporarily offline.
 - With `--control-only`, control nodes need no `/dev/kvm` or `bwrap`. Pass the flag again whenever you re-run `cela init`; without it, they become normal nodes.
 - **Upgrade:** upgrade the control nodes first by re-running `cela init` with the same hosts and without `--reset`, then re-run `cela join` with the same workers. Both restart one node at a time.
 - After `cela init --reset`, run `cela s3 set` and `cela join` again, because the old workers have the old keys.
@@ -122,7 +130,7 @@ cela nodes                                  # name, role, sandboxes, memory, API
 
 ```bash
 systemctl disable --now cela-sandbox.service cela.service
-rm -rf /var/lib/cela /etc/cela
+rm -rf /var/lib/cela /etc/cela /etc/systemd/system/cela.service /etc/systemd/system/cela-sandbox.service
 ```
 
 The wipe removes the worker's copy of the cluster keys. There is no key rotation, so if a worker may be compromised, rebuild the cluster with `cela init --reset` and set new secrets.
@@ -167,7 +175,7 @@ Limits in this version:
 
 - `Authorization` and `X-Cela-*` request headers never reach the sandbox, so apps cannot use them for their own auth.
 - The API accepts only the `Authorization` header: no cookies and no `?token=`.
-- Cookies set by the app are limited to `/v1/sandboxes/<name>/http/`, so other sandboxes never receive them. `cela port-forward` maps them back to `/`.
+- Cookies set by the app are limited to `/v1/sandboxes/<name>/http/`, so other sandboxes never receive them. `cela port-forward` maps them back to `/` and does not isolate them: browsers share cookies across all ports on `127.0.0.1`, so other forwarded sandboxes and localhost apps can receive them.
 - Paths containing `//` are redirected to the cleaned path, so apps never see double slashes.
 - HTTP/1.1, SSE, and WebSockets work. gRPC does not.
 - No sandbox-to-sandbox (A2A) calls: sandbox tokens are for callers outside the cluster, and there are no grants between sandboxes.
@@ -175,7 +183,7 @@ Limits in this version:
 
 ## Advanced demo
 
-`cela demo` runs the same script as [demo/hello.yaml](demo/hello.yaml) and checks each step. It calls `postman-echo.com` and needs no API keys. The full 5-step demo uses [demo/researcher.yaml](demo/researcher.yaml) with an injected API key, on a 3-node cluster.
+`cela demo` runs the same script as [demo/hello.yaml](demo/hello.yaml) and checks each step. It calls `postman-echo.com` and needs no API keys. It refuses to start if a secret named `demo-secret` already exists. At the end it deletes its sandbox and that secret, unless you pass `--keep`. The full 5-step demo uses [demo/researcher.yaml](demo/researcher.yaml) with an injected API key, on a 3-node cluster.
 
 ### Option A: real Anthropic key
 

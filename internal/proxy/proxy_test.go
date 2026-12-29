@@ -800,3 +800,90 @@ func TestTunnelActiveTransferOutlivesHalfCloseTimeout(t *testing.T) {
 // Keep unused imports guard happy across build configs.
 var _ = os.ErrNotExist
 var _ = filepath.Separator
+
+func TestProxyRejectionsCloseConnection(t *testing.T) {
+	env := newTestEnv(t, func(o *Options) { o.MaxConnsPerSandbox = 1 })
+	env.allowAll()
+	if _, status := env.connect(t, "stream.example:443"); status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", status)
+	}
+	probe := http.Request{Header: http.Header{}}
+	probe.SetBasicAuth("x", "tok-123")
+	auth := "Proxy-Authorization: " + probe.Header.Get("Authorization") + "\r\n"
+
+	for _, tc := range []struct {
+		name, request string
+		status        int
+	}{
+		{"no token", "CONNECT stream.example:443 HTTP/1.1\r\nHost: stream.example:443\r\n", 407},
+		{"no grant", "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n" + auth, 403},
+		{"plain HTTP", "GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\n" + auth, 403},
+		{"bad port", "CONNECT example.org:0 HTTP/1.1\r\nHost: example.org:0\r\n" + auth, 400},
+		{"at the cap", "CONNECT stream.example:443 HTTP/1.1\r\nHost: stream.example:443\r\n" + auth, 429},
+	} {
+		conn, err := net.Dial("tcp", env.proxyURL.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(conn, tc.request+"\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if resp.StatusCode != tc.status || !resp.Close {
+			t.Errorf("%s: status = %d, close = %v, want %d and close", tc.name, resp.StatusCode, resp.Close, tc.status)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Errorf("%s: expected the connection to be closed, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestMITMRejectsTraceAndConnect(t *testing.T) {
+	env := newTestEnv(t)
+	env.allowAll()
+	for _, line := range []string{"TRACE /v1/messages", "trace /v1/messages", "CONNECT " + secretHost + ":443"} {
+		conn, br := env.connectMITM(t)
+		if _, err := fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: %s\r\n\r\n", line, secretHost); err != nil {
+			t.Fatal(err)
+		}
+		// ReadAll returns only once the proxy has closed the connection.
+		raw, err := io.ReadAll(br)
+		if err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		if got := string(raw); !strings.HasPrefix(got, "HTTP/1.1 405 ") || !strings.Contains(got, "Connection: close\r\n") ||
+			strings.Contains(got, "sk-real-999") {
+			t.Errorf("%s: response = %q, want 405 with Connection: close and no secret", line, got)
+		}
+	}
+	// The proxy emits this for every upstream response.
+	if env.hasEvent(model.EventEgressAllowed, secretHost) {
+		t.Error("a rejected request reached the upstream")
+	}
+	if !env.hasEvent(model.EventEgressBlocked, secretHost) {
+		t.Error("expected an egress.blocked event")
+	}
+}
+
+func TestSpecialRangesAlwaysBlocked(t *testing.T) {
+	for _, s := range []string{
+		"fec0::1", "100::1", "192.88.99.1", "3fff::1", "5f00::1", "168.63.129.16",
+		"::ffff:168.63.129.16", "64:ff9b::a83f:8110", // 168.63.129.16 again
+	} {
+		if err := checkAddr(netip.MustParseAddr(s), true); err == nil {
+			t.Errorf("%s is not blocked", s)
+		}
+	}
+	for _, s := range []string{"168.63.129.17", "192.88.98.1", "2606:4700::1111"} {
+		if err := checkAddr(netip.MustParseAddr(s), false); err != nil {
+			t.Errorf("public address %s: %v", s, err)
+		}
+	}
+}

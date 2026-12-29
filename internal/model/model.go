@@ -47,6 +47,11 @@ const (
 	StatusError    = "error"
 )
 
+const (
+	minCPU = 0.125
+	maxCPU = 16
+)
+
 type Sandbox struct {
 	Name            string            `json:"name"`
 	Image           string            `json:"image"`
@@ -197,8 +202,14 @@ func ValidateName(name string) error {
 	return nil
 }
 
+// NormalizeHost also gives each IP address a single spelling, so grants match however the
+// guest writes it.
 func NormalizeHost(host string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if addr, err := netip.ParseAddr(h); err == nil && addr.Zone() == "" {
+		return addr.Unmap().String()
+	}
+	return h
 }
 
 // ValidateHost enforces a plain DNS name (no IP literals, wildcards, or ports).
@@ -302,6 +313,20 @@ func ParseSandboxYAML(data []byte) (SandboxManifest, error) {
 	if err := dec.Decode(&m); err != nil && !errors.Is(err, io.EOF) {
 		return m, fmt.Errorf("parse YAML: %w", err)
 	}
+	// Empty documents, e.g. after a trailing "---", are harmless.
+	for {
+		var extra any
+		err := dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return m, fmt.Errorf("parse YAML: %w", err)
+		}
+		if extra != nil {
+			return m, errors.New("parse YAML: only one document is allowed")
+		}
+	}
 	if _, _, err := ManifestToModel(m, time.Now().UTC()); err != nil {
 		return m, err
 	}
@@ -319,8 +344,15 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 		return Sandbox{}, nil, fmt.Errorf("cpu %v must be a finite number", m.CPU)
 	}
 	cpu := m.CPU
-	if cpu <= 0 {
+	if cpu == 0 {
 		cpu = 1
+	}
+	if cpu < minCPU || cpu > maxCPU {
+		return Sandbox{}, nil, fmt.Errorf("cpu %v must be between %v and %v", cpu, minCPU, maxCPU)
+	}
+	// The tolerance absorbs float rounding, e.g. 1.001*1000.
+	if milli := cpu * 1000; math.Abs(milli-math.Round(milli)) > 1e-6 {
+		return Sandbox{}, nil, fmt.Errorf("cpu %v must be a multiple of 0.001", cpu)
 	}
 	memMiB := 1024
 	if strings.TrimSpace(m.Memory) != "" {

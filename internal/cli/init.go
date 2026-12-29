@@ -49,6 +49,8 @@ var sshBaseArgs = []string{
 	"-o", "BatchMode=yes",
 	"-o", "StrictHostKeyChecking=accept-new",
 	"-o", "ConnectTimeout=5",
+	"-o", "ServerAliveInterval=5",
+	"-o", "ServerAliveCountMax=3",
 }
 
 // etcdDir exists only on control nodes; workers never run etcd.
@@ -71,6 +73,16 @@ func (b *binarySource) addFlags(fs *flag.FlagSet) {
 	fs.StringVar(&b.path, "binary", "", "path to Linux cela binary to install (default: download the release binary matching each host)")
 	fs.StringVar(&b.version, "version", envOr("CELA_VERSION", defaultVersion), "release version to download (env CELA_VERSION)")
 	fs.StringVar(&b.baseURL, "base-url", os.Getenv("CELA_BASE_URL"), "release download URL (env CELA_BASE_URL, default "+releasesURL+"<version>)")
+}
+
+// applyPrecedence must run after parsing fs. It lets an explicit --version win over CELA_BASE_URL,
+// which would otherwise silently select another release.
+func (b *binarySource) applyPrecedence(fs *flag.FlagSet) {
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["version"] && !set["base-url"] {
+		b.baseURL = ""
+	}
 }
 
 func (b *binarySource) validate() error {
@@ -125,6 +137,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	bin.applyPrecedence(fs)
 	hosts := fs.Args()
 	if len(hosts) != 1 && len(hosts) != 3 {
 		return errors.New("usage: cela init [--binary path] [--version v] [--base-url url] [--config path] [--control-only] [--reset] <user@m1> [<user@m2> <user@m3>]")
@@ -159,6 +172,9 @@ func cmdInit(defaultCfgPath string, args []string) error {
 			return fmt.Errorf("duplicate node hostname %q", name)
 		}
 		seenNames[name] = true
+		if i > 0 && arch != nodes[0].arch {
+			return fmt.Errorf("%s has CPU architecture %s but %s has %s: all nodes must match", target, arch, nodes[0].target, nodes[0].arch)
+		}
 		nodes[i].name, nodes[i].arch, nodes[i].useSudo = name, arch, useSudo
 		fmt.Printf("checked %s (name=%s arch=%s)\n", target, name, arch)
 	}
@@ -333,6 +349,11 @@ func checkExistingEtcd(nodes []initNode, exists func(n initNode, path string) (b
 			without = append(without, n.target)
 		}
 	}
+	if len(with) >= 2 && len(nodes) == 3 && len(without) > 0 {
+		// No hint at --reset here: it would wipe a cluster that still has its data and its quorum.
+		return false, fmt.Errorf("%d control nodes still hold cluster data (%s) but %s does not: replacing a lost control node in place is unsupported",
+			len(with), strings.Join(with, ", "), strings.Join(without, ", "))
+	}
 	if len(with) > 0 && len(without) > 0 {
 		return false, fmt.Errorf("%s already runs etcd but %s does not: in-place 1 → 3 control expansion is unsupported (pass --reset to wipe all cluster data and rebuild, or use cela join to add worker nodes)",
 			strings.Join(with, ", "), strings.Join(without, ", "))
@@ -357,25 +378,29 @@ func checkExistingUnits(nodes []initNode, initialCluster string, hasEtcd bool, r
 		if !hasEtcd {
 			continue
 		}
-		if existing := unitInitialCluster(unit); !sameMembers(existing, initialCluster) {
+		if existing := unitFlag(unit, "--initial-cluster"); !sameMembers(existing, initialCluster) {
 			return fmt.Errorf("%s belongs to a different cluster (%s) than requested (%s); pass all existing control nodes to upgrade, or pass --reset to rebuild",
 				n.target, describeCluster(existing), describeCluster(initialCluster))
+		}
+		// With 3 nodes, --initial-cluster already holds the addresses.
+		if existing := unitFlag(unit, "--advertise-url"); initialCluster == "" && existing != "" && existing != n.apiURL() {
+			return fmt.Errorf("%s was set up as %s, not %s; pass the same host as before to upgrade, or pass --reset to rebuild",
+				n.target, existing, n.apiURL())
 		}
 	}
 	return nil
 }
 
-// unitInitialCluster returns the --initial-cluster value of a cela.service unit, empty for a
-// single-node cluster.
-func unitInitialCluster(unit string) string {
+// unitFlag returns the value of a flag in a cela.service unit, empty if it is not set.
+func unitFlag(unit, name string) string {
 	fields := strings.Fields(unit)
-	if i := slices.Index(fields, "--initial-cluster"); i >= 0 && i+1 < len(fields) {
+	if i := slices.Index(fields, name); i >= 0 && i+1 < len(fields) {
 		return fields[i+1]
 	}
 	return ""
 }
 
-// sameMembers compares two --initial-cluster values, ignoring the order of their members.
+// sameMembers compares two comma-separated lists, ignoring the order of their members.
 func sameMembers(a, b string) bool {
 	return slices.Equal(slices.Sorted(strings.SplitSeq(a, ",")), slices.Sorted(strings.SplitSeq(b, ",")))
 }
@@ -430,7 +455,16 @@ func backupConfigIfDifferentCA(cfgPath string, newCA *x509.Certificate) (string,
 			return "", nil
 		}
 	}
-	backup := cfgPath + ".bak"
+	base := fmt.Sprintf("%s.bak.%s", cfgPath, time.Now().UTC().Format("20060102T150405Z"))
+	backup := base
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(backup); errors.Is(err, os.ErrNotExist) {
+			break
+		} else if err != nil {
+			return "", err
+		}
+		backup = fmt.Sprintf("%s-%d", base, i)
+	}
 	if err := writePrivateFile(backup, raw); err != nil {
 		return "", err
 	}

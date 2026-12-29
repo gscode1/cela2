@@ -592,6 +592,9 @@ type apiClient struct {
 	adminKey  string
 	tlsCfg    *tls.Config
 	http      *http.Client
+	// readTimeout limits each attempt of a non-streaming read, 0 for no limit. A control node
+	// without etcd quorum accepts requests but does not answer them.
+	readTimeout time.Duration
 }
 
 func newClient(cfg Config) (*apiClient, error) {
@@ -618,6 +621,7 @@ func newClient(cfg Config) (*apiClient, error) {
 				TLSClientConfig:     tlsCfg,
 			},
 		},
+		readTimeout: 10 * time.Second,
 	}, nil
 }
 
@@ -639,7 +643,11 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any
 			return err
 		}
 	}
-	resp, err := c.send(ctx, method, path, body)
+	var timeout time.Duration
+	if isReadOnly(method) {
+		timeout = c.readTimeout
+	}
+	resp, err := c.send(ctx, method, path, body, timeout)
 	if err != nil {
 		return err
 	}
@@ -651,22 +659,25 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any
 }
 
 func (c *apiClient) doStream(ctx context.Context, path string) (*http.Response, error) {
-	return c.send(ctx, http.MethodGet, path, nil)
+	return c.send(ctx, http.MethodGet, path, nil, 0)
+}
+
+func isReadOnly(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
 }
 
 // send tries the endpoints in order and returns the first successful response, whose body
 // the caller must close. If all fail, an answer from a node is preferred over a connection
-// error, because it says more.
-func (c *apiClient) send(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
-	readOnly := method == http.MethodGet || method == http.MethodHead
+// error, because it says more. A timeout above 0 limits each attempt, see attempt.
+func (c *apiClient) send(ctx context.Context, method, path string, body []byte, timeout time.Duration) (*http.Response, error) {
+	readOnly := isReadOnly(method)
 	var lastErr error
 	for _, ep := range c.endpoints {
-		tctx, connected := traceConnected(ctx)
 		var r io.Reader
 		if body != nil {
 			r = bytes.NewReader(body)
 		}
-		req, err := http.NewRequestWithContext(tctx, method, strings.TrimRight(ep, "/")+path, r)
+		req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(ep, "/")+path, r)
 		if err != nil {
 			return nil, err
 		}
@@ -674,11 +685,11 @@ func (c *apiClient) send(ctx context.Context, method, path string, body []byte) 
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := c.http.Do(req)
+		resp, connected, err := c.attempt(req, timeout)
 		if err != nil {
 			// The server may have acted on a request whose response was lost, so repeating
 			// it could, for example, run an exec twice.
-			if !readOnly && connected.Load() {
+			if !readOnly && connected {
 				return nil, err
 			}
 			var apiErr *apiError
@@ -698,6 +709,29 @@ func (c *apiClient) send(ctx context.Context, method, path string, body []byte) 
 		}
 	}
 	return nil, lastErr
+}
+
+// attempt sends req once and reports whether it got a connection. With a timeout it also reads
+// the whole body, so that a node that stalls in the middle of its answer counts as failed.
+func (c *apiClient) attempt(req *http.Request, timeout time.Duration) (*http.Response, bool, error) {
+	ctx := req.Context()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	ctx, connected := traceConnected(ctx)
+	resp, err := c.http.Do(req.WithContext(ctx))
+	if err != nil || timeout <= 0 {
+		return resp, connected.Load(), err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, true, fmt.Errorf("%s %s: %w", req.Method, req.URL, err)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	return resp, true, nil
 }
 
 // traceConnected reports through the returned flag whether a request got a connection,

@@ -8,12 +8,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -58,7 +61,7 @@ func TestPackUnpackRoundTripAndControlExcluded(t *testing.T) {
 		t.Fatalf("expected HasUserFiles=false for control-only dir, got has=%v err=%v", has, err)
 	}
 
-	archive, err := PackDir(src, 1024*1024)
+	archive, err := PackDir(context.Background(), src, 1024*1024)
 	if err != nil {
 		t.Fatalf("PackDir: %v", err)
 	}
@@ -95,7 +98,7 @@ func TestPackDirSizeLimits(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(d1, "rand.bin"), rnd, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(d1, 100*1024); !errors.Is(err, ErrStateLimitExceeded) {
+	if _, err := PackDir(context.Background(), d1, 100*1024); !errors.Is(err, ErrStateLimitExceeded) {
 		t.Fatalf("expected ErrStateLimitExceeded on random data, got %v", err)
 	}
 
@@ -105,7 +108,7 @@ func TestPackDirSizeLimits(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(d2, "zeros.bin"), zeros, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(d2, 1024*1024); !errors.Is(err, ErrStateLimitExceeded) {
+	if _, err := PackDir(context.Background(), d2, 1024*1024); !errors.Is(err, ErrStateLimitExceeded) {
 		t.Fatalf("expected ErrStateLimitExceeded on zero-filled data, got %v", err)
 	}
 }
@@ -444,7 +447,7 @@ func TestPackDirRejectsExternalSymlink(t *testing.T) {
 	if err := os.Symlink(secretPath, filepath.Join(dir, "escape")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
+	if _, err := PackDir(context.Background(), dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("expected ErrInvalidState for external symlink, got %v", err)
 	}
 
@@ -452,7 +455,7 @@ func TestPackDirRejectsExternalSymlink(t *testing.T) {
 	if err := os.Symlink("../outside/secret.txt", filepath.Join(dir, "escape-rel")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PackDir(dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
+	if _, err := PackDir(context.Background(), dir, 1024*1024); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("expected ErrInvalidState for escaping relative symlink, got %v", err)
 	}
 }
@@ -524,8 +527,8 @@ func TestFIFODoesNotBlock(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := returnsPromptly(t, func() error { _, err := PackDir(dir, 1024*1024); return err }); !errors.Is(err, ErrInvalidState) {
-		t.Fatalf("expected ErrInvalidState, got %v", err)
+	if err := returnsPromptly(t, func() error { _, err := PackDir(context.Background(), dir, 1024*1024); return err }); err != nil {
+		t.Fatalf("PackDir must skip a FIFO, got %v", err)
 	}
 
 	// Open the FIFO directly, as happens when it is swapped in after the type check.
@@ -543,8 +546,49 @@ func TestFIFODoesNotBlock(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("openNonblock: %v", err)
 	}
-	if err := returnsPromptly(t, func() error { _, err := walkFS{root.FS(), root}.ReadDir("fifo"); return err }); err == nil {
+	if err := returnsPromptly(t, func() error {
+		_, err := (&walkFS{FS: root.FS(), ctx: context.Background(), root: root, maxEntries: maxStateEntries}).ReadDir("fifo")
+		return err
+	}); err == nil {
 		t.Fatal("expected ReadDir on a FIFO to fail")
+	}
+}
+
+func TestS3HeadObject(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sig, _ := strings.Cut(r.Header.Get("Authorization"), "Signature=")
+		if r.Method != http.MethodHead || sig != expectedS3Signature(r, "sk") {
+			t.Errorf("%s %s: want a correctly signed HEAD", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/cela-state/state/sb/rev 1.tar.gz":
+		case "/cela-state/state/sb/missing":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+	cli, err := NewS3Client(model.S3Config{Endpoint: srv.URL, Bucket: "cela-state", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key             string
+		exists, wantErr bool
+	}{
+		{key: "state/sb/rev 1.tar.gz", exists: true},
+		{key: "/state/sb/rev 1.tar.gz", exists: true},
+		{key: "state/sb/missing"},
+		{key: "state/sb/denied", wantErr: true},
+	} {
+		if exists, err := cli.HeadObject(context.Background(), tc.key); exists != tc.exists || (err != nil) != tc.wantErr {
+			t.Errorf("HeadObject(%q) = %v, %v; want %v, error %v", tc.key, exists, err, tc.exists, tc.wantErr)
+		}
+	}
+	srv.Close()
+	if exists, err := cli.HeadObject(context.Background(), "state/sb/missing"); exists || err == nil {
+		t.Errorf("unreachable S3: %v, %v; want an error", exists, err)
 	}
 }
 
@@ -603,7 +647,7 @@ func TestPackDirGrowingFile(t *testing.T) {
 		}
 	}()
 	for range 5 {
-		archive, err := PackDir(dir, 64<<20)
+		archive, err := PackDir(context.Background(), dir, 64<<20)
 		if err != nil {
 			t.Fatalf("PackDir of a growing file: %v", err)
 		}
@@ -628,7 +672,7 @@ func TestUnpackRestoresExactModesAndOwner(t *testing.T) {
 	if err := os.Chmod(filepath.Join(src, "shared"), 0o666); err != nil {
 		t.Fatal(err)
 	}
-	archive, err := PackDir(src, 1<<20)
+	archive, err := PackDir(context.Background(), src, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -720,5 +764,315 @@ func TestCleanUnpackTempDirs(t *testing.T) {
 	}
 	if want := []string{".hidden", "unpack", "web"}; !slices.Equal(got, want) {
 		t.Fatalf("left %v, want %v", got, want)
+	}
+}
+
+// writeFiles creates n empty files in dir.
+func writeFiles(t *testing.T, dir string, n int) {
+	t.Helper()
+	for i := range n {
+		if err := os.WriteFile(filepath.Join(dir, "f"+strconv.Itoa(i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// tarNames lists the entry names of an archive.
+func tarNames(t *testing.T, archive []byte) []string {
+	t.Helper()
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	var names []string
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return names
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, hdr.Name)
+	}
+}
+
+func TestPackDirEntryLimit(t *testing.T) {
+	const limit = 100
+	pack := func(dir string) ([]byte, error) {
+		return packDir(context.Background(), dir, 0, limit, maxStateDepth)
+	}
+	// Two directories, so that only their sum reaches the limit.
+	dir := t.TempDir()
+	for _, sub := range []string{"a", "b"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFiles(t, filepath.Join(dir, sub), limit/2-1)
+	}
+	archive, err := pack(dir)
+	if err != nil {
+		t.Fatalf("PackDir at the entry limit: %v", err)
+	}
+	if got := len(tarNames(t, archive)); got != limit {
+		t.Fatalf("packed %d entries, want %d", got, limit)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b", "extra"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pack(dir); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("expected ErrStateLimitExceeded above the entry limit, got %v", err)
+	}
+}
+
+func TestPackDirDepthLimit(t *testing.T) {
+	dir := t.TempDir()
+	deepest := filepath.Join(dir, strings.Repeat("d/", maxStateDepth))
+	if err := os.MkdirAll(deepest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PackDir(context.Background(), dir, 0); err != nil {
+		t.Fatalf("PackDir at the depth limit: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(deepest, "f"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PackDir(context.Background(), dir, 0); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("expected ErrStateLimitExceeded below the depth limit, got %v", err)
+	}
+}
+
+func TestPackDirChargesMetadata(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("file", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	const want = 3*512 + int64(len("dir")+len("file")+len("12345")+len("link")+len("file"))
+	if _, err := PackDir(context.Background(), dir, want); err != nil {
+		t.Fatalf("PackDir at the exact limit: %v", err)
+	}
+	if _, err := PackDir(context.Background(), dir, want-1); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("expected ErrStateLimitExceeded one byte below, got %v", err)
+	}
+}
+
+func TestPackDirCompressedLimit(t *testing.T) {
+	random := make([]byte, 16<<20)
+	if _, err := rand.Read(random); err != nil {
+		t.Fatal(err)
+	}
+
+	const limit = 64 * 1024
+	var buf bytes.Buffer
+	if _, err := gzip.NewWriter(limitWriter{&buf, limit}).Write(random); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("expected gzip to stop with ErrStateLimitExceeded, got %v", err)
+	}
+	if buf.Len() > limit {
+		t.Fatalf("buffered %d bytes, limit %d", buf.Len(), limit)
+	}
+
+	// Gzip makes random data slightly larger, so only the compressed size is over the limit.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "r"), random, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exact := int64(512 + len("r") + len(random))
+	archive, err := PackDir(context.Background(), dir, 2*exact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(archive)) <= exact {
+		t.Fatalf("archive has %d bytes, the test needs more than %d", len(archive), exact)
+	}
+	if _, err := PackDir(context.Background(), dir, exact); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("expected ErrStateLimitExceeded for the compressed size, got %v", err)
+	}
+}
+
+// countdownCtx is canceled after a fixed number of Err calls, which makes
+// cancellation in the middle of an operation deterministic.
+type countdownCtx struct {
+	context.Context
+	left int
+}
+
+func (c *countdownCtx) Err() error {
+	if c.left == 0 {
+		return context.Canceled
+	}
+	c.left--
+	return nil
+}
+
+func TestPackDirStopsWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := PackDir(ctx, t.TempDir(), 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Between two batches of one directory.
+	many := t.TempDir()
+	writeFiles(t, many, 1025)
+	root, err := os.OpenRoot(many)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	w := &walkFS{FS: root.FS(), ctx: &countdownCtx{context.Background(), 1}, root: root, maxEntries: maxStateEntries}
+	if _, err := w.ReadDir("."); !errors.Is(err, context.Canceled) || w.entries != 1024 {
+		t.Fatalf("expected context.Canceled after 1024 entries, got %v after %d", err, w.entries)
+	}
+
+	// In the middle of a file: walking a single entry takes far fewer than 20 checks.
+	big := t.TempDir()
+	if err := os.WriteFile(filepath.Join(big, "big"), make([]byte, 4<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PackDir(&countdownCtx{context.Background(), 20}, big, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled during the copy, got %v", err)
+	}
+}
+
+func TestSymlinkStaysWithinRoot(t *testing.T) {
+	for _, tc := range []struct {
+		rel, target string
+		want        bool
+	}{
+		{"link", "file", true},
+		{"link", ".", true},
+		{"link", "..foo", true},
+		{"a/link", "..", true},
+		{"a/link", "../file", true},
+		{"a/b/link", "../../c/./d", true},
+		{"link", "..", false},
+		{"link", "../web/file", false},
+		{"a/link", "../../web/file", false},
+		{"a/link", "b/../../../x", false},
+		{"link", "/etc/passwd", false},
+		{"link", "/", false},
+	} {
+		if got := symlinkStaysWithinRoot(tc.rel, tc.target); got != tc.want {
+			t.Errorf("symlinkStaysWithinRoot(%q, %q) = %v, want %v", tc.rel, tc.target, got, tc.want)
+		}
+	}
+
+	// A link through the sandbox's own directory name resolves on this host, but
+	// UnpackDir extracts under another name, so it must already fail when packing.
+	dir := filepath.Join(t.TempDir(), "web")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../web/file", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PackDir(context.Background(), dir, 0); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState for ../web/file, got %v", err)
+	}
+}
+
+func TestPackDirSkipsSocketsAndFIFOs(t *testing.T) {
+	dir := t.TempDir()
+	// A relative path, because socket paths are limited to about 100 bytes.
+	t.Chdir(dir)
+	l, err := net.Listen("unix", "sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := syscall.Mkfifo("fifo", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("keep", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := PackDir(context.Background(), dir, 0)
+	if err != nil {
+		t.Fatalf("PackDir: %v", err)
+	}
+	if got := tarNames(t, archive); !slices.Equal(got, []string{"keep"}) {
+		t.Fatalf("packed %v, want only keep", got)
+	}
+}
+
+func TestPackDirRejectsDevice(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can create a device node")
+	}
+	dir := t.TempDir()
+	if err := syscall.Mknod(filepath.Join(dir, "null"), syscall.S_IFCHR|0o600, 0x103); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PackDir(context.Background(), dir, 0); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState for a device node, got %v", err)
+	}
+}
+
+func TestWriteCommittedFileReplacesDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".committed", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, filepath.Join(dir, ".committed", "sub"), 1)
+	if err := WriteCommittedFile(dir, "item-1"); err != nil {
+		t.Fatalf("WriteCommittedFile: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, ".committed")); err != nil || string(got) != "item-1\n" {
+		t.Fatalf(".committed = %q err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected only .committed to remain, got %v err=%v", entries, err)
+	}
+}
+
+func TestUnpackRestoresMtimes(t *testing.T) {
+	src := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, "dir", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "dir", "sub", "file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Children first, because creating or changing an entry updates its parent.
+	mtimes := []struct {
+		rel  string
+		time time.Time
+	}{
+		{"dir/sub/file", time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)},
+		{"dir/sub", time.Date(2002, 2, 3, 4, 5, 6, 0, time.UTC)},
+		{"dir", time.Date(2003, 2, 3, 4, 5, 6, 0, time.UTC)},
+	}
+	for _, m := range mtimes {
+		if err := os.Chtimes(filepath.Join(src, m.rel), m.time, m.time); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archive, err := PackDir(context.Background(), src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "state")
+	if err := UnpackDir(archive, dst, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range mtimes {
+		info, err := os.Stat(filepath.Join(dst, m.rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.ModTime().Equal(m.time) {
+			t.Errorf("%s: mtime %v, want %v", m.rel, info.ModTime(), m.time)
+		}
 	}
 }

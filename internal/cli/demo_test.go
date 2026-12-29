@@ -79,3 +79,63 @@ func TestDemoChecksS3(t *testing.T) {
 		})
 	}
 }
+
+func TestDemoRefusesExistingSecret(t *testing.T) {
+	for _, tt := range []struct {
+		name, secrets, err string
+	}{
+		{"none", `[]`, ""},
+		{"from an earlier demo", `[{"name":"demo-secret","host":"postman-echo.com","header":"X-Demo-Secret"}]`, "cela secret delete demo-secret"},
+		{"other name", `[{"name":"gh","host":"api.github.com","header":"Authorization"}]`, ""},
+		{"other host", `[{"name":"demo-secret","host":"example.com","header":"x-demo-secret"}]`, `secret "demo-secret" already exists`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []string
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				switch r.Method + " " + r.URL.Path {
+				case "GET /v1/nodes", "GET /v1/sandboxes":
+					_, _ = io.WriteString(w, "[]")
+				case "GET /v1/secrets":
+					_, _ = io.WriteString(w, tt.secrets)
+				default:
+					http.Error(w, "stop here", http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+			want, last := tt.err, "GET /v1/secrets"
+			if want == "" {
+				want, last = "stop here", "GET /v1/events"
+			}
+			wantErr(t, cmdDemo(&apiClient{endpoints: []string{srv.URL}, http: srv.Client()}, nil), want)
+			if got := requests[len(requests)-1]; got != last {
+				t.Errorf("requests = %q, want the last to be %q", requests, last)
+			}
+		})
+	}
+}
+
+func TestCleanupDemo(t *testing.T) {
+	for _, tt := range []struct {
+		status int
+		stderr []string // empty if nothing may be printed
+	}{
+		{http.StatusNoContent, nil},
+		{http.StatusNotFound, nil},
+		{http.StatusInternalServerError, []string{"(run `cela delete box`)", "(run `cela secret delete demo-secret`)"}},
+	} {
+		c, requests := startAPI(t, tt.status, "")
+		_, stderr, _ := captureOutput(t, func() error { cleanupDemo(c, "box"); return nil })
+		if got := strings.Join(*requests, ", "); got != "DELETE /v1/sandboxes/box, DELETE /v1/secrets/demo-secret" {
+			t.Errorf("%d: requests = %q", tt.status, got)
+		}
+		if len(tt.stderr) == 0 && stderr != "" {
+			t.Errorf("%d: stderr = %q, want nothing", tt.status, stderr)
+		}
+		for _, want := range tt.stderr {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("%d: stderr = %q, want it to contain %q", tt.status, stderr, want)
+			}
+		}
+	}
+}

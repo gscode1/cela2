@@ -3,9 +3,11 @@
 package sandboxd
 
 import (
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -72,6 +74,97 @@ func TestServeBridgeSurvivesAcceptErrors(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Error("bridge kept running after its listener closed")
+	}
+}
+
+func TestServeBridgeLimitClosesExcessConnections(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "proxy.sock")
+	proxy, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	go func() {
+		for {
+			c, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	const limit = 2
+	go serveBridgeLimit(ln, sock, limit)
+
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		return c
+	}
+	echo := func(c net.Conn) error {
+		if _, err := io.WriteString(c, "ping"); err != nil {
+			return err
+		}
+		_, err := io.ReadFull(c, make([]byte, 4))
+		return err
+	}
+
+	var open []net.Conn
+	for range limit {
+		c := dial()
+		if err := echo(c); err != nil {
+			t.Fatalf("connection within the limit: %v", err)
+		}
+		open = append(open, c)
+	}
+
+	_, err = dial().Read(make([]byte, 1))
+	var netErr net.Error
+	if err == nil || errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("connection over the limit was not closed: %v", err)
+	}
+	if err := echo(open[1]); err != nil {
+		t.Errorf("open connection broke at the limit: %v", err)
+	}
+
+	// The slot is freed shortly after the close, once the relay has ended.
+	open[0].Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := echo(dial())
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no connection accepted after a slot was freed: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestNonLoopbackUp(t *testing.T) {
+	got := nonLoopbackUp([]net.Interface{
+		{Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
+		{Name: "tunl0"},
+		{Name: "sit0", Flags: net.FlagPointToPoint},
+		{Name: "eth0", Flags: net.FlagUp | net.FlagBroadcast},
+	})
+	if want := []string{"eth0"}; !slices.Equal(got, want) {
+		t.Errorf("nonLoopbackUp = %q, want %q", got, want)
 	}
 }
 

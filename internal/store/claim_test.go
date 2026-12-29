@@ -318,14 +318,21 @@ func TestApplyGenerationDeleteLeaseAndCrashBackoff(t *testing.T) {
 		t.Fatalf("spec apply unexpected: %+v", applied3)
 	}
 
-	// RecordCrashIfClaimed increments CrashCount and sets exponential RestartAfter.
+	// RecordCrashIfClaimed increments CrashCount, keeps the exit code and sets exponential RestartAfter.
 	now := time.Now().UTC()
-	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, now); err != nil || !ok {
+	exitCode := 3
+	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, &exitCode, now); err != nil || !ok {
 		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
 	}
 	afterCrash, _ := st.GetSandbox(ctx, "app")
-	if afterCrash.CrashCount != 1 || !afterCrash.RestartAfter.After(now) {
+	if afterCrash.CrashCount != 1 || !afterCrash.RestartAfter.After(now) || afterCrash.ExitCode == nil || *afterCrash.ExitCode != 3 {
 		t.Fatalf("unexpected crash state: %+v", afterCrash)
+	}
+	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, nil, now); err != nil || !ok {
+		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
+	}
+	if sb, _ := st.GetSandbox(ctx, "app"); sb.CrashCount != 2 || sb.ExitCode != nil {
+		t.Fatalf("crash with an unknown exit code: %+v", sb)
 	}
 	if ok, err := st.ResetCrashCountIfClaimed(ctx, "app", c1.Revision, applied3.Generation); err != nil || !ok {
 		t.Fatalf("ResetCrashCountIfClaimed: ok=%v err=%v", ok, err)
@@ -335,8 +342,16 @@ func TestApplyGenerationDeleteLeaseAndCrashBackoff(t *testing.T) {
 		t.Fatalf("unexpected reset state: %+v", afterReset)
 	}
 
+	// The exit code of a crash does not describe a new generation.
+	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, &exitCode, now); err != nil || !ok {
+		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
+	}
+	if sb, err := st.ApplySandbox(ctx, sbGrantOnly, g2); err != nil || sb.Generation != 3 || sb.ExitCode != nil {
+		t.Fatalf("spec apply after a crash: %+v err=%v", sb, err)
+	}
+
 	// DeleteSandbox revokes the old lease; RenewClaim fails even after re-apply.
-	if err := st.DeleteSandbox(ctx, "app"); err != nil {
+	if _, _, err := st.DeleteSandbox(ctx, "app"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ApplySandbox(ctx, sbSpec, g3); err != nil {
