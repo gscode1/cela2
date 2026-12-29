@@ -66,19 +66,9 @@ cela s3 set --endpoint https://s3.example.com --bucket cela-state
 
 ## How it works
 
-```
-machine 1          machine 2          machine 3
-┌──────────┐       ┌──────────┐       ┌──────────┐
-│   cela   │◄─────►│   cela   │◄─────►│   cela   │   API, etcd (unix sock), proxy
-│ proxy.sk │       │ proxy.sk │       │ proxy.sk │
-│cela-sand.│       │cela-sand.│       │cela-sand.│   PrivateNetwork=yes, BoxLite
-│ microVMs │       │ microVMs │       │ microVMs │
-└──────────┘       └──────────┘       └──────────┘
-                         │
-                    S3 (/state)
-```
+![How Cela 2.0 works](architecture.svg)
 
-The diagram shows three control nodes. Workers run the same two units without etcd and reach the control nodes' etcd over mTLS on `:2379`. Control-only nodes run `cela` without `cela-sandbox`.
+Control-only nodes run `cela.service` without `cela-sandbox.service`. Single-node clusters store `/state` locally when S3 is not configured.
 
 | Part | Choice |
 |---|---|

@@ -54,6 +54,8 @@ cela demo
 
 A cluster has 1 or 3 **control nodes**, which run embedded etcd, and 0 or more **worker nodes**, which run none and use the control nodes' etcd. Sandboxes run on both, except on control nodes set up with `--control-only`.
 
+![How Cela 2.0 works: 1 or 3 control nodes with embedded etcd plus worker nodes, two systemd units per node, kernel-isolated BoxLite microVMs, secret-injecting egress proxy, and S3 state snapshots](docs/architecture.svg)
+
 One Go binary (`cela`) runs on each machine as two systemd units (control-only nodes run only the first):
 
 - **`cela.service`** (host network, `OOMScoreAdjust=-500`): HTTPS API (`:8443`), embedded etcd on control nodes (local client API on the `0600` Unix socket `/run/cela/etcd.sock`; mTLS client API for workers on `:2379`; mTLS Raft peer traffic on `:2380` with 3 control nodes), egress proxy (`/run/cela/proxy.sock`), OCI image puller, and claim/state reconciler.
