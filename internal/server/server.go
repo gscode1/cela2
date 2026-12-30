@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -202,6 +203,7 @@ type Server struct {
 	purged           bool // no orphan purge is due; used only by the reconcile goroutine
 	defaultGrace     time.Duration
 	revOffset        atomic.Int64
+	adminKeyHash     atomic.Pointer[[32]byte]
 	draining         atomic.Bool
 	eventsDropped    atomic.Uint64
 	certHolder       *pki.CertHolder
@@ -305,8 +307,15 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}
 	}
+	isWorker := len(cfg.EtcdEndpoints) > 0
 	pkiDir := filepath.Join(cfg.DataDir, "pki")
-	bundle, err := pki.EnsurePKI(pkiDir, sans)
+	var bundle *pki.Bundle
+	var err error
+	if isWorker {
+		bundle, err = pki.LoadWorkerPKI(pkiDir)
+	} else {
+		bundle, err = pki.EnsurePKI(pkiDir, sans)
+	}
 	if err != nil {
 		return err
 	}
@@ -332,8 +341,19 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	certDir := filepath.Join(cfg.DataDir, "certs")
-	if _, _, err := pki.BuildSandboxCertDir(bundle.CACertPEM, extraCAPEM, certDir); err != nil {
-		return fmt.Errorf("build sandbox cert dir: %w", err)
+	var egressCertPEM []byte
+	var egressMinter *pki.CertMinter
+	if !cfg.ControlOnly {
+		egressCert, egressKey, ePEM, eerr := pki.EnsureEgressCA(pkiDir)
+		if eerr != nil {
+			return fmt.Errorf("egress CA: %w", eerr)
+		}
+		egressCertPEM = ePEM
+		egressMinter = pki.NewCertMinter(egressCert, egressKey)
+		// Trust only the node-local egress CA inside sandboxes, never the cluster CA.
+		if _, _, err := pki.BuildSandboxCertDir(egressCertPEM, extraCAPEM, certDir); err != nil {
+			return fmt.Errorf("build sandbox cert dir: %w", err)
+		}
 	}
 
 	if !cfg.ControlOnly {
@@ -344,7 +364,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	etcdSockDir := filepath.Join(cfg.RunDir, "etcd")
-	if len(cfg.EtcdEndpoints) == 0 {
+	if !isWorker {
 		if err := os.MkdirAll(etcdSockDir, 0o700); err != nil {
 			return err
 		}
@@ -362,8 +382,15 @@ func Run(ctx context.Context, cfg Config) error {
 		ClientURL:        cfg.EtcdClientURL,
 		Endpoints:        cfg.EtcdEndpoints,
 		// A new key could not open the secrets that an existing etcd already holds.
-		RequireSecretsKey: len(cfg.EtcdEndpoints) > 0 ||
+		RequireSecretsKey: isWorker ||
 			cfg.SecretsKeyFile != "" && dirExists(filepath.Join(cfg.DataDir, "etcd")),
+	}
+	if !isWorker && cfg.EtcdClientURL != "" && bundle.CAKey != nil {
+		rootPW, err := pki.DeriveEtcdRootPassword(bundle.CAKey)
+		if err != nil {
+			return fmt.Errorf("derive etcd auth password: %w", err)
+		}
+		stCfg.EtcdAuthRootPassword = rootPW
 	}
 	if cfg.PeerURL != "" {
 		stCfg.PeerURLs = []string{cfg.PeerURL}
@@ -424,7 +451,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 	if !cfg.ControlOnly {
 		s.proxy, err = proxy.New(proxy.Options{
-			Minter:          pki.NewCertMinter(bundle.CACert, bundle.CAKey),
+			Minter:          egressMinter,
 			OnEvent:         s.enqueueEvent,
 			OwnerCheck:      s.isOwnedValid,
 			TestUpstreams:   cfg.TestUpstreams,
@@ -436,9 +463,26 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
-	cid, err := st.EnsureClusterID(initCtx, clusterID(bundle))
-	if err == nil {
-		s.clusterID = cid
+	var cid string
+	if isWorker {
+		cid, err = st.GetClusterID(initCtx)
+		if err == nil && cid != "" {
+			s.clusterID = cid
+		}
+		err = nil
+		if h, herr := st.GetAdminKeyHash(initCtx); herr == nil {
+			s.setAdminKeyHashHex(h)
+		}
+	} else {
+		cid, err = st.EnsureClusterID(initCtx, clusterID(bundle))
+		if err == nil {
+			s.clusterID = cid
+		}
+		if bundle.AdminKey != "" {
+			if h, herr := st.EnsureAdminKeyHash(initCtx, sha256HexString(bundle.AdminKey)); herr == nil {
+				s.setAdminKeyHashHex(h)
+			}
+		}
 	}
 	if revOff, rerr := st.GetRevOffset(initCtx); rerr == nil {
 		s.revOffset.Store(revOff)
@@ -889,8 +933,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/sandboxes", s.auth(s.handleListSandboxes))
 	mux.HandleFunc("POST /v1/sandboxes/{name}/stop", s.auth(s.handleStopSandbox))
 	mux.HandleFunc("DELETE /v1/sandboxes/{name}", s.auth(s.handleDeleteSandbox))
-	mux.HandleFunc("GET /v1/sandboxes/{name}/logs", s.auth(s.handleLogs))
-	mux.HandleFunc("POST /v1/sandboxes/{name}/exec", s.auth(s.handleExec))
+	mux.HandleFunc("GET /v1/sandboxes/{name}/logs", s.authControlPeer(s.handleLogs))
+	mux.HandleFunc("POST /v1/sandboxes/{name}/exec", s.authControlPeer(s.handleExec))
 	mux.HandleFunc("/v1/sandboxes/{name}/http", s.authInbound(s.handleHTTPRootRedirect))
 	mux.HandleFunc("/v1/sandboxes/{name}/http/{path...}", s.authInbound(s.handleHTTP))
 	mux.HandleFunc("POST /v1/sandboxes/{name}/token", s.auth(s.handleCreateInboundToken))
@@ -904,8 +948,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/s3", s.auth(s.handleGetS3))
 	mux.HandleFunc("GET /v1/events", s.auth(s.handleEvents))
 	mux.HandleFunc("GET /v1/nodes", s.auth(s.handleListNodes))
-	mux.HandleFunc("POST /v1/nodes/{name}/drain", s.auth(s.handleDrainNode))
+	mux.HandleFunc("POST /v1/nodes/{name}/drain", s.authControlPeer(s.handleDrainNode))
 	mux.HandleFunc("POST /v1/nodes/{name}/uncordon", s.auth(s.handleUncordonNode))
+	mux.HandleFunc("POST /v1/nodes/{name}/register-worker", s.auth(s.handleRegisterWorker))
+	mux.HandleFunc("POST /v1/nodes/{name}/revoke", s.auth(s.handleRevokeNode))
+	mux.HandleFunc("POST /v1/admin/rotate-key", s.auth(s.handleRotateAdminKey))
 	mux.HandleFunc("GET /v1/backup", s.auth(s.handleBackup))
 	mux.HandleFunc("POST /v1/restore", s.auth(s.handleRestore))
 	mux.HandleFunc("GET /v1/cluster/members", s.auth(s.handleListMembers))
@@ -924,14 +971,87 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+func sha256HexString(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) setAdminKeyHashHex(hexStr string) {
+	raw, err := hex.DecodeString(strings.TrimSpace(hexStr))
+	if err != nil || len(raw) != 32 {
+		return
+	}
+	var h [32]byte
+	copy(h[:], raw)
+	s.adminKeyHash.Store(&h)
+}
+
+func (s *Server) isValidAdminKey(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if stored := s.adminKeyHash.Load(); stored != nil {
+		sum := sha256.Sum256([]byte(tok))
+		return subtle.ConstantTimeCompare(sum[:], stored[:]) == 1
+	}
+	return s.pki != nil && s.pki.AdminKey != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.pki.AdminKey)) == 1
+}
+
+func (s *Server) isNodeRevoked(ctx context.Context, node string) bool {
+	if s.clusterCache != nil {
+		if revoked, ready := s.clusterCache.isRevoked(node); ready {
+			return revoked
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	revoked, err := s.store.IsNodeRevoked(rctx, node)
+	return err != nil || revoked
+}
+
+func (s *Server) peerCertIdentity(r *http.Request) (nodeName string, isWorker bool, ok bool) {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+		return "", false, false
+	}
+	cn := r.TLS.VerifiedChains[0][0].Subject.CommonName
+	if name, found := strings.CutPrefix(cn, pki.WorkerCNPrefix); found {
+		if name == "" || s.isNodeRevoked(r.Context(), name) {
+			return "", false, false
+		}
+		return name, true, true
+	}
+	if cn == "" || s.isNodeRevoked(r.Context(), cn) {
+		return "", false, false
+	}
+	return cn, false, true
+}
+
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.pki.AdminKey)) != 1 {
+		if !s.isValidAdminKey(tok) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next(w, r)
+	}
+}
+
+// authControlPeer allows admin-key calls or mTLS-forwarded calls from an unrevoked control node.
+func (s *Server) authControlPeer(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if s.isValidAdminKey(tok) {
+			next(w, r)
+			return
+		}
+		if r.Header.Get("X-Cela-Forwarded") == "1" {
+			if _, isWorker, ok := s.peerCertIdentity(r); ok && !isWorker {
+				next(w, r)
+				return
+			}
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	}
 }
 
@@ -1364,7 +1484,7 @@ func (s *Server) forwardToNode(w http.ResponseWriter, r *http.Request, targetNam
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+s.pki.AdminKey)
+	// Authenticate inter-node calls via verified mTLS client certificates, never admin.key.
 	req.Header.Set("X-Cela-Forwarded", "1")
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		req.Header.Set("Content-Type", ct)
@@ -1426,6 +1546,7 @@ func (s *Server) handleAddGrant(w http.ResponseWriter, r *http.Request) {
 		Port:         spec.Port,
 		Secret:       strings.TrimSpace(spec.Secret),
 		AllowPrivate: spec.AllowPrivate,
+		TCP:          spec.TCP,
 		CreatedAt:    time.Now().UTC(),
 	}
 	g.ID = model.GrantID(g.Host, g.Port)
@@ -1720,11 +1841,23 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	if members, merr := s.store.ListMembers(ctx); merr == nil {
 		for _, m := range members {
 			if m.Name != "" && !live[m.Name] {
+				live[m.Name] = true
 				out = append(out, model.NodeRecord{
 					Name:     m.Name,
 					Role:     "control",
 					Status:   "down",
 					Draining: draining[m.Name],
+				})
+			}
+		}
+	}
+	if revoked, rerr := s.store.ListRevokedNodes(ctx); rerr == nil {
+		for name := range revoked {
+			if !live[name] {
+				out = append(out, model.NodeRecord{
+					Name:   name,
+					Role:   "worker",
+					Status: "revoked",
 				})
 			}
 		}
@@ -1788,14 +1921,16 @@ func (s *Server) handleDrainNode(w http.ResponseWriter, r *http.Request) {
 		}
 		timeout = d
 	}
-	ctx, cancel := storeCtx(r.Context())
-	err := s.store.SetNodeDraining(ctx, name, true)
-	cancel()
-	if err != nil {
-		writeStoreError(w, err, http.StatusInternalServerError)
-		return
+	if r.Header.Get("X-Cela-Forwarded") != "1" {
+		ctx, cancel := storeCtx(r.Context())
+		err := s.store.SetNodeDraining(ctx, name, true)
+		cancel()
+		if err != nil {
+			writeStoreError(w, err, http.StatusInternalServerError)
+			return
+		}
+		s.enqueueEvent(model.Event{Type: model.EventNodeDrained, Detail: "node=" + name})
 	}
-	s.enqueueEvent(model.Event{Type: model.EventNodeDrained, Detail: "node=" + name})
 	if name == s.cfg.Name {
 		s.drainLocal(r.Context(), timeout)
 		writeJSON(w, http.StatusOK, map[string]string{"node": name, "status": "drained"})
@@ -1806,6 +1941,77 @@ func (s *Server) handleDrainNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"node": name, "status": "draining"})
+}
+
+func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
+	if len(s.cfg.EtcdEndpoints) > 0 {
+		http.Error(w, "control node required", http.StatusForbidden)
+		return
+	}
+	name := r.PathValue("name")
+	if err := model.ValidateName(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := storeCtx(r.Context())
+	err := s.store.EnsureWorkerEtcdUser(ctx, name)
+	cancel()
+	if errors.Is(err, store.ErrNodeRevoked) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"node": name, "status": "registered"})
+}
+
+func (s *Server) handleRevokeNode(w http.ResponseWriter, r *http.Request) {
+	if len(s.cfg.EtcdEndpoints) > 0 {
+		http.Error(w, "control node required", http.StatusForbidden)
+		return
+	}
+	name := r.PathValue("name")
+	if err := model.ValidateName(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := storeCtx(r.Context())
+	err := s.store.RevokeNode(ctx, name)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	if s.clusterCache != nil {
+		s.clusterCache.markRevoked(name)
+	}
+	s.enqueueEvent(model.Event{Type: model.EventNodeRevoked, Detail: "node=" + name})
+	writeJSON(w, http.StatusOK, map[string]string{"node": name, "status": "revoked"})
+}
+
+func (s *Server) handleRotateAdminKey(w http.ResponseWriter, r *http.Request) {
+	if len(s.cfg.EtcdEndpoints) > 0 {
+		http.Error(w, "control node required", http.StatusForbidden)
+		return
+	}
+	newKey, err := pki.GenerateAdminKey()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	hashHex := sha256HexString(newKey)
+	ctx, cancel := storeCtx(r.Context())
+	err = s.store.PutAdminKeyHash(ctx, hashHex)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	s.setAdminKeyHashHex(hashHex)
+	s.enqueueEvent(model.Event{Type: model.EventAdminKeyRotated})
+	writeJSON(w, http.StatusOK, map[string]string{"admin_key": newKey})
 }
 
 func (s *Server) handleUncordonNode(w http.ResponseWriter, r *http.Request) {
@@ -1858,6 +2064,9 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	if revOff, rerr := s.store.GetRevOffset(rctx); rerr == nil {
 		s.revOffset.Store(revOff)
+	}
+	if h, herr := s.store.GetAdminKeyHash(rctx); herr == nil {
+		s.setAdminKeyHashHex(h)
 	}
 	rcancel()
 	_ = s.reloadPolicy(r.Context())

@@ -98,11 +98,15 @@ func cmdJoin(defaultCfgPath string, args []string) error {
 	}
 
 	for i := range workers {
-		if err := workers[i].issueCert(keys); err != nil {
+		w := workers[i]
+		if err := client.doJSON(context.Background(), http.MethodPost, "/v1/nodes/"+url.PathEscape(w.name)+"/register-worker", nil, nil); err != nil {
+			return fmt.Errorf("register worker %s: %w", w.name, err)
+		}
+		if err := workers[i].issueWorkerCert(keys); err != nil {
 			return err
 		}
-		w := workers[i]
-		spec := nodeInstallSpec{execStart: workerExecStart(w, etcdEndpoints), sandbox: true}
+		w = workers[i]
+		spec := nodeInstallSpec{execStart: workerExecStart(w, etcdEndpoints), sandbox: true, worker: true}
 		if err := installNode(w, keys, spec); err != nil {
 			return fmt.Errorf("install %s (%s): %w", w.name, w.target, err)
 		}

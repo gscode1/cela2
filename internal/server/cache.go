@@ -13,14 +13,16 @@ import (
 // clusterCache holds the watch-backed local copy of cluster metadata so reconcileOnce
 // and forwarded inbound HTTP requests avoid polling etcd.
 type clusterCache struct {
-	mu       sync.RWMutex
-	ready    bool
-	specs    map[string]model.Sandbox
-	statuses map[string]model.SandboxStatusRecord
-	states   map[string]model.SandboxStateRecord
-	claims   map[string]model.Claim
-	nodes    map[string]model.NodeRecord
-	draining map[string]bool
+	mu           sync.RWMutex
+	ready        bool
+	specs        map[string]model.Sandbox
+	statuses     map[string]model.SandboxStatusRecord
+	states       map[string]model.SandboxStateRecord
+	claims       map[string]model.Claim
+	nodes        map[string]model.NodeRecord
+	draining     map[string]bool
+	revoked      map[string]bool
+	adminKeyHash string
 }
 
 func newClusterCache() *clusterCache {
@@ -31,10 +33,15 @@ func newClusterCache() *clusterCache {
 		claims:   make(map[string]model.Claim),
 		nodes:    make(map[string]model.NodeRecord),
 		draining: make(map[string]bool),
+		revoked:  make(map[string]bool),
 	}
 }
 
 func (c *clusterCache) replace(snap store.ClusterSnapshot) {
+	revoked := snap.RevokedNodes
+	if revoked == nil {
+		revoked = make(map[string]bool)
+	}
 	c.mu.Lock()
 	c.specs = snap.Specs
 	c.statuses = snap.Statuses
@@ -42,6 +49,8 @@ func (c *clusterCache) replace(snap store.ClusterSnapshot) {
 	c.claims = snap.Claims
 	c.nodes = snap.Nodes
 	c.draining = snap.Draining
+	c.revoked = revoked
+	c.adminKeyHash = snap.AdminKeyHash
 	c.ready = true
 	c.mu.Unlock()
 }
@@ -66,6 +75,25 @@ func (c *clusterCache) isDraining(node string) (bool, bool) {
 		return false, false
 	}
 	return c.draining[node], true
+}
+
+func (c *clusterCache) isRevoked(node string) (bool, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.ready {
+		return false, false
+	}
+	return c.revoked[node], true
+}
+
+func (c *clusterCache) markRevoked(node string) {
+	c.mu.Lock()
+	if c.revoked == nil {
+		c.revoked = make(map[string]bool)
+	}
+	c.revoked[node] = true
+	delete(c.nodes, node)
+	c.mu.Unlock()
 }
 
 func (c *clusterCache) applyEvents(prefix string, events []*clientv3.Event) (wakeReconcile, drainingChanged bool) {
@@ -142,6 +170,19 @@ func (c *clusterCache) applyEvents(prefix string, events []*clientv3.Event) (wak
 			}
 			wakeReconcile = true
 			drainingChanged = true
+		case store.PrefixRevokedNodes:
+			if deleted {
+				delete(c.revoked, name)
+			} else {
+				c.revoked[name] = true
+				delete(c.nodes, name)
+			}
+		case store.KeyAdminKeyHash:
+			if deleted {
+				c.adminKeyHash = ""
+			} else {
+				c.adminKeyHash = strings.TrimSpace(string(ev.Kv.Value))
+			}
 		}
 	}
 	return wakeReconcile, drainingChanged

@@ -1026,6 +1026,7 @@ func TestInstallNode(t *testing.T) {
 	}{
 		{"upgrade", nodeInstallSpec{execStart: "/usr/local/bin/cela server --test-flag", sandbox: true}},
 		{"control-only", nodeInstallSpec{execStart: "/usr/local/bin/cela server --test-flag"}},
+		{"worker", nodeInstallSpec{execStart: "/usr/local/bin/cela server --test-flag", sandbox: true, worker: true}},
 		{"reset", nodeInstallSpec{execStart: "/usr/local/bin/cela server --test-flag", sandbox: true, reset: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1074,6 +1075,14 @@ func TestInstallNode(t *testing.T) {
 					if !strings.Contains(log, want) {
 						t.Errorf("sandbox unit missing %q", want)
 					}
+				}
+			}
+			if tt.spec.worker {
+				if strings.Contains(log, "/var/lib/cela/pki/ca.key.tmp") || strings.Contains(log, "/var/lib/cela/pki/admin.key.tmp") {
+					t.Error("worker install unexpectedly wrote ca.key or admin.key")
+				}
+				if !strings.Contains(log, "rm -f /var/lib/cela/pki/ca.key /var/lib/cela/pki/admin.key") {
+					t.Error("worker install did not remove leftover ca.key/admin.key")
 				}
 			}
 		})

@@ -70,16 +70,23 @@ func (s *Server) getGuestTransport() *http.Transport {
 	return s.guestTransport
 }
 
-// authInbound accepts the admin key or the scoped token of the sandbox in the path.
+// authInbound accepts the admin key, a verified peer node client cert on forwarded
+// calls, or the scoped token of the sandbox in the path.
 func (s *Server) authInbound(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || tok == "" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		tok, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if hasBearer && s.isValidAdminKey(tok) {
+			next(w, r)
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.pki.AdminKey)) == 1 {
-			next(w, r)
+		if r.Header.Get("X-Cela-Forwarded") == "1" {
+			if _, _, ok := s.peerCertIdentity(r); ok {
+				next(w, r)
+				return
+			}
+		}
+		if !hasBearer || tok == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		entry := s.matchInboundToken(r.Context(), r.PathValue("name"), tok)
@@ -373,7 +380,8 @@ func (s *Server) forwardHTTPToNode(w http.ResponseWriter, r *http.Request, apiUR
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			// The owner rewrites redirects against the host the client used.
 			pr.Out.Host = pr.In.Host
-			pr.Out.Header.Set("Authorization", "Bearer "+s.pki.AdminKey)
+			// Authenticate peer-forwarded requests with the node's mTLS client certificate.
+			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Set("X-Cela-Forwarded", "1")
 			pr.SetXForwarded()
 		},

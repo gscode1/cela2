@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"text/tabwriter"
@@ -72,6 +73,8 @@ func Run(args []string) error {
 		return cmdConfig(cfgPath, rest)
 	case "control":
 		return cmdControl(cfgPath, rest)
+	case "admin":
+		return cmdAdmin(cfgPath, rest)
 	}
 	run, ok := clusterCommands[cmd]
 	if !ok {
@@ -89,7 +92,7 @@ func Run(args []string) error {
 	return run(client, rest)
 }
 
-const usage = "usage: cela [--config path] <init|join|config|control|nodes|drain|uncordon|backup|apply|run|stop|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|version|server|sandbox>"
+const usage = "usage: cela [--config path] <init|join|config|control|admin|nodes|drain|uncordon|backup|apply|run|stop|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|version|server|sandbox>"
 
 // DefaultVersion returns the release tag embedded at build time, or "dev" for source builds.
 func DefaultVersion() string {
@@ -169,7 +172,7 @@ func cmdDelete(c *apiClient, args []string) error {
 }
 
 func cmdGrant(c *apiClient, args []string) error {
-	usage := errors.New("usage: cela grant <add|remove> <sandbox> <host> [--port 443] [--secret name] [--allow-private]")
+	usage := errors.New("usage: cela grant <add|remove> <sandbox> <host> [--port 443] [--secret name] [--allow-private] [--tcp]")
 	if len(args) < 3 {
 		return usage
 	}
@@ -178,6 +181,7 @@ func cmdGrant(c *apiClient, args []string) error {
 	port := fs.Int("port", 443, "destination port")
 	secret := fs.String("secret", "", "secret name")
 	allowPrivate := fs.Bool("allow-private", false, "allow RFC1918/ULA private LAN destination (loopback/IMDS remain blocked)")
+	tcp := fs.Bool("tcp", false, "allow raw non-TLS TCP tunnel (cannot be combined with --secret)")
 	if err := fs.Parse(args[3:]); err != nil {
 		return err
 	}
@@ -198,6 +202,7 @@ func cmdGrant(c *apiClient, args []string) error {
 			Port:         *port,
 			Secret:       *secret,
 			AllowPrivate: *allowPrivate,
+			TCP:          *tcp,
 		}, &g)
 		if err != nil {
 			return err
@@ -208,6 +213,9 @@ func cmdGrant(c *apiClient, args []string) error {
 		}
 		if g.AllowPrivate {
 			fmt.Print(" (allow_private=true)")
+		}
+		if g.TCP {
+			fmt.Print(" (tcp=true)")
 		}
 		fmt.Println()
 		return nil
@@ -239,10 +247,32 @@ func cmdSecret(c *apiClient, args []string) error {
 		if err := c.doJSON(context.Background(), http.MethodGet, "/v1/secrets", nil, &list); err != nil {
 			return err
 		}
+		hasScope := slices.ContainsFunc(list, func(s model.SecretMeta) bool {
+			return len(s.Methods) > 0 || s.PathPrefix != ""
+		})
 		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tHOST\tHEADER\tUPDATED")
+		if hasScope {
+			fmt.Fprintln(tw, "NAME\tHOST\tHEADER\tUPDATED\tSCOPE")
+		} else {
+			fmt.Fprintln(tw, "NAME\tHOST\tHEADER\tUPDATED")
+		}
 		for _, sec := range list {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", sec.Name, sec.Host, sec.Header, sec.UpdatedAt.Format(time.RFC3339))
+			if hasScope {
+				var parts []string
+				if len(sec.Methods) > 0 {
+					parts = append(parts, "methods="+strings.Join(sec.Methods, ","))
+				}
+				if sec.PathPrefix != "" {
+					parts = append(parts, "path="+sec.PathPrefix)
+				}
+				scope := strings.Join(parts, " ")
+				if scope == "" {
+					scope = "-"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", sec.Name, sec.Host, sec.Header, sec.UpdatedAt.Format(time.RFC3339), scope)
+			} else {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", sec.Name, sec.Host, sec.Header, sec.UpdatedAt.Format(time.RFC3339))
+			}
 		}
 		return tw.Flush()
 	case "delete":
@@ -264,7 +294,7 @@ func cmdSecret(c *apiClient, args []string) error {
 }
 
 func cmdSecretSet(c *apiClient, args []string) error {
-	usage := errors.New("usage: cela secret set <name> --host <host> --header <header>")
+	usage := errors.New("usage: cela secret set <name> --host <host> --header <header> [--methods GET,POST] [--path-prefix /v1/]")
 	if len(args) == 0 {
 		return usage
 	}
@@ -272,6 +302,8 @@ func cmdSecretSet(c *apiClient, args []string) error {
 	fs := flag.NewFlagSet("secret set", flag.ContinueOnError)
 	host := fs.String("host", "", "locked destination host")
 	header := fs.String("header", "", "HTTP header name")
+	methodsFlag := fs.String("methods", "", "comma-separated allowed HTTP methods (optional)")
+	pathPrefix := fs.String("path-prefix", "", "allowed URL path prefix starting with '/' (optional)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -280,6 +312,14 @@ func cmdSecretSet(c *apiClient, args []string) error {
 	}
 	if *host == "" || *header == "" {
 		return errors.New("--host and --header are required")
+	}
+	var methods []string
+	if strings.TrimSpace(*methodsFlag) != "" {
+		for m := range strings.SplitSeq(*methodsFlag, ",") {
+			if m = strings.TrimSpace(m); m != "" {
+				methods = append(methods, m)
+			}
+		}
 	}
 	var val string
 	if term.IsTerminal(int(os.Stdin.Fd())) {
@@ -302,10 +342,12 @@ func cmdSecretSet(c *apiClient, args []string) error {
 	}
 	var meta model.SecretMeta
 	err := c.doJSON(context.Background(), http.MethodPost, "/v1/secrets", model.Secret{
-		Name:   name,
-		Host:   *host,
-		Header: *header,
-		Value:  val,
+		Name:       name,
+		Host:       *host,
+		Header:     *header,
+		Value:      val,
+		Methods:    methods,
+		PathPrefix: *pathPrefix,
 	}, &meta)
 	if err != nil {
 		return err
@@ -462,8 +504,19 @@ func cmdList(c *apiClient, _ []string) error {
 }
 
 func cmdNodes(c *apiClient, args []string) error {
-	if len(args) != 0 {
-		return errors.New("usage: cela nodes")
+	if len(args) > 0 {
+		if len(args) == 2 && args[0] == "revoke" {
+			name := args[1]
+			if err := model.ValidateName(name); err != nil {
+				return err
+			}
+			if err := c.doJSON(context.Background(), http.MethodPost, "/v1/nodes/"+url.PathEscape(name)+"/revoke", nil, nil); err != nil {
+				return err
+			}
+			fmt.Printf("revoked node: %s\n", name)
+			return nil
+		}
+		return errors.New("usage: cela nodes [revoke <node>]")
 	}
 	var list []model.NodeRecord
 	if err := c.doJSON(context.Background(), http.MethodGet, "/v1/nodes", nil, &list); err != nil {
