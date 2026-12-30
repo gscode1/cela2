@@ -103,6 +103,78 @@ func GenerateCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, error) 
 	return cert, key, certPEM, keyPEM, nil
 }
 
+// CertHolder serves a node TLS certificate that can be renewed in place without restarting.
+type CertHolder struct {
+	mu       sync.RWMutex
+	cert     tls.Certificate
+	leaf     *x509.Certificate
+	certPath string
+	keyPath  string
+	caCert   *x509.Certificate
+	caKey    *ecdsa.PrivateKey
+	hostSANs []string
+}
+
+func NewCertHolder(bundle *Bundle, hostSANs []string) (*CertHolder, error) {
+	leaf, err := x509.ParseCertificate(bundle.ServerCert.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	return &CertHolder{
+		cert:     bundle.ServerCert,
+		leaf:     leaf,
+		certPath: filepath.Join(bundle.Dir, "server.crt"),
+		keyPath:  filepath.Join(bundle.Dir, "server.key"),
+		caCert:   bundle.CACert,
+		caKey:    bundle.CAKey,
+		hostSANs: slices.Clone(hostSANs),
+	}, nil
+}
+
+func (h *CertHolder) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	h.mu.RLock()
+	c := h.cert
+	h.mu.RUnlock()
+	return &c, nil
+}
+
+func (h *CertHolder) GetClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	h.mu.RLock()
+	c := h.cert
+	h.mu.RUnlock()
+	return &c, nil
+}
+
+func (h *CertHolder) NotAfter() time.Time {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.leaf.NotAfter
+}
+
+// RenewIfNeeded reissues the node certificate when within renewBefore of expiry.
+func (h *CertHolder) RenewIfNeeded() (bool, error) {
+	h.mu.RLock()
+	if h.caKey == nil || time.Until(h.leaf.NotAfter) > renewBefore {
+		h.mu.RUnlock()
+		return false, nil
+	}
+	h.mu.RUnlock()
+
+	cert, err := loadOrCreateServerCert(h.certPath, h.keyPath, h.caCert, h.caKey, h.hostSANs)
+	if err != nil {
+		return false, err
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return false, err
+	}
+	h.mu.Lock()
+	h.cert = cert
+	h.leaf = leaf
+	h.mu.Unlock()
+	return true, nil
+}
+
 // IssueNodeCert signs a dual-purpose server/client cert for a cluster node.
 func IssueNodeCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName string, hostSANs []string) (certPEM, keyPEM []byte, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

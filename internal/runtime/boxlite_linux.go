@@ -30,6 +30,7 @@ const (
 
 type BoxLiteConfig struct {
 	HomeDir    string
+	LogDir     string
 	KernelPath string
 }
 
@@ -48,6 +49,7 @@ type managedBox struct {
 
 type BoxLiteRuntime struct {
 	rt         *boxlite.Runtime
+	logDir     string
 	kernelPath string
 	mu         sync.Mutex
 	boxes      map[string]*managedBox
@@ -62,6 +64,10 @@ func NewBoxLite(cfg BoxLiteConfig) (*BoxLiteRuntime, error) {
 	if err := os.MkdirAll(cfg.HomeDir, 0o755); err != nil {
 		return nil, err
 	}
+	logDir := cfg.LogDir
+	if logDir == "" {
+		logDir = filepath.Join(filepath.Dir(cfg.HomeDir), "logs")
+	}
 	opts := []boxlite.RuntimeOption{boxlite.WithHomeDir(cfg.HomeDir)}
 	if cfg.KernelPath != "" {
 		opts = append(opts, boxlite.WithExperimentalFeatures("custom-kernel"))
@@ -72,6 +78,7 @@ func NewBoxLite(cfg BoxLiteConfig) (*BoxLiteRuntime, error) {
 	}
 	return &BoxLiteRuntime{
 		rt:         rt,
+		logDir:     logDir,
 		kernelPath: cfg.KernelPath,
 		boxes:      make(map[string]*managedBox),
 		starting:   make(map[string]chan struct{}),
@@ -149,6 +156,9 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 		boxlite.WithNetwork(network),
 		boxlite.WithAutoDeleteInterval(0),
 	}
+	if req.DiskGB > 0 {
+		opts = append(opts, boxlite.WithDiskSize(req.DiskGB))
+	}
 	for k, v := range req.Env {
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
@@ -192,18 +202,23 @@ func (r *BoxLiteRuntime) Start(ctx context.Context, req StartRequest) (string, e
 		return "", fmt.Errorf("apply cgroup memory.max: %w", err)
 	}
 
+	logs := newLogBuffer(maxLogBytes)
+	if lf, lerr := OpenRotatingLog(r.logDir, req.Name, maxLogBytes); lerr == nil {
+		logs.file = lf
+	}
 	mb := &managedBox{
 		name:    req.Name,
 		box:     box,
 		id:      box.ID(),
 		port:    req.Port,
-		logs:    newLogBuffer(maxLogBytes),
+		logs:    logs,
 		running: true,
 		done:    make(chan struct{}),
 	}
 	r.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		r.mu.Unlock()
+		mb.logs.closeSubscribers()
 		r.discard(req.Name, box)
 		return "", err
 	}
@@ -393,6 +408,31 @@ func (r *BoxLiteRuntime) stopTracked(ctx context.Context, name string) error {
 	return nil
 }
 
+// Signal delivers a Unix signal to the sandbox's main execution without claiming its logs.
+func (r *BoxLiteRuntime) Signal(ctx context.Context, name string, sig int) error {
+	r.mu.Lock()
+	mb, ok := r.boxes[name]
+	r.mu.Unlock()
+	if !ok {
+		return ErrBoxNotFound
+	}
+	list, err := mb.box.Executions().List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ex := range list {
+		if ex.IsMainSession {
+			handle, err := mb.box.Executions().Get(ctx, ex.ExecutionID)
+			if err != nil {
+				return err
+			}
+			defer handle.Close()
+			return handle.Signal(ctx, sig)
+		}
+	}
+	return errors.New("main execution not found")
+}
+
 func (r *BoxLiteRuntime) Exec(ctx context.Context, name string, cmd string, args []string) (ExecResult, error) {
 	r.mu.Lock()
 	mb, ok := r.boxes[name]
@@ -484,7 +524,14 @@ func (r *BoxLiteRuntime) Logs(ctx context.Context, name string, follow bool, w i
 	mb, ok := r.boxes[name]
 	r.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("sandbox %q not found", name)
+		found, err := ReadPersistedLogs(r.logDir, name, w)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrBoxNotFound
+		}
+		return nil
 	}
 	if !follow {
 		_, err := w.Write(mb.logs.snapshot())
@@ -645,6 +692,7 @@ type logBuffer struct {
 	max    int
 	buf    []byte              // up to 2*max bytes, so that trimming is amortized O(1)
 	subs   map[chan []byte]int // chunks dropped since the follower last had room
+	file   *RotatingLogFile
 	closed bool
 }
 
@@ -658,6 +706,7 @@ func (l *logBuffer) Write(p []byte) (int, error) {
 	}
 	cp := append([]byte(nil), p...)
 	l.mu.Lock()
+	f := l.file
 	l.buf = append(l.buf, cp...)
 	if len(l.buf) > 2*l.max {
 		l.buf = l.buf[:copy(l.buf, l.tail())]
@@ -679,6 +728,9 @@ func (l *logBuffer) Write(p []byte) (int, error) {
 		l.subs[ch] = dropped
 	}
 	l.mu.Unlock()
+	if f != nil {
+		_, _ = f.Write(cp)
+	}
 	return len(p), nil
 }
 
@@ -719,11 +771,13 @@ func (l *logBuffer) subscribe() ([]byte, <-chan []byte, func()) {
 
 func (l *logBuffer) closeSubscribers() {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
+		l.mu.Unlock()
 		return
 	}
 	l.closed = true
+	f := l.file
+	l.file = nil
 	for ch, dropped := range l.subs {
 		if dropped > 0 {
 			ch <- droppedNotice(dropped)
@@ -731,4 +785,8 @@ func (l *logBuffer) closeSubscribers() {
 		close(ch)
 	}
 	l.subs = make(map[chan []byte]int)
+	l.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
 }

@@ -24,6 +24,7 @@ type StartRequest struct {
 	OCIDir    string            `json:"oci_dir"`
 	CPU       float64           `json:"cpu"`
 	MemoryMiB int               `json:"memory_mib"`
+	DiskGB    int               `json:"disk_gb,omitempty"`
 	Env       map[string]string `json:"env,omitempty"`
 	Cmd       []string          `json:"cmd,omitempty"`
 	Mounts    []Mount           `json:"mounts,omitempty"`
@@ -47,6 +48,7 @@ type BoxStatus struct {
 type Runtime interface {
 	Start(ctx context.Context, req StartRequest) (string, error)
 	Stop(ctx context.Context, name string) error
+	Signal(ctx context.Context, name string, sig int) error
 	Exec(ctx context.Context, name string, cmd string, args []string) (ExecResult, error)
 	Logs(ctx context.Context, name string, follow bool, w io.Writer) error
 	Dial(ctx context.Context, name string) (net.Conn, error)

@@ -55,6 +55,7 @@ func runNodeCommand(cmd string, args []string) error {
 		advertiseURL := fs.String("advertise-url", "", "node API URL advertised to peers (e.g. https://192.168.7.69:8443)")
 		peerURL := fs.String("peer-url", "", "embedded etcd peer URL (e.g. https://192.168.7.69:2380)")
 		initialCluster := fs.String("initial-cluster", "", "embedded etcd initial-cluster string")
+		clusterState := fs.String("cluster-state", "new", "embedded etcd cluster state (new or existing)")
 		peerTLS := fs.Bool("peer-tls", false, "enable mTLS for embedded etcd peer traffic")
 		etcdClientURL := fs.String("etcd-client-url", "", "embedded etcd mTLS client listener URL for worker nodes (e.g. https://192.168.7.69:2379)")
 		etcdEndpoints := fs.String("etcd-endpoints", "", "comma-separated etcd client URLs of the control nodes; runs this node as a worker without embedded etcd")
@@ -89,6 +90,7 @@ func runNodeCommand(cmd string, args []string) error {
 			AdvertiseURL:     *advertiseURL,
 			PeerURL:          *peerURL,
 			InitialCluster:   *initialCluster,
+			ClusterState:     *clusterState,
 			PeerTLS:          *peerTLS,
 			EtcdClientURL:    *etcdClientURL,
 			EtcdEndpoints:    endpoints,
@@ -113,6 +115,7 @@ func runNodeCommand(cmd string, args []string) error {
 		proxySock := fs.String("proxy-sock", "/run/cela/proxy.sock", "host proxy Unix socket path")
 		bridgeAddr := fs.String("bridge-addr", "127.0.0.1:3128", "private loopback bridge address")
 		homeDir := fs.String("home-dir", "/var/lib/cela/boxlite", "BoxLite home directory")
+		logDir := fs.String("log-dir", "/var/lib/cela/logs", "persisted sandbox log directory")
 		kernelPath := fs.String("kernel-path", "/var/lib/cela/krunfw-Image-arm64", "raw ARM64 kernel Image path")
 		skipNetCheck := fs.Bool("skip-net-check", false, "skip loopback-only check")
 		if err := fs.Parse(args); err != nil {
@@ -123,6 +126,7 @@ func runNodeCommand(cmd string, args []string) error {
 			ProxySocket:   *proxySock,
 			BridgeAddr:    *bridgeAddr,
 			HomeDir:       *homeDir,
+			LogDir:        *logDir,
 			KernelPath:    *kernelPath,
 			SkipNetCheck:  *skipNetCheck,
 		})

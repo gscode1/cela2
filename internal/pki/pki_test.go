@@ -269,3 +269,49 @@ func TestLoadSecretsKey(t *testing.T) {
 		}
 	}
 }
+
+func TestCertHolderRenewIfNeeded(t *testing.T) {
+	dir := t.TempDir()
+	b, err := EnsurePKI(dir, []string{"10.0.0.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeServerCert(t, dir, b.CACert, b.CAKey, 20*24*time.Hour)
+	b, err = EnsurePKI(dir, []string{"10.0.0.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// EnsurePKI already renewed it; now force a near-expiry cert directly in holder.
+	writeServerCert(t, dir, b.CACert, b.CAKey, 20*24*time.Hour)
+	near, err := loadOrCreateServerCert(filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key"), b.CACert, b.CAKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Confirm fresh holder skips renewal.
+	b.ServerCert = near
+	holder, err := NewCertHolder(b, []string{"10.0.0.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewed, err := holder.RenewIfNeeded(); err != nil || renewed {
+		t.Fatalf("fresh cert renewed=%v err=%v", renewed, err)
+	}
+	if time.Until(holder.NotAfter()) <= renewBefore {
+		t.Fatalf("unexpected NotAfter: %v", holder.NotAfter())
+	}
+	// Backdate leaf to simulate crossing renewBefore while running.
+	oldCertPEM := writeServerCert(t, dir, b.CACert, b.CAKey, 10*24*time.Hour)
+	oldLeaf, _ := parseCertPEM(oldCertPEM)
+	holder.leaf = oldLeaf
+	renewed, err := holder.RenewIfNeeded()
+	if err != nil || !renewed {
+		t.Fatalf("near-expiry RenewIfNeeded = %v, %v", renewed, err)
+	}
+	if time.Until(holder.NotAfter()) <= renewBefore {
+		t.Fatalf("NotAfter not extended: %v", holder.NotAfter())
+	}
+	got, err := holder.GetCertificate(nil)
+	if err != nil || len(got.Certificate) == 0 {
+		t.Fatalf("GetCertificate failed: %v", err)
+	}
+}
