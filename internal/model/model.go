@@ -41,6 +41,8 @@ const (
 	EventTokenCreated       = "token.created"
 	EventTokenRevoked       = "token.revoked"
 	EventNodeDrained        = "node.drained"
+	EventNodeRevoked        = "node.revoked"
+	EventAdminKeyRotated    = "admin.key_rotated"
 	EventEgressAllowed      = "egress.allowed"
 	EventEgressBlocked      = "egress.blocked"
 	EventEgressRevoked      = "egress.revoked"
@@ -150,32 +152,39 @@ type Grant struct {
 	Port          int       `json:"port"`
 	Secret        string    `json:"secret,omitempty"`
 	AllowPrivate  bool      `json:"allow_private,omitempty"`
+	TCP           bool      `json:"tcp,omitempty"`
 	ManagedByYAML bool      `json:"managed_by_yaml,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
 type Secret struct {
-	Name      string    `json:"name"`
-	Host      string    `json:"host"`
-	Header    string    `json:"header"`
-	Value     string    `json:"value"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Name       string    `json:"name"`
+	Host       string    `json:"host"`
+	Header     string    `json:"header"`
+	Value      string    `json:"value"`
+	Methods    []string  `json:"methods,omitempty"`
+	PathPrefix string    `json:"path_prefix,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // SecretMeta describes a stored secret without its value.
 type SecretMeta struct {
-	Name      string    `json:"name"`
-	Host      string    `json:"host"`
-	Header    string    `json:"header"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Name       string    `json:"name"`
+	Host       string    `json:"host"`
+	Header     string    `json:"header"`
+	Methods    []string  `json:"methods,omitempty"`
+	PathPrefix string    `json:"path_prefix,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 func (s Secret) Meta() SecretMeta {
 	return SecretMeta{
-		Name:      s.Name,
-		Host:      s.Host,
-		Header:    s.Header,
-		UpdatedAt: s.UpdatedAt,
+		Name:       s.Name,
+		Host:       s.Host,
+		Header:     s.Header,
+		Methods:    s.Methods,
+		PathPrefix: s.PathPrefix,
+		UpdatedAt:  s.UpdatedAt,
 	}
 }
 
@@ -283,6 +292,7 @@ type GrantSpec struct {
 	Port         int    `yaml:"port" json:"port,omitempty"`
 	Secret       string `yaml:"secret" json:"secret,omitempty"`
 	AllowPrivate bool   `yaml:"allow_private" json:"allow_private,omitempty"`
+	TCP          bool   `yaml:"tcp" json:"tcp,omitempty"`
 }
 
 var (
@@ -538,14 +548,19 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 		if seen[id] {
 			return Sandbox{}, nil, fmt.Errorf("duplicate grant %s", id)
 		}
+		secretName := strings.TrimSpace(gs.Secret)
+		if gs.TCP && secretName != "" {
+			return Sandbox{}, nil, fmt.Errorf("grant %s: tcp cannot be combined with secret", id)
+		}
 		seen[id] = true
 		grants = append(grants, Grant{
 			ID:            id,
 			Sandbox:       m.Sandbox,
 			Host:          host,
 			Port:          port,
-			Secret:        strings.TrimSpace(gs.Secret),
+			Secret:        secretName,
 			AllowPrivate:  gs.AllowPrivate,
+			TCP:           gs.TCP,
 			ManagedByYAML: true,
 			CreatedAt:     now,
 		})

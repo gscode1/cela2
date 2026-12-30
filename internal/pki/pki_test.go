@@ -315,3 +315,77 @@ func TestCertHolderRenewIfNeeded(t *testing.T) {
 		t.Fatalf("GetCertificate failed: %v", err)
 	}
 }
+
+func TestEgressCAWorkerPKIAndRoleCerts(t *testing.T) {
+	dir := t.TempDir()
+	b, err := EnsurePKI(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec1, _, pem1, err := EnsureEgressCA(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ec1.Equal(b.CACert) {
+		t.Fatal("egress CA must be distinct from cluster CA")
+	}
+	ec2, _, pem2, err := EnsureEgressCA(dir)
+	if err != nil || !ec2.Equal(ec1) || !bytes.Equal(pem1, pem2) {
+		t.Fatalf("egress CA changed on reload: err=%v", err)
+	}
+
+	ctrlCertPEM, ctrlKeyPEM, err := IssueControlCert(b.CACert, b.CAKey, "ctrl-1", []string{"10.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlPath := filepath.Join(t.TempDir(), "ctrl.crt")
+	if err := os.WriteFile(ctrlPath, ctrlCertPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !CertHasDNSName(ctrlPath, ControlPeerHostname) {
+		t.Fatal("control cert missing ControlPeerHostname SAN")
+	}
+	_ = ctrlKeyPEM
+
+	workerCertPEM, workerKeyPEM, err := IssueWorkerCert(b.CACert, b.CAKey, "w1", []string{"10.0.0.2", ControlPeerHostname})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workerDir, "ca.crt"), b.CACertPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerDir, "server.crt"), workerCertPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerDir, "server.key"), workerKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wCert, err := parseCertPEM(workerCertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wCert.Subject.CommonName != WorkerCNPrefix+"w1" {
+		t.Fatalf("worker CN = %q, want %q", wCert.Subject.CommonName, WorkerCNPrefix+"w1")
+	}
+	if CertHasDNSName(filepath.Join(workerDir, "server.crt"), ControlPeerHostname) {
+		t.Fatal("worker cert must not carry ControlPeerHostname")
+	}
+	wb, err := LoadWorkerPKI(workerDir)
+	if err != nil || wb.CAKey != nil || wb.AdminKey != "" {
+		t.Fatalf("LoadWorkerPKI: err=%v hasCAKey=%v adminLen=%d", err, wb.CAKey != nil, len(wb.AdminKey))
+	}
+	_ = os.Remove(filepath.Join(workerDir, "server.key"))
+	if _, err := LoadWorkerPKI(workerDir); err == nil {
+		t.Fatal("expected LoadWorkerPKI to fail when server.key is missing")
+	}
+
+	pw1, err := DeriveEtcdRootPassword(b.CAKey)
+	if err != nil || len(pw1) != 64 {
+		t.Fatalf("DeriveEtcdRootPassword: len=%d err=%v", len(pw1), err)
+	}
+	pw2, err := DeriveEtcdRootPassword(b.CAKey)
+	if err != nil || pw1 != pw2 {
+		t.Fatalf("DeriveEtcdRootPassword not deterministic")
+	}
+}

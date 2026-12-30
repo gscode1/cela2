@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"crypto/tls"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
@@ -212,6 +213,49 @@ func TestNodes(t *testing.T) {
 	}
 	if got := strings.Join(*requests, ", "); got != "GET /v1/nodes" {
 		t.Errorf("requests = %q", got)
+	}
+}
+
+func TestNodesRevokeAdminRotateGrantTCPAndSecretScope(t *testing.T) {
+	c, requests := startAPI(t, http.StatusOK, `{"node":"w1","status":"revoked"}`)
+	out, err := captureStdout(t, func() error { return cmdNodes(c, []string{"revoke", "w1"}) })
+	if err != nil || out != "revoked node: w1\n" || strings.Join(*requests, ",") != "POST /v1/nodes/w1/revoke" {
+		t.Fatalf("nodes revoke: out=%q reqs=%v err=%v", out, *requests, err)
+	}
+
+	var gotKey string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/rotate-key" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		gotKey = strings.Repeat("c", 64)
+		_, _ = w.Write([]byte(`{"admin_key":"` + gotKey + `"}`))
+	}))
+	defer srv.Close()
+	cfgPath := writeConfig(t, Config{
+		Endpoints: []string{srv.URL},
+		CACert:    string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})),
+		AdminKey:  strings.Repeat("a", 64),
+	})
+	rotOut, err := captureStdout(t, func() error { return cmdAdmin(cfgPath, []string{"rotate-key"}) })
+	if err != nil || strings.Contains(rotOut, gotKey) || !strings.Contains(rotOut, "updated "+cfgPath) {
+		t.Fatalf("admin rotate-key: out=%q err=%v", rotOut, err)
+	}
+	updated, err := loadConfig(cfgPath)
+	if err != nil || updated.AdminKey != gotKey {
+		t.Fatalf("rotated config mismatch: %+v err=%v", updated, err)
+	}
+
+	gc, greqs := startAPI(t, http.StatusOK, `{"id":"db.example.com:5432","sandbox":"box","host":"db.example.com","port":5432,"tcp":true}`)
+	gout, err := captureStdout(t, func() error { return cmdGrant(gc, []string{"add", "box", "db.example.com", "--port", "5432", "--tcp"}) })
+	if err != nil || !strings.Contains(gout, "(tcp=true)") || len(*greqs) != 1 {
+		t.Fatalf("grant add --tcp: out=%q reqs=%v err=%v", gout, *greqs, err)
+	}
+
+	sc, _ := startAPI(t, http.StatusOK, `[{"name":"api","host":"api.example.com","header":"Authorization","methods":["GET","POST"],"path_prefix":"/v1/","updated_at":"2026-12-27T10:00:00Z"}]`)
+	sout, err := captureStdout(t, func() error { return cmdSecret(sc, []string{"list"}) })
+	if err != nil || !strings.Contains(sout, "SCOPE") || !strings.Contains(sout, "methods=GET,POST path=/v1/") {
+		t.Fatalf("secret list scoped: out=%q err=%v", sout, err)
 	}
 }
 

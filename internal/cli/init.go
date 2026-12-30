@@ -349,6 +349,14 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	}
 
 	liveNodes := activeNodes()
+	// Keep a rotated admin key if the local config already belongs to this cluster.
+	if hasExistingEtcd && keys.caCert != nil {
+		if existingCfg, err := loadConfig(*cfgPath); err == nil {
+			if ca, cerr := configCA(existingCfg); cerr == nil && ca.Equal(keys.caCert) && existingCfg.AdminKey != "" {
+				keys.adminKey = existingCfg.AdminKey
+			}
+		}
+	}
 	if hasExistingEtcd {
 		drainClient, _ := newClient(Config{
 			Endpoints: endpoints,
@@ -598,9 +606,18 @@ func describeCluster(initialCluster string) string {
 
 func (n *initNode) issueCert(keys *clusterKeys) error {
 	var err error
-	n.cert, n.key, err = pki.IssueNodeCert(keys.caCert, keys.caKey, n.name, []string{n.host})
+	n.cert, n.key, err = pki.IssueControlCert(keys.caCert, keys.caKey, n.name, []string{n.host})
 	if err != nil {
 		return fmt.Errorf("issue cert for %s: %w", n.name, err)
+	}
+	return nil
+}
+
+func (n *initNode) issueWorkerCert(keys *clusterKeys) error {
+	var err error
+	n.cert, n.key, err = pki.IssueWorkerCert(keys.caCert, keys.caKey, n.name, []string{n.host})
+	if err != nil {
+		return fmt.Errorf("issue worker cert for %s: %w", n.name, err)
 	}
 	return nil
 }
@@ -869,6 +886,7 @@ func checkRemoteHost(target string, requireSandbox, acceptHostKeys bool) (name, 
 type nodeInstallSpec struct {
 	execStart    string // of cela.service
 	sandbox      bool   // also install cela-sandbox.service
+	worker       bool   // omit ca.key and admin.key (least-privilege worker)
 	reset        bool   // stop the services and wipe all data first
 	stageOnly    bool   // keep the new binary staged until restartNode swaps it in
 	clusterState string // optional "existing" for member replacement
@@ -952,17 +970,25 @@ func installNodeStaged(n *initNode, keys *clusterKeys, spec nodeInstallSpec) err
 	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.crt", keys.caCertPEM, "0644", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.key", keys.caKeyPEM, "0600", n.useSudo, n.acceptHostKeys); err != nil {
-		return err
-	}
 	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.crt", n.cert, "0644", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
 	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.key", n.key, "0600", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/admin.key", []byte(keys.adminKey+"\n"), "0600", n.useSudo, n.acceptHostKeys); err != nil {
-		return err
+	if spec.worker {
+		// Remove any cluster root keys left by pre-Phase-4 worker installs.
+		rmCmd := sudoPrefix(n.useSudo) + "rm -f /var/lib/cela/pki/ca.key /var/lib/cela/pki/admin.key"
+		if err := sshRun(n.target, rmCmd, nil, n.acceptHostKeys); err != nil {
+			return err
+		}
+	} else {
+		if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.key", keys.caKeyPEM, "0600", n.useSudo, n.acceptHostKeys); err != nil {
+			return err
+		}
+		if err := sshWriteFile(n.target, "/var/lib/cela/pki/admin.key", []byte(keys.adminKey+"\n"), "0600", n.useSudo, n.acceptHostKeys); err != nil {
+			return err
+		}
 	}
 	if err := sshWriteFile(n.target, "/etc/cela/secrets.key", []byte(keys.secretsKey+"\n"), "0600", n.useSudo, n.acceptHostKeys); err != nil {
 		return err

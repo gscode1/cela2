@@ -262,3 +262,46 @@ func cmdControl(defaultCfgPath string, args []string) error {
 	fmt.Printf("initial_cluster=%s\n", resp.InitialCluster)
 	return nil
 }
+
+// cmdAdmin handles admin-level operations such as rotating the cluster admin API key.
+func cmdAdmin(defaultCfgPath string, args []string) error {
+	const usage = "usage: cela admin rotate-key [--config path]"
+	if len(args) == 0 || args[0] != "rotate-key" {
+		return errors.New(usage)
+	}
+	fs := flag.NewFlagSet("admin rotate-key", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultCfgPath, "path to laptop config YAML")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New(usage)
+	}
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config %s: %w", *cfgPath, err)
+	}
+	client, err := newClient(cfg)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		AdminKey string `json:"admin_key"`
+	}
+	if err := client.doJSON(context.Background(), http.MethodPost, "/v1/admin/rotate-key", nil, &resp); err != nil {
+		return err
+	}
+	if resp.AdminKey == "" {
+		return errors.New("server returned empty admin key")
+	}
+	cfg.AdminKey = resp.AdminKey
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if err := writePrivateFile(*cfgPath, raw); err != nil {
+		return err
+	}
+	fmt.Printf("admin key rotated; updated %s\n", *cfgPath)
+	return nil
+}

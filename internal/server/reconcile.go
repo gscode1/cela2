@@ -77,6 +77,9 @@ func (s *Server) watchCluster(ctx context.Context) {
 			}
 			s.clusterCache.replace(snap)
 			s.draining.Store(snap.Draining[s.cfg.Name])
+			if snap.AdminKeyHash != "" {
+				s.setAdminKeyHashHex(snap.AdminKeyHash)
+			}
 			if !s.cfg.ControlOnly {
 				s.wakeReconcile()
 			}
@@ -97,6 +100,8 @@ func (s *Server) consumeClusterWatches(ctx context.Context, startRev int64) bool
 	clCh := s.store.WatchPrefixFromRev(wctx, store.PrefixClaims, startRev)
 	ndCh := s.store.WatchPrefixFromRev(wctx, store.PrefixNodes, startRev)
 	drCh := s.store.WatchPrefixFromRev(wctx, store.PrefixDrain, startRev)
+	rvCh := s.store.WatchPrefixFromRev(wctx, store.PrefixRevokedNodes, startRev)
+	akCh := s.store.WatchPrefixFromRev(wctx, store.KeyAdminKeyHash, startRev)
 
 	resync := time.NewTimer(clusterResyncInterval)
 	defer resync.Stop()
@@ -122,11 +127,22 @@ func (s *Server) consumeClusterWatches(ctx context.Context, startRev int64) bool
 			prefix = store.PrefixNodes
 		case resp, ok = <-drCh:
 			prefix = store.PrefixDrain
+		case resp, ok = <-rvCh:
+			prefix = store.PrefixRevokedNodes
+		case resp, ok = <-akCh:
+			prefix = store.KeyAdminKeyHash
 		}
 		if !ok || resp.Canceled || resp.Err() != nil {
 			return false
 		}
 		wake, drainingChanged := s.clusterCache.applyEvents(prefix, resp.Events)
+		if prefix == store.KeyAdminKeyHash {
+			for _, ev := range resp.Events {
+				if ev.Type != clientv3.EventTypeDelete {
+					s.setAdminKeyHashHex(strings.TrimSpace(string(ev.Kv.Value)))
+				}
+			}
+		}
 		if drainingChanged {
 			if draining, ready := s.clusterCache.isDraining(s.cfg.Name); ready {
 				s.draining.Store(draining)

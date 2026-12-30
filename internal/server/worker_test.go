@@ -87,6 +87,11 @@ func freeAddr(t *testing.T) string {
 // nodeConfig prepares the directories of a node, with the PKI of the cluster installed.
 func (c *testCluster) nodeConfig(t *testing.T, name string) Config {
 	t.Helper()
+	return c.nodeConfigWithRole(t, name, false)
+}
+
+func (c *testCluster) nodeConfigWithRole(t *testing.T, name string, worker bool) Config {
+	t.Helper()
 	// t.TempDir paths can exceed the unix socket length limit.
 	runDir, err := os.MkdirTemp("/tmp", "c2run-*")
 	if err != nil {
@@ -94,7 +99,29 @@ func (c *testCluster) nodeConfig(t *testing.T, name string) Config {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
 	dataDir := t.TempDir()
-	if err := os.CopyFS(filepath.Join(dataDir, "pki"), os.DirFS(c.bundle.Dir)); err != nil {
+	pkiDir := filepath.Join(dataDir, "pki")
+	if err := os.MkdirAll(pkiDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var certPEM, keyPEM []byte
+	if worker {
+		if err := os.WriteFile(filepath.Join(pkiDir, "ca.crt"), c.bundle.CACertPEM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		certPEM, keyPEM, err = pki.IssueWorkerCert(c.bundle.CACert, c.bundle.CAKey, name, []string{"127.0.0.1"})
+	} else {
+		if err := os.CopyFS(pkiDir, os.DirFS(c.bundle.Dir)); err != nil {
+			t.Fatal(err)
+		}
+		certPEM, keyPEM, err = pki.IssueControlCert(c.bundle.CACert, c.bundle.CAKey, name, []string{"127.0.0.1"})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkiDir, "server.crt"), certPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkiDir, "server.key"), keyPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Keeps Run from downloading a kernel on linux/arm64.
@@ -141,9 +168,11 @@ func (c *testCluster) start(t *testing.T, cfg Config) {
 	})
 }
 
-// openStore connects to the etcd of a control node the way a worker does.
+// openStore connects to the etcd of a control node using a registered worker certificate.
 func (c *testCluster) openStore(t *testing.T, endpoint string) *store.Store {
 	t.Helper()
+	// This helper runs after control starts; caller must have registered "worker-test" or
+	// pass control's API. Fall back to control's ServerCert when running without worker RBAC.
 	st, err := store.Open(store.Config{
 		Endpoints:      []string{endpoint},
 		SecretsKeyFile: c.secretsKey,
@@ -215,10 +244,13 @@ func applyLocalImage(t *testing.T, st *store.Store, name string) {
 	}
 }
 
-// startWorker starts "worker-1" with a fake sandboxd that knows the logs and app of "web".
-func (c *testCluster) startWorker(t *testing.T, endpoint string) (Config, *fakeSandboxd) {
+// startWorker registers and starts "worker-1" with NO ca.key or admin.key on disk.
+func (c *testCluster) startWorker(t *testing.T, controlAPI, endpoint string) (Config, *fakeSandboxd) {
 	t.Helper()
-	cfg := c.nodeConfig(t, "worker-1")
+	if status, body := c.call(t, http.MethodPost, controlAPI+"/v1/nodes/worker-1/register-worker", ""); status != http.StatusOK {
+		t.Fatalf("register worker-1 = %d %q", status, body)
+	}
+	cfg := c.nodeConfigWithRole(t, "worker-1", true)
 	cfg.EtcdEndpoints = []string{endpoint}
 	fake := startFakeSandboxd(t, filepath.Join(cfg.RunDir, "sandboxd.sock"))
 	fake.setLogs("web", "worker logs")
@@ -230,11 +262,23 @@ func (c *testCluster) startWorker(t *testing.T, endpoint string) (Config, *fakeS
 }
 
 // checkForwarding waits until worker-1 runs "web" and then reaches it through apiURL.
-func (c *testCluster) checkForwarding(t *testing.T, st *store.Store, apiURL string) {
+func (c *testCluster) checkForwarding(t *testing.T, apiURL string) {
 	t.Helper()
 	waitFor(t, "web to run on worker-1", func() bool {
-		sb, err := st.GetSandbox(context.Background(), "web")
-		return err == nil && sb.Status == model.StatusRunning && sb.Node == "worker-1"
+		status, body := c.call(t, http.MethodGet, apiURL+"/v1/sandboxes", "")
+		if status != http.StatusOK {
+			return false
+		}
+		var list []model.Sandbox
+		if json.Unmarshal([]byte(body), &list) != nil {
+			return false
+		}
+		for _, sb := range list {
+			if sb.Name == "web" && sb.Status == model.StatusRunning && sb.Node == "worker-1" {
+				return true
+			}
+		}
+		return false
 	})
 	base := apiURL + "/v1/sandboxes/web"
 	for _, tc := range []struct{ method, path, body, want string }{
@@ -248,6 +292,20 @@ func (c *testCluster) checkForwarding(t *testing.T, st *store.Store, apiURL stri
 	}
 }
 
+func (c *testCluster) applyLocalImageAPI(t *testing.T, apiURL, name string) {
+	t.Helper()
+	image := t.TempDir()
+	for _, f := range []string{"oci-layout", "index.json"} {
+		if err := os.WriteFile(filepath.Join(image, f), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := `{"sandbox":"` + name + `","image":"oci:` + image + `","port":3000}`
+	if status, out := c.call(t, http.MethodPost, apiURL+"/v1/sandboxes", body); status != http.StatusOK {
+		t.Fatalf("apply %s = %d %q", name, status, out)
+	}
+}
+
 func TestWorkerRunsSandboxForControl(t *testing.T) {
 	t.Parallel()
 	c := newTestCluster(t)
@@ -255,8 +313,7 @@ func TestWorkerRunsSandboxForControl(t *testing.T) {
 	control.EtcdClientURL = "https://" + freeAddr(t)
 	// Without a sandboxd this node never claims, so the worker always gets the sandbox.
 	c.start(t, control)
-	st := c.openStore(t, control.EtcdClientURL)
-	worker, _ := c.startWorker(t, control.EtcdClientURL)
+	worker, _ := c.startWorker(t, control.AdvertiseURL, control.EtcdClientURL)
 
 	waitFor(t, "both nodes to register", func() bool { return len(c.nodes(t, control.AdvertiseURL)) == 2 })
 	nodes := c.nodes(t, worker.AdvertiseURL)
@@ -272,9 +329,14 @@ func TestWorkerRunsSandboxForControl(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(worker.DataDir, "etcd")); !os.IsNotExist(err) {
 		t.Errorf("worker has an etcd data dir (err=%v)", err)
 	}
+	for _, forbidden := range []string{"ca.key", "admin.key"} {
+		if _, err := os.Stat(filepath.Join(worker.DataDir, "pki", forbidden)); !os.IsNotExist(err) {
+			t.Errorf("worker holds forbidden key %s (err=%v)", forbidden, err)
+		}
+	}
 
-	applyLocalImage(t, st, "web")
-	c.checkForwarding(t, st, control.AdvertiseURL)
+	c.applyLocalImageAPI(t, control.AdvertiseURL, "web")
+	c.checkForwarding(t, control.AdvertiseURL)
 }
 
 func TestControlOnlyNode(t *testing.T) {
@@ -285,7 +347,6 @@ func TestControlOnlyNode(t *testing.T) {
 	control.ControlOnly = true
 	control.MemoryBudgetMiB = 0
 	c.start(t, control)
-	st := c.openStore(t, control.EtcdClientURL)
 
 	waitFor(t, "node to register", func() bool { return len(c.nodes(t, control.AdvertiseURL)) == 1 })
 	if role := c.nodes(t, control.AdvertiseURL)["control-1"].Role; role != "control-only" {
@@ -295,17 +356,14 @@ func TestControlOnlyNode(t *testing.T) {
 		t.Errorf("control-only node has a proxy socket (err=%v)", err)
 	}
 
-	applyLocalImage(t, st, "web")
+	c.applyLocalImageAPI(t, control.AdvertiseURL, "web")
 	time.Sleep(2 * time.Second) // a node running sandboxes reconciles every second
-	if claim, err := st.GetClaim(context.Background(), "web"); err == nil {
-		t.Fatalf("control-only node claimed the sandbox: %+v", claim)
-	}
 	if status, body := c.call(t, http.MethodGet, control.AdvertiseURL+"/v1/sandboxes/web/logs", ""); status != http.StatusNotFound {
 		t.Errorf("logs without an owner = %d %q, want 404", status, body)
 	}
 
-	_, fake := c.startWorker(t, control.EtcdClientURL)
-	c.checkForwarding(t, st, control.AdvertiseURL)
+	_, fake := c.startWorker(t, control.AdvertiseURL, control.EtcdClientURL)
+	c.checkForwarding(t, control.AdvertiseURL)
 
 	// These touch the proxy and sandboxd on other nodes.
 	for _, tc := range []struct {
