@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -22,8 +24,72 @@ import (
 	"github.com/gscode1/cela2/internal/store"
 )
 
-// maxStateSnapshots is how many state archives are kept per sandbox.
-const maxStateSnapshots = 5
+const (
+	// maxStateSnapshots is how many state archives are kept per sandbox.
+	maxStateSnapshots = 5
+	// maxConcurrentStateOps bounds simultaneous disk-spooled packs/restores per node.
+	maxConcurrentStateOps = 2
+)
+
+// stateOpTimeout scales save/restore deadlines modestly with archive size.
+func stateOpTimeout(limitBytes int64) time.Duration {
+	if limitBytes <= 64<<20 {
+		return 60 * time.Second
+	}
+	extra := time.Duration((limitBytes-(64<<20))/(4<<20)) * time.Second
+	return min(60*time.Second+extra, 4*time.Minute)
+}
+
+func (s *Server) acquireStateOp(ctx context.Context) (func(), error) {
+	s.stateSemOnce.Do(func() {
+		if s.stateOpSem == nil {
+			s.stateOpSem = make(chan struct{}, maxConcurrentStateOps)
+		}
+	})
+	select {
+	case s.stateOpSem <- struct{}{}:
+		return func() { <-s.stateOpSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Server) cachedS3Client(cfg model.S3Config) (*state.S3Client, error) {
+	sum := sha256.Sum256([]byte(strings.Join([]string{
+		cfg.Endpoint, cfg.Bucket, cfg.Region, cfg.AccessKey, cfg.SecretKey,
+	}, "\x00")))
+	key := hex.EncodeToString(sum[:])
+
+	s.s3Mu.Lock()
+	if s.s3CachedCli != nil && s.s3CachedKey == key {
+		cli := s.s3CachedCli
+		s.s3Mu.Unlock()
+		return cli, nil
+	}
+	s.s3Mu.Unlock()
+
+	cli, err := state.NewS3Client(cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.s3Mu.Lock()
+	prev := s.s3CachedCli
+	s.s3CachedKey = key
+	s.s3CachedCli = cli
+	s.s3Mu.Unlock()
+	if prev != nil {
+		prev.CloseIdleConnections()
+	}
+	return cli, nil
+}
+
+func (s *Server) spoolFilePath(name, kind string) (string, error) {
+	base := filepath.Join(s.cfg.DataDir, "state")
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return "", err
+	}
+	return filepath.Join(base, fmt.Sprintf(".%s.spool.%s.%s", name, kind, randomStateHex4())), nil
+}
 
 // clusterID is the same on every node, because all of them share the CA.
 func clusterID(bundle *pki.Bundle) string {
@@ -59,14 +125,14 @@ func (s *Server) stateBackendAvailable(ctx context.Context) (bool, error) {
 func (s *Server) loadStateArchive(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
 	downloadMax := maxBytes
 	if downloadMax > 0 {
-		// Leave room for the CELAENC1 header, nonce, and GCM tag.
-		downloadMax += 64
+		// Leave room for CELAENC1 or CELAENC2 framing and GCM tags.
+		downloadMax += store.SealedStreamOverhead(maxBytes)
 	}
 	s3Cfg, err := s.store.GetS3Config(ctx)
 	var raw []byte
 	switch {
 	case err == nil:
-		cli, cerr := state.NewS3Client(s3Cfg)
+		cli, cerr := s.cachedS3Client(s3Cfg)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -96,6 +162,66 @@ func (s *Server) loadStateArchive(ctx context.Context, key string, maxBytes int6
 	}
 	// Accept legacy unsealed archives written by older releases.
 	return raw, nil
+}
+
+func (s *Server) loadStateArchiveToFile(ctx context.Context, key, plainDstPath string, maxBytes int64) (int64, error) {
+	downloadMax := maxBytes
+	if downloadMax > 0 {
+		downloadMax += store.SealedStreamOverhead(maxBytes)
+	}
+	s3Cfg, err := s.store.GetS3Config(ctx)
+	var srcPath string
+	var dlPath string
+	defer func() {
+		if dlPath != "" {
+			_ = os.Remove(dlPath)
+		}
+	}()
+	switch {
+	case err == nil:
+		cli, cerr := s.cachedS3Client(s3Cfg)
+		if cerr != nil {
+			return 0, cerr
+		}
+		dlPath, err = s.spoolFilePath("archive", "dl")
+		if err != nil {
+			return 0, err
+		}
+		_, gerr := cli.GetToFile(ctx, key, dlPath, downloadMax)
+		switch {
+		case gerr == nil:
+			srcPath = dlPath
+		case errors.Is(gerr, state.ErrObjectNotFound) && s.cfg.AllowLocalState:
+			_ = os.Remove(dlPath)
+			dlPath = ""
+			local, lerr := s.localStatePath(key)
+			if lerr != nil {
+				return 0, lerr
+			}
+			if _, serr := os.Stat(local); serr == nil {
+				srcPath = local
+			} else if !errors.Is(serr, os.ErrNotExist) {
+				return 0, serr
+			} else {
+				return 0, gerr
+			}
+		default:
+			return 0, gerr
+		}
+	case errors.Is(err, model.ErrNotFound) && s.cfg.AllowLocalState:
+		local, lerr := s.localStatePath(key)
+		if lerr != nil {
+			return 0, lerr
+		}
+		srcPath = local
+	default:
+		return 0, fmt.Errorf("load S3 config for restore %q: %w", key, err)
+	}
+	n, err := s.store.OpenToFile("state:"+key, srcPath, plainDstPath, maxBytes)
+	if errors.Is(err, store.ErrSizeLimitExceeded) {
+		return 0, state.ErrStateLimitExceeded
+	}
+	return n, err
 }
 
 func (s *Server) readLocalState(key string) ([]byte, error) {
@@ -152,9 +278,15 @@ func (s *Server) copyStateArchive(ctx context.Context, key string, from, to *sta
 			return err
 		}
 	}
-	archive, err := s.readPreviousState(ctx, key, from)
+	tmpPath, err := s.spoolFilePath("migrate", "copy")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmpPath)
+
+	srcPath, err := s.readPreviousStateFile(ctx, key, from, tmpPath)
 	if err == nil {
-		return to.PutObject(ctx, key, archive)
+		return to.PutFile(ctx, key, srcPath)
 	}
 	// An earlier attempt or the user may have copied it already.
 	exists, headErr := to.HeadObject(ctx, key)
@@ -167,26 +299,31 @@ func (s *Server) copyStateArchive(ctx context.Context, key string, from, to *sta
 	return nil
 }
 
-func (s *Server) readPreviousState(ctx context.Context, key string, from *state.S3Client) ([]byte, error) {
+func (s *Server) readPreviousStateFile(ctx context.Context, key string, from *state.S3Client, tmpPath string) (string, error) {
 	err := state.ErrObjectNotFound
 	if from != nil {
-		var archive []byte
-		if archive, err = from.GetObject(ctx, key, 0); err == nil {
-			return archive, nil
+		if _, err = from.GetToFile(ctx, key, tmpPath, 0); err == nil {
+			return tmpPath, nil
 		}
 	}
 	if s.cfg.AllowLocalState && errors.Is(err, state.ErrObjectNotFound) {
-		if local, lerr := s.readLocalState(key); !errors.Is(lerr, os.ErrNotExist) {
-			return local, lerr
+		local, lerr := s.localStatePath(key)
+		if lerr != nil {
+			return "", lerr
+		}
+		if _, serr := os.Stat(local); serr == nil {
+			return local, nil
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return "", serr
 		}
 	}
-	return nil, err
+	return "", err
 }
 
 func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte) error {
 	s3Cfg, err := s.store.GetS3Config(ctx)
 	if err == nil {
-		cli, cerr := state.NewS3Client(s3Cfg)
+		cli, cerr := s.cachedS3Client(s3Cfg)
 		if cerr != nil {
 			return cerr
 		}
@@ -217,11 +354,67 @@ func (s *Server) putStateArchive(ctx context.Context, key string, archive []byte
 	return err
 }
 
+func (s *Server) putStateArchiveFile(ctx context.Context, key, sealedPath string) error {
+	s3Cfg, err := s.store.GetS3Config(ctx)
+	if err == nil {
+		cli, cerr := s.cachedS3Client(s3Cfg)
+		if cerr != nil {
+			return cerr
+		}
+		return cli.PutFile(ctx, key, sealedPath)
+	}
+	if errors.Is(err, model.ErrNotFound) && s.cfg.AllowLocalState {
+		p, perr := s.localStatePath(key)
+		if perr != nil {
+			return perr
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return err
+		}
+		tmp := p + ".tmp." + randomStateHex4()
+		if err := copyFile(sealedPath, tmp, 0o600); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := os.Rename(tmp, p); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return nil
+	}
+	if errors.Is(err, model.ErrNotFound) {
+		return errors.New("S3 is not configured")
+	}
+	return err
+}
+
+func copyFile(srcPath, dstPath string, mode os.FileMode) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(dst, 64<<10)
+	_, err = io.Copy(bw, src)
+	if err == nil {
+		err = bw.Flush()
+	}
+	cerr := dst.Close()
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
 func (s *Server) listStateArchives(ctx context.Context, name string) ([]string, error) {
 	prefix := s.statePrefix(name)
 	s3Cfg, err := s.store.GetS3Config(ctx)
 	if err == nil {
-		cli, cerr := state.NewS3Client(s3Cfg)
+		cli, cerr := s.cachedS3Client(s3Cfg)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -255,7 +448,7 @@ func (s *Server) listLocalState(prefix string) ([]string, error) {
 func (s *Server) removeStateArchives(ctx context.Context, keys []string) error {
 	s3Cfg, err := s.store.GetS3Config(ctx)
 	if err == nil {
-		cli, cerr := state.NewS3Client(s3Cfg)
+		cli, cerr := s.cachedS3Client(s3Cfg)
 		if cerr != nil {
 			return cerr
 		}
@@ -408,15 +601,26 @@ func (s *Server) prepareSandboxState(ctx context.Context, sb model.Sandbox) (str
 		return dir, nil
 	}
 
-	archive, err := s.loadStateArchive(ctx, sb.LatestStateKey, sb.StateLimitBytes)
+	release, err := s.acquireStateOp(ctx)
+	if err != nil {
+		return "", fmt.Errorf("wait for state slot: %w", err)
+	}
+	defer release()
+	plainPath, err := s.spoolFilePath(sb.Name, "restore")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(plainPath)
+
+	plainBytes, err := s.loadStateArchiveToFile(ctx, sb.LatestStateKey, plainPath, sb.StateLimitBytes)
 	if err != nil {
 		return "", fmt.Errorf("download state %q: %w", sb.LatestStateKey, err)
 	}
-	if err := state.UnpackDir(archive, dir, sb.StateLimitBytes); err != nil {
+	if err := state.UnpackFile(plainPath, dir, sb.StateLimitBytes); err != nil {
 		return "", fmt.Errorf("unpack state %q: %w", sb.LatestStateKey, err)
 	}
 
-	detail := fmt.Sprintf("key=%s bytes=%d", sb.LatestStateKey, len(archive))
+	detail := fmt.Sprintf("key=%s bytes=%d", sb.LatestStateKey, plainBytes)
 	fmt.Fprintf(os.Stderr, "%s restored sandbox=%s node=%s %s\n",
 		time.Now().UTC().Format(time.RFC3339Nano), sb.Name, s.cfg.Name, detail)
 	s.enqueueEvent(model.Event{
@@ -431,7 +635,19 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 	if !s.isOwnedValid(name) {
 		return "", store.ErrClaimLost
 	}
-	archive, err := state.PackDir(ctx, s.stateDir(name), limitBytes)
+	release, err := s.acquireStateOp(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
+	packPath, err := s.spoolFilePath(name, "pack")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(packPath)
+
+	plainBytes, err := state.PackDirToFile(ctx, s.stateDir(name), packPath, limitBytes)
 	if err != nil {
 		s.enqueueEvent(model.Event{
 			Type:    model.EventStateSaveFailed,
@@ -442,7 +658,14 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 	}
 
 	key := fmt.Sprintf("%srev-%d-%d-%s.tar.gz", s.statePrefix(name), s.effectiveRev(claim.Revision), time.Now().UTC().UnixNano(), randomStateHex4())
-	payload, err := s.store.SealBytes("state:"+key, archive)
+	sealPath, err := s.spoolFilePath(name, "seal")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(sealPath)
+
+	_, err = s.store.SealToFile("state:"+key, packPath, sealPath)
+	_ = os.Remove(packPath)
 	if err != nil {
 		s.enqueueEvent(model.Event{
 			Type:    model.EventStateSaveFailed,
@@ -451,7 +674,7 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 		})
 		return "", err
 	}
-	if err := s.putStateArchive(ctx, key, payload); err != nil {
+	if err := s.putStateArchiveFile(ctx, key, sealPath); err != nil {
 		s.enqueueEvent(model.Event{
 			Type:    model.EventStateSaveFailed,
 			Sandbox: name,
@@ -495,7 +718,7 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 		return "", store.ErrClaimLost
 	}
 
-	detail := fmt.Sprintf("key=%s bytes=%d rev=%d", key, len(archive), claim.Revision)
+	detail := fmt.Sprintf("key=%s bytes=%d rev=%d", key, plainBytes, claim.Revision)
 	if commitVal != "" {
 		// Quoted, because the guest could otherwise forge host log lines.
 		detail += fmt.Sprintf(" commit=%q", commitVal)
@@ -561,7 +784,7 @@ func (s *Server) runStateWatcher(saveCtx context.Context, name string, claim mod
 			continue
 		}
 
-		callCtx, cancel := context.WithTimeout(saveCtx, 60*time.Second)
+		callCtx, cancel := context.WithTimeout(saveCtx, stateOpTimeout(limitBytes))
 		key, err := s.saveSandboxState(callCtx, name, claim, limitBytes, val)
 		cancel()
 		if err == nil {

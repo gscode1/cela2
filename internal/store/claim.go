@@ -164,29 +164,47 @@ func (s *Store) VerifyClaim(ctx context.Context, sandbox string, rev int64) (boo
 	return len(resp.Kvs) > 0 && resp.Kvs[0].CreateRevision == rev, nil
 }
 
-// UpdateSandboxStatusIfClaimed applies mutate to the current record, so newer specs and
-// LatestStateKey survive. Like the other *IfClaimed updates that take expectedGen, it
-// returns false without writing if the claim was lost, the sandbox was deleted, or its
-// Generation is no longer expectedGen (0 skips that check).
+// UpdateSandboxStatusIfClaimed applies mutate to the current status record, never
+// rewriting /sandboxes/<name>. Like the other *IfClaimed updates that take expectedGen,
+// it returns false without writing if the claim was lost, the sandbox was deleted, or
+// its Generation is no longer expectedGen (0 skips that check).
 func (s *Store) UpdateSandboxStatusIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, mutate func(*model.Sandbox)) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
+	return s.mutateSandboxStatusIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		mutate(sb)
 		sb.UpdatedAt = time.Now().UTC()
 	})
 }
 
-// UpdateSandboxStateIfClaimed updates only LatestStateKey and UpdatedAt while
-// guarding against both concurrent sandbox edits (ModRevision) and lost claims (CreateRevision).
+// UpdateSandboxStateIfClaimed writes only /sandbox-state/<name>, never touching
+// /sandboxes/<name>, so .commit saves never trigger /sandboxes/ watches.
 func (s *Store) UpdateSandboxStateIfClaimed(ctx context.Context, name, stateKey string, claimRev int64) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, 0, func(sb *model.Sandbox) {
-		sb.LatestStateKey = stateKey
-		sb.UpdatedAt = time.Now().UTC()
+	sbKey := prefixSandboxes + name
+	srKey := prefixSandboxState + name
+	claimKey := prefixClaims + name
+	raw, err := json.Marshal(model.SandboxStateRecord{
+		Sandbox:        name,
+		LatestStateKey: stateKey,
+		UpdatedAt:      time.Now().UTC(),
 	})
+	if err != nil {
+		return false, err
+	}
+	txnResp, err := s.client.Txn(ctx).
+		If(
+			clientv3.Compare(clientv3.CreateRevision(claimKey), "=", claimRev),
+			clientv3.Compare(clientv3.CreateRevision(sbKey), ">", 0),
+		).
+		Then(clientv3.OpPut(srKey, string(raw))).
+		Commit()
+	if err != nil {
+		return false, err
+	}
+	return txnResp.Succeeded, nil
 }
 
-// FinishSandboxIfClaimed marks a sandbox finished while preserving LatestStateKey.
+// FinishSandboxIfClaimed marks a sandbox finished in /sandbox-status/<name>.
 func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID string, exitCode int, claimRev, expectedGen int64) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
+	return s.mutateSandboxStatusIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		code := exitCode
 		sb.DesiredState = model.DesiredFinished
 		sb.Status = model.StatusFinished
@@ -202,7 +220,7 @@ func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID st
 // or marks the sandbox finished/error once MaxRestarts is reached. node records where the crash
 // logs live; exitCode is nil if unknown.
 func (s *Store) RecordCrashIfClaimed(ctx context.Context, name, node string, claimRev, expectedGen int64, exitCode *int, now time.Time) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
+	return s.mutateSandboxStatusIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		sb.CrashCount++
 		sb.ExitCode = exitCode
 		if node != "" {
@@ -224,43 +242,67 @@ func (s *Store) RecordCrashIfClaimed(ctx context.Context, name, node string, cla
 
 // ResetCrashCountIfClaimed clears crash backoff after sustained healthy uptime.
 func (s *Store) ResetCrashCountIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64) (bool, error) {
-	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
+	return s.mutateSandboxStatusIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		sb.CrashCount = 0
 		sb.RestartAfter = time.Time{}
 		sb.UpdatedAt = time.Now().UTC()
 	})
 }
 
-func (s *Store) mutateSandboxIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, mutate func(*model.Sandbox)) (bool, error) {
+func (s *Store) mutateSandboxStatusIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, mutate func(*model.Sandbox)) (bool, error) {
 	sbKey := prefixSandboxes + name
+	stKey := prefixSandboxStatus + name
 	claimKey := prefixClaims + name
 	for range 3 {
-		getResp, err := s.client.Get(ctx, sbKey)
+		getResp, err := s.client.Txn(ctx).Then(
+			clientv3.OpGet(sbKey),
+			clientv3.OpGet(stKey),
+		).Commit()
 		if err != nil {
 			return false, err
 		}
-		if len(getResp.Kvs) == 0 {
+		sbKvs := getResp.Responses[0].GetResponseRange().Kvs
+		if len(sbKvs) == 0 {
 			return false, nil
 		}
-		kv := getResp.Kvs[0]
-		var sb model.Sandbox
-		if err := json.Unmarshal(kv.Value, &sb); err != nil {
+		stKvs := getResp.Responses[1].GetResponseRange().Kvs
+		var spec model.Sandbox
+		if err := json.Unmarshal(sbKvs[0].Value, &spec); err != nil {
 			return false, err
 		}
-		if expectedGen > 0 && sb.Generation != expectedGen {
+		if expectedGen > 0 && spec.Generation != expectedGen {
 			return false, nil
 		}
-		mutate(&sb)
-		raw, err := json.Marshal(sb)
+		var stModRev int64
+		var curSt *model.SandboxStatusRecord
+		if len(stKvs) > 0 {
+			stModRev = stKvs[0].ModRevision
+			var rec model.SandboxStatusRecord
+			if err := json.Unmarshal(stKvs[0].Value, &rec); err != nil {
+				return false, err
+			}
+			curSt = &rec
+		}
+		merged := model.MergeSandbox(spec, curSt, nil)
+		mutate(&merged)
+		nextSt := statusRecordFromSandbox(merged)
+		nextSt.Sandbox = name
+		if nextSt.Finished {
+			nextSt.FinishedGeneration = spec.Generation
+		} else {
+			nextSt.FinishedGeneration = 0
+		}
+		raw, err := json.Marshal(nextSt)
 		if err != nil {
 			return false, err
 		}
 		txnResp, err := s.client.Txn(ctx).
 			If(
 				clientv3.Compare(clientv3.CreateRevision(claimKey), "=", claimRev),
-				clientv3.Compare(clientv3.ModRevision(sbKey), "=", kv.ModRevision),
+				clientv3.Compare(clientv3.ModRevision(sbKey), "=", sbKvs[0].ModRevision),
+				clientv3.Compare(clientv3.ModRevision(stKey), "=", stModRev),
 			).
-			Then(clientv3.OpPut(sbKey, string(raw))).
+			Then(clientv3.OpPut(stKey, string(raw))).
 			Commit()
 		if err != nil {
 			return false, err

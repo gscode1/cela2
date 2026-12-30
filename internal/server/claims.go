@@ -433,6 +433,12 @@ func (s *Server) checkDiskPressure(ctx context.Context) {
 		fmt.Fprintf(os.Stderr, "%s disk space low on %s: %d MiB free (floor %d MiB)\n",
 			time.Now().UTC().Format(time.RFC3339Nano), s.cfg.DataDir, avail>>20, s.minFreeDiskBytes>>20)
 	}
+	if s.clusterCache != nil {
+		if active, ok := s.clusterCache.activeImages(); ok {
+			s.gcImagesWithActive(active, 0)
+			goto evictState
+		}
+	}
 	if s.store != nil {
 		lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		sandboxes, lerr := s.store.ListSandboxes(lctx)
@@ -445,6 +451,7 @@ func (s *Server) checkDiskPressure(ctx context.Context) {
 			s.gcImagesWithActive(active, 0)
 		}
 	}
+evictState:
 	var worst *ownedSandbox
 	var worstBytes int64
 	for _, o := range s.snapshotOwned() {

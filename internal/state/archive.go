@@ -2,6 +2,7 @@ package state
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -97,17 +98,20 @@ func (c ctxReader) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// limitWriter fails before buf would grow beyond limit.
-type limitWriter struct {
-	buf   *bytes.Buffer
-	limit int64
+// limitCountWriter counts bytes written to w and fails before exceeding limit.
+type limitCountWriter struct {
+	w       io.Writer
+	written int64
+	limit   int64
 }
 
-func (w limitWriter) Write(p []byte) (int, error) {
-	if int64(len(p)) > w.limit-int64(w.buf.Len()) {
+func (w *limitCountWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.limit-w.written {
 		return 0, ErrStateLimitExceeded
 	}
-	return w.buf.Write(p)
+	n, err := w.w.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 // ReadCommitFile reads dir/.commit safely using os.OpenRoot, rejecting symlinks,
@@ -218,24 +222,55 @@ func PackDir(ctx context.Context, dir string, limitBytes int64) ([]byte, error) 
 	return packDir(ctx, dir, limitBytes, maxStateEntries, maxStateDepth)
 }
 
+// PackDirToFile streams dir into a .tar.gz file at dstPath (mode 0600) so large
+// archives do not live on the Go heap. It returns the compressed byte count.
+func PackDirToFile(ctx context.Context, dir, dstPath string, limitBytes int64) (int64, error) {
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	bw := bufio.NewWriterSize(f, 64<<10)
+	n, err := packDirToWriter(ctx, dir, bw, limitBytes, maxStateEntries, maxStateDepth)
+	if err == nil {
+		err = bw.Flush()
+	}
+	cerr := f.Close()
+	if err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dstPath)
+		return 0, err
+	}
+	return n, nil
+}
+
 // packDir takes the entry and depth limits as arguments, so that tests need few files.
 func packDir(ctx context.Context, dir string, limitBytes int64, maxEntries, maxDepth int) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := packDirToWriter(ctx, dir, &buf, limitBytes, maxEntries, maxDepth); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func packDirToWriter(ctx context.Context, dir string, w io.Writer, limitBytes int64, maxEntries, maxDepth int) (int64, error) {
 	limit := limitBytes
 	if limit <= 0 {
 		limit = defaultMaxStateBytes
 	}
 	absRoot, err := filepath.Abs(dir)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	root, err := os.OpenRoot(absRoot)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer root.Close()
 
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(limitWriter{&buf, limit})
+	lw := &limitCountWriter{w: w, limit: limit}
+	gz := gzip.NewWriter(lw)
 	tw := tar.NewWriter(gz)
 
 	var totalBytes int64
@@ -360,16 +395,16 @@ func packDir(ctx context.Context, dir string, limitBytes int64, maxEntries, maxD
 	if err != nil {
 		_ = tw.Close()
 		_ = gz.Close()
-		return nil, err
+		return 0, err
 	}
 	if err := tw.Close(); err != nil {
 		_ = gz.Close()
-		return nil, err
+		return 0, err
 	}
 	if err := gz.Close(); err != nil {
-		return nil, err
+		return 0, err
 	}
-	return buf.Bytes(), nil
+	return lw.written, nil
 }
 
 func setOwner(hdr *tar.Header, info fs.FileInfo) {
@@ -400,7 +435,7 @@ func restoreMeta(root *os.Root, rel string, hdr *tar.Header) error {
 	return root.Chmod(rel, os.FileMode(hdr.Mode&0o777))
 }
 
-// CleanUnpackTempDirs removes what an UnpackDir interrupted by a crash left in stateParentDir.
+// CleanUnpackTempDirs removes what an interrupted unpack or streaming spool left in stateParentDir.
 func CleanUnpackTempDirs(stateParentDir string) {
 	entries, err := os.ReadDir(stateParentDir)
 	if err != nil {
@@ -408,7 +443,7 @@ func CleanUnpackTempDirs(stateParentDir string) {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, ".") && (strings.Contains(name, ".unpack.") || strings.Contains(name, ".old.")) {
+		if strings.HasPrefix(name, ".") && (strings.Contains(name, ".unpack.") || strings.Contains(name, ".old.") || strings.Contains(name, ".spool.")) {
 			_ = os.RemoveAll(filepath.Join(stateParentDir, name))
 		}
 	}
@@ -423,6 +458,38 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 	}
 	if int64(len(archive)) > limit {
 		return ErrStateLimitExceeded
+	}
+	return UnpackReader(bytes.NewReader(archive), destDir, limitBytes)
+}
+
+// UnpackFile extracts a .tar.gz file from srcPath into destDir without buffering the
+// entire archive in memory.
+func UnpackFile(srcPath, destDir string, limitBytes int64) error {
+	limit := limitBytes
+	if limit <= 0 {
+		limit = defaultMaxStateBytes
+	}
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() > limit {
+		return ErrStateLimitExceeded
+	}
+	return UnpackReader(io.LimitReader(f, limit+1), destDir, limitBytes)
+}
+
+// UnpackReader extracts a .tar.gz stream into a sibling temp directory and swaps it
+// into destDir so corrupt archives never leave partial state behind.
+func UnpackReader(r io.Reader, destDir string, limitBytes int64) error {
+	limit := limitBytes
+	if limit <= 0 {
+		limit = defaultMaxStateBytes
 	}
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
@@ -448,7 +515,7 @@ func UnpackDir(archive []byte, destDir string, limitBytes int64) error {
 	}
 	defer root.Close()
 
-	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return fmt.Errorf("open gzip: %w", err)
 	}

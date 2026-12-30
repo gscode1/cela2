@@ -3,6 +3,8 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,5 +200,105 @@ func TestSealerRawRoundTripAndRejectsTampering(t *testing.T) {
 	}
 	if _, err := sealer.OpenRaw("state:k1", plain); err == nil {
 		t.Fatal("expected error for unsealed data")
+	}
+}
+
+func TestSealerStreamRoundTripAndSecurity(t *testing.T) {
+	key := bytes.Repeat([]byte{0x5a}, 32)
+	sealer, err := NewSealer(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 0-byte, single-chunk, exact-chunk-boundary, and multi-chunk (>150 KiB) payloads.
+	multi := bytes.Repeat([]byte("0123456789abcdef"), (160<<10)/16+3)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"empty", nil},
+		{"small", []byte("hello streaming")},
+		{"exact-chunk", bytes.Repeat([]byte("x"), streamChunkSize)},
+		{"multi-chunk", multi},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sealed bytes.Buffer
+			if err := sealer.SealStream("state:k1", bytes.NewReader(tc.data), &sealed); err != nil {
+				t.Fatalf("SealStream: %v", err)
+			}
+			if !IsRawSealed(sealed.Bytes()) || !bytes.HasPrefix(sealed.Bytes(), []byte(rawStreamMagic)) {
+				t.Fatalf("missing CELAENC2 prefix")
+			}
+			var plain bytes.Buffer
+			if err := sealer.OpenStream("state:k1", bytes.NewReader(sealed.Bytes()), &plain, int64(len(tc.data))); err != nil {
+				t.Fatalf("OpenStream: %v", err)
+			}
+			if !bytes.Equal(plain.Bytes(), tc.data) {
+				t.Fatalf("round-trip mismatch: got %d bytes, want %d", plain.Len(), len(tc.data))
+			}
+			// OpenRaw also decodes CELAENC2.
+			got, err := sealer.OpenRaw("state:k1", sealed.Bytes())
+			if err != nil || !bytes.Equal(got, tc.data) {
+				t.Fatalf("OpenRaw(CELAENC2): len=%d err=%v", len(got), err)
+			}
+		})
+	}
+
+	var sealedBuf bytes.Buffer
+	if err := sealer.SealStream("state:k1", bytes.NewReader(multi), &sealedBuf); err != nil {
+		t.Fatal(err)
+	}
+	sealed := sealedBuf.Bytes()
+
+	// AAD mismatch.
+	if err := sealer.OpenStream("state:k2", bytes.NewReader(sealed), new(bytes.Buffer), 0); err == nil {
+		t.Fatal("expected AAD mismatch")
+	}
+	// Bit-flip tampering.
+	flipped := bytes.Clone(sealed)
+	flipped[len(flipped)-1] ^= 0x01
+	if err := sealer.OpenStream("state:k1", bytes.NewReader(flipped), new(bytes.Buffer), 0); err == nil {
+		t.Fatal("expected bit-flip failure")
+	}
+	// Trailing bytes after final chunk.
+	trailing := append(bytes.Clone(sealed), 0x00)
+	if err := sealer.OpenStream("state:k1", bytes.NewReader(trailing), new(bytes.Buffer), 0); err == nil {
+		t.Fatal("expected trailing byte rejection")
+	}
+	// Drop last chunk (truncation at chunk boundary).
+	off := len(rawStreamMagic) + sealer.aead.NonceSize()
+	firstLen := int(binary.BigEndian.Uint32(sealed[off : off+4]))
+	truncated := sealed[:off+4+firstLen]
+	if err := sealer.OpenStream("state:k1", bytes.NewReader(truncated), new(bytes.Buffer), 0); err == nil {
+		t.Fatal("expected truncation rejection")
+	}
+	// Truncate to header only (0 chunks).
+	if err := sealer.OpenStream("state:k1", bytes.NewReader(sealed[:off]), new(bytes.Buffer), 0); err == nil {
+		t.Fatal("expected zero-chunk rejection")
+	}
+	// Swap chunks 0 and 1.
+	off2 := off + 4 + firstLen
+	secondLen := int(binary.BigEndian.Uint32(sealed[off2 : off2+4]))
+	off3 := off2 + 4 + secondLen
+	var swapped bytes.Buffer
+	swapped.Write(sealed[:off])
+	swapped.Write(sealed[off2:off3])
+	swapped.Write(sealed[off:off2])
+	swapped.Write(sealed[off3:])
+	if err := sealer.OpenStream("state:k1", bytes.NewReader(swapped.Bytes()), new(bytes.Buffer), 0); err == nil {
+		t.Fatal("expected chunk-swap rejection")
+	}
+	// Enforce maxPlaintextBytes.
+	if err := sealer.OpenStream("state:k1", bytes.NewReader(sealed), new(bytes.Buffer), 1024); !errors.Is(err, ErrSizeLimitExceeded) {
+		t.Fatalf("expected ErrSizeLimitExceeded, got %v", err)
+	}
+	// Backward-compatible decode of CELAENC1 via OpenStream.
+	legacy, err := sealer.SealRaw("state:k1", []byte("legacy-data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyOut bytes.Buffer
+	if err := sealer.OpenStream("state:k1", bytes.NewReader(legacy), &legacyOut, 1024); err != nil || legacyOut.String() != "legacy-data" {
+		t.Fatalf("OpenStream(CELAENC1): got=%q err=%v", legacyOut.String(), err)
 	}
 }

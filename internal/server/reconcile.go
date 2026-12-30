@@ -15,9 +15,13 @@ import (
 	"github.com/gscode1/cela2/internal/runtime"
 	"github.com/gscode1/cela2/internal/state"
 	"github.com/gscode1/cela2/internal/store"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-const imagePullTimeout = 10 * time.Minute
+const (
+	imagePullTimeout      = 10 * time.Minute
+	clusterResyncInterval = 30 * time.Second
+)
 
 func (s *Server) wakeReconcile() {
 	select {
@@ -59,30 +63,79 @@ func (s *Server) publishNode(ctx context.Context) {
 }
 
 func (s *Server) watchCluster(ctx context.Context) {
+	if s.clusterCache == nil {
+		s.clusterCache = newClusterCache()
+	}
 	keepWatching(ctx, func(ctx context.Context) {
-		sbCh := s.store.WatchPrefix(ctx, "/sandboxes/")
-		clCh := s.store.WatchPrefix(ctx, "/claims/")
-		drCh := s.store.WatchPrefix(ctx, "/drain/")
+		defer s.clusterCache.markDisconnected()
 		for {
-			var ok bool
-			select {
-			case _, ok = <-sbCh:
-			case _, ok = <-clCh:
-			case _, ok = <-drCh:
-				if ok {
-					dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-					if draining, err := s.store.IsNodeDraining(dctx, s.cfg.Name); err == nil {
-						s.draining.Store(draining)
-					}
-					cancel()
-				}
-			}
-			if !ok {
+			sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+			snap, rev, err := s.store.SnapshotCluster(sctx)
+			scancel()
+			if err != nil {
 				return
 			}
-			s.wakeReconcile()
+			s.clusterCache.replace(snap)
+			s.draining.Store(snap.Draining[s.cfg.Name])
+			if !s.cfg.ControlOnly {
+				s.wakeReconcile()
+			}
+			if !s.consumeClusterWatches(ctx, rev+1) {
+				return
+			}
 		}
 	})
+}
+
+func (s *Server) consumeClusterWatches(ctx context.Context, startRev int64) bool {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sbCh := s.store.WatchPrefixFromRev(wctx, store.PrefixSandboxes, startRev)
+	stCh := s.store.WatchPrefixFromRev(wctx, store.PrefixSandboxStatus, startRev)
+	srCh := s.store.WatchPrefixFromRev(wctx, store.PrefixSandboxState, startRev)
+	clCh := s.store.WatchPrefixFromRev(wctx, store.PrefixClaims, startRev)
+	ndCh := s.store.WatchPrefixFromRev(wctx, store.PrefixNodes, startRev)
+	drCh := s.store.WatchPrefixFromRev(wctx, store.PrefixDrain, startRev)
+
+	resync := time.NewTimer(clusterResyncInterval)
+	defer resync.Stop()
+
+	for {
+		var prefix string
+		var resp clientv3.WatchResponse
+		var ok bool
+		select {
+		case <-ctx.Done():
+			return false
+		case <-resync.C:
+			return true
+		case resp, ok = <-sbCh:
+			prefix = store.PrefixSandboxes
+		case resp, ok = <-stCh:
+			prefix = store.PrefixSandboxStatus
+		case resp, ok = <-srCh:
+			prefix = store.PrefixSandboxState
+		case resp, ok = <-clCh:
+			prefix = store.PrefixClaims
+		case resp, ok = <-ndCh:
+			prefix = store.PrefixNodes
+		case resp, ok = <-drCh:
+			prefix = store.PrefixDrain
+		}
+		if !ok || resp.Canceled || resp.Err() != nil {
+			return false
+		}
+		wake, drainingChanged := s.clusterCache.applyEvents(prefix, resp.Events)
+		if drainingChanged {
+			if draining, ready := s.clusterCache.isDraining(s.cfg.Name); ready {
+				s.draining.Store(draining)
+			}
+		}
+		if wake && !s.cfg.ControlOnly {
+			s.wakeReconcile()
+		}
+	}
 }
 
 func (s *Server) runReconcile(ctx context.Context) {
@@ -135,16 +188,25 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 		}
 	}
 
-	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	sandboxes, err := s.store.ListSandboxes(rctx)
-	if err != nil {
-		cancel()
-		return
+	var sandboxes []model.Sandbox
+	var claims []model.Claim
+	cached := false
+	if s.clusterCache != nil {
+		sandboxes, claims, cached = s.clusterCache.snapshotForReconcile()
 	}
-	claims, err := s.store.ListClaims(rctx)
-	cancel()
-	if err != nil {
-		return
+	if !cached {
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var err error
+		sandboxes, err = s.store.ListSandboxes(rctx)
+		if err != nil {
+			cancel()
+			return
+		}
+		claims, err = s.store.ListClaims(rctx)
+		cancel()
+		if err != nil {
+			return
+		}
 	}
 
 	sbByName := make(map[string]model.Sandbox, len(sandboxes))
@@ -365,7 +427,7 @@ func (s *Server) finishExited(ctx context.Context, o *ownedSandbox, stateLimitBy
 	}
 	if save {
 		// Derived from runCtx so that losing the claim aborts the save.
-		saveCtx, cancel := context.WithTimeout(o.runCtx, 60*time.Second)
+		saveCtx, cancel := context.WithTimeout(o.runCtx, stateOpTimeout(stateLimitBytes))
 		key, err := s.saveSandboxState(saveCtx, o.name, o.claim, stateLimitBytes, "")
 		cancel()
 		switch {
@@ -523,7 +585,7 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 	}
 
 	// Derived from runCtx so that losing the claim aborts the restore.
-	restoreCtx, cancel := context.WithTimeout(runCtx, 60*time.Second)
+	restoreCtx, cancel := context.WithTimeout(runCtx, stateOpTimeout(sb.StateLimitBytes))
 	stateHostDir, err := s.prepareSandboxState(restoreCtx, sb)
 	cancel()
 	if s.isFencingOrGone(name, claim.Revision) {

@@ -1082,3 +1082,55 @@ func TestClusterIDDrainMembersAndBackupRestore(t *testing.T) {
 		t.Fatalf("restored sandbox = %+v, %v", sb, err)
 	}
 }
+
+func TestSnapshotClusterAndSplitBackup(t *testing.T) {
+	st, ctx := openTestStore(t)
+	if err := st.PutSandbox(ctx, model.Sandbox{
+		Name: "run", Image: "alpine", DesiredState: model.DesiredRunning, Status: model.StatusRunning,
+		Node: "old-node", BoxID: "old-box", Generation: 1, LatestStateKey: "state/cid/run/rev-2-1-aa.tar.gz",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSandbox(ctx, model.Sandbox{
+		Name: "done", Image: "alpine", DesiredState: model.DesiredFinished, Status: model.StatusError,
+		Node: "old-node", BoxID: "old-box2", Generation: 1, Error: "exceeded max_restarts (2)",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := st.AcquireClaim(ctx, "run", "node-1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutNode(ctx, model.NodeRecord{Name: "node-1", APIURL: "https://10.0.0.1:8443"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetNodeDraining(ctx, "node-1", true); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, rev, err := st.SnapshotCluster(ctx)
+	if err != nil || rev <= 0 {
+		t.Fatalf("SnapshotCluster: rev=%d err=%v", rev, err)
+	}
+	if len(snap.Specs) != 2 || len(snap.Statuses) != 2 || len(snap.States) != 1 ||
+		snap.Claims["run"].Revision != c.Revision || snap.Nodes["node-1"].APIURL != "https://10.0.0.1:8443" || !snap.Draining["node-1"] {
+		t.Fatalf("unexpected SnapshotCluster: %+v", snap)
+	}
+
+	backup, err := st.ExportBackup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2, ctx2 := openTestStore(t)
+	if err := st2.ImportBackup(ctx2, backup); err != nil {
+		t.Fatal(err)
+	}
+	runGot, err := st2.GetSandbox(ctx2, "run")
+	if err != nil || runGot.Node != "" || runGot.BoxID != "" || runGot.Status != model.StatusPending || runGot.LatestStateKey != "state/cid/run/rev-2-1-aa.tar.gz" {
+		t.Fatalf("restored run = %+v, %v", runGot, err)
+	}
+	doneGot, err := st2.GetSandbox(ctx2, "done")
+	if err != nil || doneGot.DesiredState != model.DesiredFinished || doneGot.Status != model.StatusError || doneGot.Error != "exceeded max_restarts (2)" {
+		t.Fatalf("restored done = %+v, %v", doneGot, err)
+	}
+}

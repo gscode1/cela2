@@ -229,6 +229,15 @@ func (s *Server) proxyToOwner(w http.ResponseWriter, r *http.Request, name strin
 		writeRetry503(w, "sandbox not active on target node")
 		return
 	}
+	if s.clusterCache != nil {
+		if sb, sbOK, claim, claimOK, nodeRec, nodeOK, ready := s.clusterCache.lookupInboundRoute(name); ready &&
+			sbOK && sb.Port > 0 && sb.DesiredState == model.DesiredRunning &&
+			claimOK && claim.Node != "" && claim.Node != s.cfg.Name &&
+			nodeOK && nodeRec.APIURL != "" {
+			s.forwardHTTPToNode(w, r, nodeRec.APIURL)
+			return
+		}
+	}
 	lookupCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	sb, err := s.store.GetSandbox(lookupCtx, name)
 	switch {
@@ -258,7 +267,7 @@ func (s *Server) proxyToOwner(w http.ResponseWriter, r *http.Request, name strin
 	nodeRec, err := s.store.GetNode(lookupCtx, claim.Node)
 	cancel()
 	if err != nil || nodeRec.APIURL == "" {
-		http.Error(w, fmt.Sprintf("owner node %q unreachable", claim.Node), http.StatusBadGateway)
+		writeRetry503(w, fmt.Sprintf("owner node %q unreachable", claim.Node))
 		return
 	}
 	s.forwardHTTPToNode(w, r, nodeRec.APIURL)
@@ -373,7 +382,7 @@ func (s *Server) forwardHTTPToNode(w http.ResponseWriter, r *http.Request, apiUR
 				writeRequestCanceled(w)
 				return
 			}
-			http.Error(w, fmt.Sprintf("forward to owner node failed: %v", err), http.StatusBadGateway)
+			writeRetry503(w, fmt.Sprintf("forward to owner node failed: %v", err))
 		},
 	}
 	rp.ServeHTTP(w, r)
