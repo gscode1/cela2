@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +41,10 @@ const (
 	prefixEventsState     = prefixEvents + "state/"
 	prefixEventsLifecycle = prefixEvents + "lifecycle/"
 	prefixInboundTokens   = "/inbound-tokens/"
+	prefixDrain           = "/drain/"
 	keyS3Config           = "/config/s3"
+	keyClusterID          = "/config/cluster_id"
+	keyRevOffset          = "/config/rev_offset"
 
 	// Sandboxes can trigger egress and state events at will, so those must not push out
 	// lifecycle events.
@@ -64,6 +68,7 @@ type Config struct {
 	ClientSocketPath string
 	PeerURLs         []string // defaults to a Unix socket, peer.sock next to ClientSocketPath
 	InitialCluster   string   // defaults to this node only
+	ClusterState     string   // "new" (default) or "existing"
 	PeerCAFile       string
 	PeerCertFile     string
 	PeerKeyFile      string
@@ -266,7 +271,15 @@ func openControl(cfg Config) (*Store, error) {
 	} else {
 		ec.InitialCluster = fmt.Sprintf("%s=%s", cfg.Name, peerURLs[0])
 	}
-	ec.ClusterState = embed.ClusterStateFlagNew
+	clusterState := embed.ClusterStateFlagNew
+	switch cfg.ClusterState {
+	case "", embed.ClusterStateFlagNew:
+	case embed.ClusterStateFlagExisting:
+		clusterState = embed.ClusterStateFlagExisting
+	default:
+		return nil, fmt.Errorf("store: invalid ClusterState %q (want new or existing)", cfg.ClusterState)
+	}
+	ec.ClusterState = clusterState
 	if cfg.PeerCertFile != "" && cfg.PeerKeyFile != "" {
 		ec.PeerTLSInfo.CertFile = cfg.PeerCertFile
 		ec.PeerTLSInfo.KeyFile = cfg.PeerKeyFile
@@ -640,6 +653,7 @@ func sandboxSpecChanged(prev, next model.Sandbox) bool {
 		prev.MemoryMiB != next.MemoryMiB ||
 		prev.StateLimitBytes != next.StateLimitBytes ||
 		prev.Port != next.Port ||
+		prev.DiskGB != next.DiskGB ||
 		prev.MaxRestarts != next.MaxRestarts ||
 		!slices.Equal(prev.Cmd, next.Cmd) ||
 		!maps.Equal(prev.Env, next.Env)
@@ -1232,6 +1246,233 @@ func (s *Store) GetS3Config(ctx context.Context) (model.S3Config, error) {
 		return model.S3Config{}, err
 	}
 	return cfg, nil
+}
+
+// EnsureClusterID returns the stored cluster ID, atomically recording fallbackID if absent.
+func (s *Store) EnsureClusterID(ctx context.Context, fallbackID string) (string, error) {
+	resp, err := s.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(keyClusterID), "=", 0)).
+		Then(clientv3.OpPut(keyClusterID, fallbackID)).
+		Else(clientv3.OpGet(keyClusterID)).
+		Commit()
+	if err != nil {
+		return "", err
+	}
+	if resp.Succeeded {
+		return fallbackID, nil
+	}
+	if kvs := resp.Responses[0].GetResponseRange().Kvs; len(kvs) > 0 && len(kvs[0].Value) > 0 {
+		return string(kvs[0].Value), nil
+	}
+	return fallbackID, nil
+}
+
+// GetRevOffset returns the revision floor persisted by logical backup restores.
+func (s *Store) GetRevOffset(ctx context.Context) (int64, error) {
+	resp, err := s.client.Get(ctx, keyRevOffset)
+	if err != nil || len(resp.Kvs) == 0 {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(string(resp.Kvs[0].Value)), 10, 64)
+}
+
+func (s *Store) SetNodeDraining(ctx context.Context, node string, draining bool) error {
+	if draining {
+		_, err := s.client.Put(ctx, prefixDrain+node, "1")
+		return err
+	}
+	_, err := s.client.Delete(ctx, prefixDrain+node)
+	return err
+}
+
+func (s *Store) IsNodeDraining(ctx context.Context, node string) (bool, error) {
+	resp, err := s.client.Get(ctx, prefixDrain+node, clientv3.WithKeysOnly())
+	if err != nil {
+		return false, err
+	}
+	return len(resp.Kvs) > 0, nil
+}
+
+func (s *Store) ListDrainingNodes(ctx context.Context) (map[string]bool, error) {
+	resp, err := s.client.Get(ctx, prefixDrain, clientv3.WithPrefix(), clientv3.WithKeysOnly())
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		out[strings.TrimPrefix(string(kv.Key), prefixDrain)] = true
+	}
+	return out, nil
+}
+
+func (s *Store) ListMembers(ctx context.Context) ([]model.MemberInfo, error) {
+	resp, err := s.client.MemberList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.MemberInfo, 0, len(resp.Members))
+	for _, m := range resp.Members {
+		out = append(out, model.MemberInfo{
+			ID:         m.ID,
+			Name:       m.Name,
+			PeerURLs:   m.PeerURLs,
+			ClientURLs: m.ClientURLs,
+		})
+	}
+	return out, nil
+}
+
+// DBSize returns the local etcd backend database size in bytes (0 for workers).
+func (s *Store) DBSize(ctx context.Context) (int64, error) {
+	if s.etcd == nil {
+		return 0, nil
+	}
+	resp, err := s.client.Status(ctx, s.client.Endpoints()[0])
+	if err != nil {
+		return 0, err
+	}
+	return resp.DbSize, nil
+}
+
+// ReplaceMember removes oldName from a 3-member etcd cluster and adds a new member
+// at newPeerURL, returning the updated --initial-cluster string.
+func (s *Store) ReplaceMember(ctx context.Context, oldName, newName, newPeerURL string) (string, error) {
+	resp, err := s.client.MemberList(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(resp.Members) < 3 {
+		return "", fmt.Errorf("replace requires a 3-member etcd cluster, found %d member(s)", len(resp.Members))
+	}
+	var oldID uint64
+	var parts []string
+	for _, m := range resp.Members {
+		if m.Name == oldName {
+			oldID = m.ID
+			continue
+		}
+		if len(m.PeerURLs) == 0 {
+			return "", fmt.Errorf("member %q has no peer URL", m.Name)
+		}
+		parts = append(parts, m.Name+"="+m.PeerURLs[0])
+	}
+	if oldID == 0 {
+		return "", fmt.Errorf("etcd member %q not found", oldName)
+	}
+	if _, err := s.client.MemberRemove(ctx, oldID); err != nil {
+		return "", fmt.Errorf("remove member %q: %w", oldName, err)
+	}
+	if _, err := s.client.MemberAdd(ctx, []string{newPeerURL}); err != nil {
+		return "", fmt.Errorf("add member %q (%s): %w", newName, newPeerURL, err)
+	}
+	parts = append(parts, newName+"="+newPeerURL)
+	slices.Sort(parts)
+	return strings.Join(parts, ","), nil
+}
+
+func allowedBackupKey(key string) bool {
+	if key == keyS3Config || key == keyClusterID {
+		return true
+	}
+	for _, p := range []string{prefixSandboxes, prefixGrants, prefixSecrets, prefixInboundTokens} {
+		if strings.HasPrefix(key, p) && len(key) > len(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExportBackup dumps durable cluster records without unsealing secrets or S3 credentials.
+// Ephemeral claims, node heartbeats, and events are excluded.
+func (s *Store) ExportBackup(ctx context.Context) (model.BackupSnapshot, error) {
+	offset, err := s.GetRevOffset(ctx)
+	if err != nil {
+		return model.BackupSnapshot{}, err
+	}
+	var entries []model.BackupEntry
+	var clusterID string
+	var maxRev int64
+	for _, key := range []string{keyClusterID, keyS3Config} {
+		resp, err := s.client.Get(ctx, key)
+		if err != nil {
+			return model.BackupSnapshot{}, err
+		}
+		maxRev = max(maxRev, resp.Header.Revision)
+		if len(resp.Kvs) > 0 {
+			val := string(resp.Kvs[0].Value)
+			if key == keyClusterID {
+				clusterID = val
+			}
+			entries = append(entries, model.BackupEntry{Key: key, Value: val})
+		}
+	}
+	for _, prefix := range []string{prefixSandboxes, prefixGrants, prefixSecrets, prefixInboundTokens} {
+		resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
+		if err != nil {
+			return model.BackupSnapshot{}, err
+		}
+		maxRev = max(maxRev, resp.Header.Revision)
+		for _, kv := range resp.Kvs {
+			entries = append(entries, model.BackupEntry{Key: string(kv.Key), Value: string(kv.Value)})
+		}
+	}
+	return model.BackupSnapshot{
+		Version:     "v1",
+		CreatedAt:   time.Now().UTC(),
+		ClusterID:   clusterID,
+		MaxRevision: maxRev + offset,
+		Entries:     entries,
+	}, nil
+}
+
+// ImportBackup restores durable records from ExportBackup, clearing stale sandbox owner
+// metadata and advancing keyRevOffset so post-restore snapshots stay strictly newer.
+func (s *Store) ImportBackup(ctx context.Context, snap model.BackupSnapshot) error {
+	if snap.Version != "v1" {
+		return fmt.Errorf("unsupported backup version %q (want v1)", snap.Version)
+	}
+	for _, e := range snap.Entries {
+		if !allowedBackupKey(e.Key) {
+			return fmt.Errorf("disallowed backup key %q", e.Key)
+		}
+	}
+	for _, e := range snap.Entries {
+		val := e.Value
+		if strings.HasPrefix(e.Key, prefixSandboxes) {
+			var sb model.Sandbox
+			if err := json.Unmarshal([]byte(val), &sb); err != nil {
+				return fmt.Errorf("decode sandbox %q: %w", e.Key, err)
+			}
+			sb.Node = ""
+			sb.BoxID = ""
+			if sb.DesiredState == model.DesiredRunning {
+				sb.Status = model.StatusPending
+				sb.RestartAfter = time.Time{}
+				sb.Error = ""
+			}
+			raw, err := json.Marshal(sb)
+			if err != nil {
+				return err
+			}
+			val = string(raw)
+		}
+		if _, err := s.client.Put(ctx, e.Key, val); err != nil {
+			return fmt.Errorf("restore %q: %w", e.Key, err)
+		}
+	}
+	if snap.ClusterID != "" {
+		if _, err := s.client.Put(ctx, keyClusterID, snap.ClusterID); err != nil {
+			return err
+		}
+	}
+	if snap.MaxRevision > 0 {
+		cur, _ := s.GetRevOffset(ctx)
+		next := max(cur, snap.MaxRevision)
+		if _, err := s.client.Put(ctx, keyRevOffset, strconv.FormatInt(next, 10)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func grantKey(sandbox, id string) string {

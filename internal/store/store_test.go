@@ -488,7 +488,7 @@ func TestStaleGenerationRejected(t *testing.T) {
 			return st.FinishSandboxIfClaimed(ctx, "job", "node-1", "box", 0, claim.Revision, gen)
 		},
 		"crash": func(gen int64) (bool, error) {
-			return st.RecordCrashIfClaimed(ctx, "job", claim.Revision, gen, nil, time.Now())
+			return st.RecordCrashIfClaimed(ctx, "job", "node-1", claim.Revision, gen, nil, time.Now())
 		},
 		"reset": func(gen int64) (bool, error) {
 			return st.ResetCrashCountIfClaimed(ctx, "job", claim.Revision, gen)
@@ -990,5 +990,95 @@ func TestStopSandboxAndStoreHelpers(t *testing.T) {
 	if stopped.DesiredState != model.DesiredFinished || stopped.Status != model.StatusFinished ||
 		!stopped.RestartAfter.IsZero() || stopped.LatestStateKey != "state/cid/job/rev-1.tar.gz" {
 		t.Fatalf("stopped = %+v", stopped)
+	}
+}
+
+func TestClusterIDDrainMembersAndBackupRestore(t *testing.T) {
+	ctx := testContext(t)
+	cfg := singleNodeConfig(t)
+	cfg.SecretsKeyFile = filepath.Join(t.TempDir(), "secrets.key")
+	st := mustOpen(t, cfg)
+
+	cid, err := st.EnsureClusterID(ctx, "cid-first")
+	if err != nil || cid != "cid-first" {
+		t.Fatalf("EnsureClusterID = %q, %v", cid, err)
+	}
+	if got, err := st.EnsureClusterID(ctx, "cid-other"); err != nil || got != "cid-first" {
+		t.Fatalf("EnsureClusterID second = %q, %v; want cid-first", got, err)
+	}
+
+	if err := st.SetNodeDraining(ctx, "node-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := st.IsNodeDraining(ctx, "node-1"); err != nil || !d {
+		t.Fatalf("IsNodeDraining = %v, %v", d, err)
+	}
+	if list, err := st.ListDrainingNodes(ctx); err != nil || !list["node-1"] {
+		t.Fatalf("ListDrainingNodes = %v, %v", list, err)
+	}
+	if err := st.SetNodeDraining(ctx, "node-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := st.IsNodeDraining(ctx, "node-1"); err != nil || d {
+		t.Fatalf("after uncordon IsNodeDraining = %v, %v", d, err)
+	}
+
+	members, err := st.ListMembers(ctx)
+	if err != nil || len(members) != 1 || members[0].Name != "cela-1" {
+		t.Fatalf("ListMembers = %+v, %v", members, err)
+	}
+	if sz, err := st.DBSize(ctx); err != nil || sz <= 0 {
+		t.Fatalf("DBSize = %d, %v", sz, err)
+	}
+
+	if err := st.PutSecret(ctx, model.Secret{Name: "api", Host: "api.example.com", Header: "Authorization", Value: "Bearer s3cr3t"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutS3Config(ctx, model.S3Config{Endpoint: "https://s3.example.com", Bucket: "b", AccessKey: "ak", SecretKey: "sk"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSandbox(ctx, model.Sandbox{
+		Name: "web", Image: "alpine", DesiredState: model.DesiredRunning, Status: model.StatusRunning, Node: "old-node", BoxID: "old-box", LatestStateKey: "state/cid-first/web/rev-10-1-aa.tar.gz",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.ExportBackup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Version != "v1" || snap.ClusterID != "cid-first" || snap.MaxRevision <= 0 {
+		t.Fatalf("backup = %+v", snap)
+	}
+	for _, e := range snap.Entries {
+		if e.Key == "/secrets/api" && (!strings.HasPrefix(e.Value, sealedPrefix) || strings.Contains(e.Value, "s3cr3t")) {
+			t.Fatalf("backup leaked plaintext secret: %q", e.Value)
+		}
+	}
+
+	// Restore into a fresh store using the same secrets key.
+	cfg2 := singleNodeConfig(t)
+	cfg2.SecretsKeyFile = cfg.SecretsKeyFile
+	st2 := mustOpen(t, cfg2)
+	bad := snap
+	bad.Entries = append(bad.Entries, model.BackupEntry{Key: "/claims/evil", Value: "{}"})
+	if err := st2.ImportBackup(ctx, bad); err == nil {
+		t.Fatal("expected disallowed key error")
+	}
+	if err := st2.ImportBackup(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st2.EnsureClusterID(ctx, "new-cid"); err != nil || got != "cid-first" {
+		t.Fatalf("restored cluster_id = %q, %v", got, err)
+	}
+	if off, err := st2.GetRevOffset(ctx); err != nil || off != snap.MaxRevision {
+		t.Fatalf("restored rev_offset = %d, %v; want %d", off, err, snap.MaxRevision)
+	}
+	sec, err := st2.GetSecret(ctx, "api")
+	if err != nil || sec.Value != "Bearer s3cr3t" {
+		t.Fatalf("restored secret = %+v, %v", sec, err)
+	}
+	sb, err := st2.GetSandbox(ctx, "web")
+	if err != nil || sb.Node != "" || sb.BoxID != "" || sb.Status != model.StatusPending || sb.LatestStateKey != "state/cid-first/web/rev-10-1-aa.tar.gz" {
+		t.Fatalf("restored sandbox = %+v, %v", sb, err)
 	}
 }
