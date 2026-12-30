@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/gscode1/cela2/internal/model"
@@ -197,15 +198,22 @@ func (s *Store) FinishSandboxIfClaimed(ctx context.Context, name, node, boxID st
 	})
 }
 
-// RecordCrashIfClaimed increments CrashCount and sets a cluster-wide exponential backoff (max 60s).
-// exitCode is nil if it is unknown.
+// RecordCrashIfClaimed increments CrashCount and sets a cluster-wide exponential backoff (max 60s),
+// or marks the sandbox finished/error once MaxRestarts is reached. exitCode is nil if unknown.
 func (s *Store) RecordCrashIfClaimed(ctx context.Context, name string, claimRev, expectedGen int64, exitCode *int, now time.Time) (bool, error) {
 	return s.mutateSandboxIfClaimed(ctx, name, claimRev, expectedGen, func(sb *model.Sandbox) {
 		sb.CrashCount++
 		sb.ExitCode = exitCode
-		shift := min(sb.CrashCount-1, 5)
-		backoff := min(2*time.Second<<shift, 60*time.Second)
-		sb.RestartAfter = now.UTC().Add(backoff)
+		if sb.MaxRestarts > 0 && sb.CrashCount >= sb.MaxRestarts {
+			sb.DesiredState = model.DesiredFinished
+			sb.Status = model.StatusError
+			sb.Error = fmt.Sprintf("exceeded max_restarts (%d)", sb.MaxRestarts)
+			sb.RestartAfter = time.Time{}
+		} else {
+			shift := min(sb.CrashCount-1, 5)
+			backoff := min(2*time.Second<<shift, 60*time.Second)
+			sb.RestartAfter = now.UTC().Add(backoff)
+		}
 		sb.UpdatedAt = now.UTC()
 	})
 }

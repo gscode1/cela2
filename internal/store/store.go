@@ -199,8 +199,14 @@ func openControl(cfg Config) (*Store, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.ClientSocketPath), 0o755); err != nil {
+	sockDir := filepath.Dir(cfg.ClientSocketPath)
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return nil, err
+	}
+	if filepath.Base(sockDir) == "etcd" {
+		if err := os.Chmod(sockDir, 0o700); err != nil {
+			return nil, err
+		}
 	}
 	_ = os.Remove(cfg.ClientSocketPath)
 
@@ -412,6 +418,34 @@ func (s *Store) Close() error {
 
 func (s *Store) Client() *clientv3.Client { return s.client }
 
+// Err returns the embedded etcd fatal error channel on control nodes, or nil on workers.
+func (s *Store) Err() <-chan error {
+	if s.etcd == nil {
+		return nil
+	}
+	return s.etcd.Err()
+}
+
+// SealBytes encrypts plaintext with the store's sealer bound to aad when configured.
+func (s *Store) SealBytes(aad string, plaintext []byte) ([]byte, error) {
+	if s.sealer == nil {
+		return plaintext, nil
+	}
+	return s.sealer.SealRaw(aad, plaintext)
+}
+
+// OpenBytes decrypts stored data produced by SealBytes. It refuses sealed data if no
+// sealer is configured rather than returning ciphertext verbatim.
+func (s *Store) OpenBytes(aad string, stored []byte) ([]byte, error) {
+	if s.sealer == nil {
+		if IsRawSealed(stored) {
+			return nil, errors.New("stored blob is encrypted but no secrets key is configured")
+		}
+		return stored, nil
+	}
+	return s.sealer.OpenRaw(aad, stored)
+}
+
 // HealthCheck does a linearizable read, which fails unless etcd has a quorum.
 func (s *Store) HealthCheck(ctx context.Context) error {
 	_, err := s.client.Get(clientv3.WithRequireLeader(ctx), "/healthz", clientv3.WithKeysOnly())
@@ -606,8 +640,51 @@ func sandboxSpecChanged(prev, next model.Sandbox) bool {
 		prev.MemoryMiB != next.MemoryMiB ||
 		prev.StateLimitBytes != next.StateLimitBytes ||
 		prev.Port != next.Port ||
+		prev.MaxRestarts != next.MaxRestarts ||
 		!slices.Equal(prev.Cmd, next.Cmd) ||
 		!maps.Equal(prev.Env, next.Env)
+}
+
+// StopSandbox marks a sandbox desired_state=finished without deleting its record or
+// saved state snapshots.
+func (s *Store) StopSandbox(ctx context.Context, name string) (model.Sandbox, error) {
+	sbKey := prefixSandboxes + name
+	for range 3 {
+		getResp, err := s.client.Get(ctx, sbKey)
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+		if len(getResp.Kvs) == 0 {
+			return model.Sandbox{}, model.ErrNotFound
+		}
+		kv := getResp.Kvs[0]
+		var sb model.Sandbox
+		if err := json.Unmarshal(kv.Value, &sb); err != nil {
+			return model.Sandbox{}, err
+		}
+		// Keep StatusError intact when a sandbox already ended with an error.
+		if sb.DesiredState != model.DesiredFinished || sb.Status != model.StatusError {
+			sb.DesiredState = model.DesiredFinished
+			sb.Status = model.StatusFinished
+		}
+		sb.RestartAfter = time.Time{}
+		sb.UpdatedAt = time.Now().UTC()
+		raw, err := json.Marshal(sb)
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+		txnResp, err := s.client.Txn(ctx).
+			If(clientv3.Compare(clientv3.ModRevision(sbKey), "=", kv.ModRevision)).
+			Then(clientv3.OpPut(sbKey, string(raw))).
+			Commit()
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+		if txnResp.Succeeded {
+			return sb, nil
+		}
+	}
+	return model.Sandbox{}, errors.New("concurrent sandbox stop conflict")
 }
 
 // DeleteSandbox transactionally removes the sandbox, its grants, its claim, and its

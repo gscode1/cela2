@@ -940,3 +940,55 @@ func TestRecoverSpace(t *testing.T) {
 		checkWritable(t, ctx, mustOpen(t, cfg))
 	})
 }
+
+func TestStopSandboxAndStoreHelpers(t *testing.T) {
+	ctx := testContext(t)
+	cfg := singleNodeConfig(t)
+	cfg.SecretsKeyFile = filepath.Join(t.TempDir(), "secrets.key")
+	st := mustOpen(t, cfg)
+
+	if st.Err() == nil {
+		t.Error("expected non-nil Err() channel on control store")
+	}
+	sealed, err := st.SealBytes("state:a", []byte("hello"))
+	if err != nil || !IsRawSealed(sealed) {
+		t.Fatalf("SealBytes = %q, %v", sealed, err)
+	}
+	plain, err := st.OpenBytes("state:a", sealed)
+	if err != nil || string(plain) != "hello" {
+		t.Fatalf("OpenBytes = %q, %v", plain, err)
+	}
+	// Worker store without a sealer refuses sealed blobs.
+	unsealed := &Store{}
+	if _, err := unsealed.OpenBytes("state:a", sealed); err == nil {
+		t.Error("expected OpenBytes to reject sealed data without sealer")
+	}
+	if got, err := unsealed.OpenBytes("state:a", []byte("legacy")); err != nil || string(got) != "legacy" {
+		t.Errorf("OpenBytes legacy = %q, %v", got, err)
+	}
+	if unsealed.Err() != nil {
+		t.Error("expected nil Err() channel without embedded etcd")
+	}
+
+	if _, err := st.StopSandbox(ctx, "missing"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("StopSandbox missing = %v, want ErrNotFound", err)
+	}
+	if err := st.PutSandbox(ctx, model.Sandbox{
+		Name:           "job",
+		Image:          "alpine:3.21",
+		DesiredState:   model.DesiredRunning,
+		Status:         model.StatusRunning,
+		LatestStateKey: "state/cid/job/rev-1.tar.gz",
+		RestartAfter:   time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stopped, err := st.StopSandbox(ctx, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopped.DesiredState != model.DesiredFinished || stopped.Status != model.StatusFinished ||
+		!stopped.RestartAfter.IsZero() || stopped.LatestStateKey != "state/cid/job/rev-1.tar.gz" {
+		t.Fatalf("stopped = %+v", stopped)
+	}
+}
