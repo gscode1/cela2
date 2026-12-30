@@ -188,7 +188,7 @@ func TestBadArgsSendNoRequest(t *testing.T) {
 func TestNodes(t *testing.T) {
 	seen := time.Now().Add(-150 * time.Second).UTC().Format(time.RFC3339)
 	c, requests := startAPI(t, http.StatusOK, `[
-		{"name":"cela-1","api_url":"https://10.0.0.1:8443","role":"control","updated_at":"`+seen+`","mem_budget_mib":7168,"mem_reserved_mib":1664,"sandboxes":2},
+		{"name":"cela-1","api_url":"https://10.0.0.1:8443","role":"control","version":"v0.1.0-alpha.4","updated_at":"`+seen+`","mem_budget_mib":7168,"mem_reserved_mib":1664,"sandboxes":2},
 		{"name":"cela-2","api_url":"https://10.0.0.2:8443","role":"control-only","updated_at":"`+seen+`"},
 		{"name":"idle","api_url":"https://10.0.0.3:8443","role":"worker","updated_at":"`+seen+`","mem_budget_mib":512},
 		{"name":"old","api_url":"https://10.0.0.4:8443","role":"worker","updated_at":"`+seen+`"},
@@ -198,13 +198,13 @@ func TestNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "NAME    ROLE          SANDBOXES  MEMORY         API                    LAST_SEEN\n" +
-		"cela-1  control       2          1664/7168 MiB  https://10.0.0.1:8443  2m ago\n" +
-		"cela-2  control-only  -          -              https://10.0.0.2:8443  2m ago\n" +
-		"idle    worker        0          0/512 MiB      https://10.0.0.3:8443  2m ago\n" +
-		"old     worker        -          -              https://10.0.0.4:8443  2m ago\n" +
-		"busy    worker        2          -              https://10.0.0.6:8443  2m ago\n" +
-		"older   -             -          -              https://10.0.0.5:8443  -\n"
+	want := "NAME    ROLE          VERSION         SANDBOXES  MEMORY         API                    LAST_SEEN\n" +
+		"cela-1  control       v0.1.0-alpha.4  2          1664/7168 MiB  https://10.0.0.1:8443  2m ago\n" +
+		"cela-2  control-only  -               -          -              https://10.0.0.2:8443  2m ago\n" +
+		"idle    worker        -               0          0/512 MiB      https://10.0.0.3:8443  2m ago\n" +
+		"old     worker        -               -          -              https://10.0.0.4:8443  2m ago\n" +
+		"busy    worker        -               2          -              https://10.0.0.6:8443  2m ago\n" +
+		"older   -             -               -          -              https://10.0.0.5:8443  -\n"
 	if out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
 	}
@@ -391,5 +391,29 @@ func TestNewClientLimitsReads(t *testing.T) {
 	c, err := newClient(Config{})
 	if err != nil || c.readTimeout != 10*time.Second {
 		t.Errorf("client = %+v, %v; want a read timeout of 10s", c, err)
+	}
+}
+
+func TestStopAndVersionCommands(t *testing.T) {
+	out, err := captureStdout(t, func() error { return Run([]string{"version"}) })
+	if err != nil || strings.TrimSpace(out) != "dev" {
+		t.Errorf("version = %q, %v; want dev", out, err)
+	}
+	c, requests := startAPI(t, http.StatusOK, `{"name":"box","status":"finished"}`)
+	if err := cmdStop(c, nil); err == nil || !strings.Contains(err.Error(), "usage: cela stop") {
+		t.Errorf("stop without args: %v", err)
+	}
+	if err := cmdStop(c, []string{"../bad"}); err == nil || !strings.Contains(err.Error(), "invalid name") {
+		t.Errorf("stop invalid name: %v", err)
+	}
+	if len(*requests) != 0 {
+		t.Errorf("sent requests for bad stop args: %v", *requests)
+	}
+	out, err = captureStdout(t, func() error { return cmdStop(c, []string{"box"}) })
+	if err != nil || out != "box  finished\n" {
+		t.Errorf("stop = %q, %v", out, err)
+	}
+	if got := strings.Join(*requests, ", "); got != "POST /v1/sandboxes/box/stop" {
+		t.Errorf("requests = %q", got)
 	}
 }

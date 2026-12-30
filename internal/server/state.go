@@ -57,25 +57,45 @@ func (s *Server) stateBackendAvailable(ctx context.Context) (bool, error) {
 }
 
 func (s *Server) loadStateArchive(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
+	downloadMax := maxBytes
+	if downloadMax > 0 {
+		// Leave room for the CELAENC1 header, nonce, and GCM tag.
+		downloadMax += 64
+	}
 	s3Cfg, err := s.store.GetS3Config(ctx)
-	if err == nil {
+	var raw []byte
+	switch {
+	case err == nil:
 		cli, cerr := state.NewS3Client(s3Cfg)
 		if cerr != nil {
 			return nil, cerr
 		}
-		archive, gerr := cli.GetObject(ctx, key, maxBytes)
+		var gerr error
+		raw, gerr = cli.GetObject(ctx, key, downloadMax)
 		if errors.Is(gerr, state.ErrObjectNotFound) && s.cfg.AllowLocalState {
 			// Archives saved before S3 was configured exist only locally.
-			if local, lerr := s.readLocalState(key); !errors.Is(lerr, os.ErrNotExist) {
-				return local, lerr
+			local, lerr := s.readLocalState(key)
+			if !errors.Is(lerr, os.ErrNotExist) {
+				raw, gerr = local, lerr
 			}
 		}
-		return archive, gerr
+		if gerr != nil {
+			return nil, gerr
+		}
+	case errors.Is(err, model.ErrNotFound) && s.cfg.AllowLocalState:
+		var lerr error
+		raw, lerr = s.readLocalState(key)
+		if lerr != nil {
+			return nil, lerr
+		}
+	default:
+		return nil, fmt.Errorf("load S3 config for restore %q: %w", key, err)
 	}
-	if errors.Is(err, model.ErrNotFound) && s.cfg.AllowLocalState {
-		return s.readLocalState(key)
+	if store.IsRawSealed(raw) {
+		return s.store.OpenBytes("state:"+key, raw)
 	}
-	return nil, fmt.Errorf("load S3 config for restore %q: %w", key, err)
+	// Accept legacy unsealed archives written by older releases.
+	return raw, nil
 }
 
 func (s *Server) readLocalState(key string) ([]byte, error) {
@@ -417,7 +437,21 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 	}
 
 	key := fmt.Sprintf("%srev-%d-%d-%s.tar.gz", s.statePrefix(name), claim.Revision, time.Now().UTC().UnixNano(), randomStateHex4())
-	if err := s.putStateArchive(ctx, key, archive); err != nil {
+	payload, err := s.store.SealBytes("state:"+key, archive)
+	if err != nil {
+		s.enqueueEvent(model.Event{
+			Type:    model.EventStateSaveFailed,
+			Sandbox: name,
+			Detail:  fmt.Sprintf("rev=%d key=%s err=%v", claim.Revision, key, err),
+		})
+		return "", err
+	}
+	if err := s.putStateArchive(ctx, key, payload); err != nil {
+		s.enqueueEvent(model.Event{
+			Type:    model.EventStateSaveFailed,
+			Sandbox: name,
+			Detail:  fmt.Sprintf("rev=%d key=%s err=%v", claim.Revision, key, err),
+		})
 		// The upload may still have landed, and no record references it yet.
 		s.deleteStateArchive(key)
 		return "", err

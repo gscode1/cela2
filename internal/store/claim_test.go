@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -360,5 +361,42 @@ func TestApplyGenerationDeleteLeaseAndCrashBackoff(t *testing.T) {
 	err = st.RenewClaim(ctx, "app", c1)
 	if !errors.Is(err, ErrLeaseNotFound) && !errors.Is(err, ErrClaimLost) {
 		t.Fatalf("expected ErrLeaseNotFound/ErrClaimLost after delete+reapply, got %v", err)
+	}
+}
+
+func TestRecordCrashMaxRestarts(t *testing.T) {
+	st, ctx := openTestStore(t)
+	sb, _, err := model.ManifestToModel(model.SandboxManifest{
+		Sandbox:     "limited",
+		Image:       "alpine:3.21",
+		Memory:      "512Mi",
+		MaxRestarts: 2,
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := st.ApplySandbox(ctx, sb, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := st.AcquireClaim(ctx, "limited", "node-1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	code := 1
+	if ok, err := st.RecordCrashIfClaimed(ctx, "limited", c.Revision, applied.Generation, &code, now); err != nil || !ok {
+		t.Fatalf("crash 1: ok=%v err=%v", ok, err)
+	}
+	got, _ := st.GetSandbox(ctx, "limited")
+	if got.DesiredState != model.DesiredRunning || got.CrashCount != 1 || !got.RestartAfter.After(now) {
+		t.Fatalf("after crash 1: %+v", got)
+	}
+	if ok, err := st.RecordCrashIfClaimed(ctx, "limited", c.Revision, applied.Generation, &code, now); err != nil || !ok {
+		t.Fatalf("crash 2: ok=%v err=%v", ok, err)
+	}
+	got, _ = st.GetSandbox(ctx, "limited")
+	if got.DesiredState != model.DesiredFinished || got.Status != model.StatusError || !got.RestartAfter.IsZero() || !strings.Contains(got.Error, "max_restarts (2)") {
+		t.Fatalf("after crash 2: %+v", got)
 	}
 }

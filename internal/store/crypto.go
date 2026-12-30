@@ -12,7 +12,15 @@ import (
 	"github.com/gscode1/cela2/internal/pki"
 )
 
-const sealedPrefix = "enc:v1:"
+const (
+	sealedPrefix   = "enc:v1:"
+	rawSealedMagic = "CELAENC1"
+)
+
+// IsRawSealed reports whether data carries the binary AES-256-GCM envelope prefix.
+func IsRawSealed(data []byte) bool {
+	return bytes.HasPrefix(data, []byte(rawSealedMagic))
+}
 
 // Sealer encrypts whole etcd records with AES-256-GCM bound to their etcd key as AAD.
 type Sealer struct {
@@ -74,4 +82,30 @@ func (s *Sealer) Open(aad string, stored []byte) ([]byte, error) {
 		return nil, errors.New("sealed secret truncated")
 	}
 	return s.aead.Open(nil, raw[:ns], raw[ns:], []byte(aad))
+}
+
+// SealRaw encrypts binary blobs (such as state archives) without base64 overhead,
+// binding the ciphertext to aad.
+func (s *Sealer) SealRaw(aad string, plaintext []byte) ([]byte, error) {
+	ns := s.aead.NonceSize()
+	out := make([]byte, len(rawSealedMagic)+ns, len(rawSealedMagic)+ns+len(plaintext)+s.aead.Overhead())
+	copy(out, rawSealedMagic)
+	nonce := out[len(rawSealedMagic):]
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return s.aead.Seal(out, nonce, plaintext, []byte(aad)), nil
+}
+
+// OpenRaw decrypts a blob produced by SealRaw.
+func (s *Sealer) OpenRaw(aad string, stored []byte) ([]byte, error) {
+	if !IsRawSealed(stored) {
+		return nil, errors.New("stored blob is not encrypted with CELAENC1")
+	}
+	payload := stored[len(rawSealedMagic):]
+	ns := s.aead.NonceSize()
+	if len(payload) < ns {
+		return nil, errors.New("sealed blob truncated")
+	}
+	return s.aead.Open(nil, payload[:ns], payload[ns:], []byte(aad))
 }

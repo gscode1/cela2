@@ -61,6 +61,9 @@ func Run(args []string) error {
 	case "-h", "--help", "help":
 		fmt.Println(usage)
 		return nil
+	case "version":
+		fmt.Println(DefaultVersion())
+		return nil
 	case "init":
 		return cmdInit(cfgPath, rest)
 	case "join":
@@ -82,12 +85,21 @@ func Run(args []string) error {
 	return run(client, rest)
 }
 
-const usage = "usage: cela [--config path] <init|join|nodes|apply|run|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|server|sandbox>"
+const usage = "usage: cela [--config path] <init|join|nodes|apply|run|stop|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|version|server|sandbox>"
+
+// DefaultVersion returns the release tag embedded at build time, or "dev" for source builds.
+func DefaultVersion() string {
+	if defaultVersion == "" {
+		return "dev"
+	}
+	return defaultVersion
+}
 
 var clusterCommands = map[string]func(*apiClient, []string) error{
 	"nodes":        cmdNodes,
 	"apply":        cmdApply,
 	"run":          cmdRun,
+	"stop":         cmdStop,
 	"delete":       cmdDelete,
 	"grant":        cmdGrant,
 	"secret":       cmdSecret,
@@ -121,6 +133,21 @@ func cmdApply(c *apiClient, args []string) error {
 	if sb.Error != "" {
 		fmt.Fprintf(os.Stderr, "%s: %s\n", sb.Name, sb.Error)
 	}
+	return nil
+}
+
+func cmdStop(c *apiClient, args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: cela stop <sandbox>")
+	}
+	if err := model.ValidateName(args[0]); err != nil {
+		return err
+	}
+	var sb model.Sandbox
+	if err := c.doJSON(context.Background(), http.MethodPost, "/v1/sandboxes/"+url.PathEscape(args[0])+"/stop", nil, &sb); err != nil {
+		return err
+	}
+	fmt.Printf("%s  %s\n", sb.Name, sb.Status)
 	return nil
 }
 
@@ -431,11 +458,15 @@ func cmdNodes(c *apiClient, args []string) error {
 	}
 	now := time.Now()
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tROLE\tSANDBOXES\tMEMORY\tAPI\tLAST_SEEN")
+	fmt.Fprintln(tw, "NAME\tROLE\tVERSION\tSANDBOXES\tMEMORY\tAPI\tLAST_SEEN")
 	for _, n := range list {
 		role := n.Role
 		if role == "" {
 			role = "-"
+		}
+		version := n.Version
+		if version == "" {
+			version = "-"
 		}
 		// Control-only nodes and nodes running an older version report no budget.
 		sandboxes, memory := "-", "-"
@@ -445,7 +476,7 @@ func cmdNodes(c *apiClient, args []string) error {
 		} else if n.Sandboxes > 0 {
 			sandboxes = fmt.Sprintf("%d", n.Sandboxes)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, role, sandboxes, memory, n.APIURL, formatAge(n.UpdatedAt, now))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, role, version, sandboxes, memory, n.APIURL, formatAge(n.UpdatedAt, now))
 	}
 	return tw.Flush()
 }

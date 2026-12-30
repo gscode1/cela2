@@ -29,14 +29,15 @@ import (
 )
 
 type initNode struct {
-	target  string // e.g. root@192.168.7.69
-	host    string // e.g. 192.168.7.69
-	name    string // e.g. cela-1
-	arch    string // e.g. aarch64
-	useSudo bool   // SSH user is not root
-	binPath string // local path of the Linux binary to install
-	cert    []byte
-	key     []byte
+	target         string // e.g. root@192.168.7.69
+	host           string // e.g. 192.168.7.69
+	name           string // e.g. cela-1
+	arch           string // e.g. aarch64
+	useSudo        bool   // SSH user is not root
+	acceptHostKeys bool   // pass StrictHostKeyChecking=accept-new for scripts
+	binPath        string // local path of the Linux binary to install
+	cert           []byte
+	key            []byte
 }
 
 // defaultVersion is set by release builds with -ldflags -X. Source builds leave it empty, because
@@ -47,10 +48,26 @@ const releasesURL = "https://github.com/gscode1/cela2/releases/download/"
 
 var sshBaseArgs = []string{
 	"-o", "BatchMode=yes",
-	"-o", "StrictHostKeyChecking=accept-new",
 	"-o", "ConnectTimeout=5",
 	"-o", "ServerAliveInterval=5",
 	"-o", "ServerAliveCountMax=3",
+}
+
+func sshArgsFor(acceptHostKeys bool) []string {
+	args := append([]string(nil), sshBaseArgs...)
+	if acceptHostKeys {
+		args = append(args, "-o", "StrictHostKeyChecking=accept-new")
+	}
+	return args
+}
+
+func isUnknownHostKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Host key verification failed") &&
+		!strings.Contains(msg, "REMOTE HOST IDENTIFICATION HAS CHANGED")
 }
 
 // etcdDir exists only on control nodes; workers never run etcd.
@@ -134,13 +151,14 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	cfgPath := fs.String("config", defaultCfgPath, "output path for laptop config YAML")
 	reset := fs.Bool("reset", false, "wipe /var/lib/cela and /run/cela before initializing")
 	controlOnly := fs.Bool("control-only", false, "run no sandboxes on these nodes (no /dev/kvm needed); add workers with cela join")
+	acceptHostKeys := fs.Bool("accept-host-keys", false, "automatically accept unknown SSH host keys (StrictHostKeyChecking=accept-new)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	bin.applyPrecedence(fs)
 	hosts := fs.Args()
 	if len(hosts) != 1 && len(hosts) != 3 {
-		return errors.New("usage: cela init [--binary path] [--version v] [--base-url url] [--config path] [--control-only] [--reset] <user@m1> [<user@m2> <user@m3>]")
+		return errors.New("usage: cela init [--binary path] [--version v] [--base-url url] [--config path] [--control-only] [--accept-host-keys] [--reset] <user@m1> [<user@m2> <user@m3>]")
 	}
 	singleNode := len(hosts) == 1
 	if err := bin.validate(); err != nil {
@@ -164,7 +182,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	seenNames := make(map[string]bool)
 	for i, target := range hosts {
 		fmt.Printf("checking %s...\n", target)
-		name, arch, useSudo, err := checkRemoteHost(target, !*controlOnly)
+		name, arch, useSudo, err := checkRemoteHost(target, !*controlOnly, *acceptHostKeys)
 		if err != nil {
 			return fmt.Errorf("host check %s failed: %w", target, err)
 		}
@@ -175,7 +193,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		if i > 0 && arch != nodes[0].arch {
 			return fmt.Errorf("%s has CPU architecture %s but %s has %s: all nodes must match", target, arch, nodes[0].target, nodes[0].arch)
 		}
-		nodes[i].name, nodes[i].arch, nodes[i].useSudo = name, arch, useSudo
+		nodes[i].name, nodes[i].arch, nodes[i].useSudo, nodes[i].acceptHostKeys = name, arch, useSudo, *acceptHostKeys
 		fmt.Printf("checked %s (name=%s arch=%s)\n", target, name, arch)
 	}
 
@@ -192,7 +210,7 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	hasExistingEtcd := false
 	if !*reset {
 		var err error
-		hasExistingEtcd, err = checkExistingEtcd(nodes, remotePathExists)
+		hasExistingEtcd, err = checkExistingEtcd(nodes, remotePathExists, readRemoteFile)
 		if err != nil {
 			return err
 		}
@@ -336,7 +354,8 @@ func checkResolvableHost(host string, lookup func(string) ([]string, error)) err
 
 // checkExistingEtcd reports whether the nodes already form a cluster. A mix of old and new
 // nodes is refused: etcd ignores a changed --initial-cluster on a node that has data.
-func checkExistingEtcd(nodes []initNode, exists func(n initNode, path string) (bool, error)) (bool, error) {
+func checkExistingEtcd(nodes []initNode, exists func(n initNode, path string) (bool, error), read func(n initNode, path string) (data string, found bool, err error)) (bool, error) {
+	var withNodes []initNode
 	var with, without []string
 	for _, n := range nodes {
 		found, err := exists(n, etcdDir)
@@ -344,15 +363,27 @@ func checkExistingEtcd(nodes []initNode, exists func(n initNode, path string) (b
 			return false, fmt.Errorf("check %s on %s: %w", etcdDir, n.target, err)
 		}
 		if found {
+			withNodes = append(withNodes, n)
 			with = append(with, n.target)
 		} else {
 			without = append(without, n.target)
 		}
 	}
-	if len(with) >= 2 && len(nodes) == 3 && len(without) > 0 {
-		// No hint at --reset here: it would wipe a cluster that still has its data and its quorum.
-		return false, fmt.Errorf("%d control nodes still hold cluster data (%s) but %s does not: replacing a lost control node in place is unsupported",
-			len(with), strings.Join(with, ", "), strings.Join(without, ", "))
+	if len(with) > 0 && len(without) > 0 && len(nodes) == 3 {
+		threeMember := len(with) >= 2
+		if !threeMember && read != nil {
+			for _, n := range withNodes {
+				if unit, found, err := read(n, celaUnitPath); err == nil && found && unitFlag(unit, "--initial-cluster") != "" {
+					threeMember = true
+					break
+				}
+			}
+		}
+		if threeMember {
+			// No hint at --reset here: it would wipe the last surviving copy of a 3-node cluster.
+			return false, fmt.Errorf("%d control nodes still hold cluster data (%s) but %s does not: replacing a lost control node in place is unsupported",
+				len(with), strings.Join(with, ", "), strings.Join(without, ", "))
+		}
 	}
 	if len(with) > 0 && len(without) > 0 {
 		return false, fmt.Errorf("%s already runs etcd but %s does not: in-place 1 → 3 control expansion is unsupported (pass --reset to wipe all cluster data and rebuild, or use cela join to add worker nodes)",
@@ -588,7 +619,7 @@ const missingFileMarker = "MISSING"
 
 // readRemoteFile tells a missing file apart from a failed read, which both make cat fail.
 func readRemoteFile(n initNode, path string) (string, bool, error) {
-	out, err := sshOutput(n.target, readFileCommand(path, n.useSudo))
+	out, err := sshOutput(n.target, readFileCommand(path, n.useSudo), n.acceptHostKeys)
 	if err != nil {
 		return "", false, err
 	}
@@ -606,7 +637,7 @@ func readFileCommand(remotePath string, useSudo bool) string {
 
 // remotePathExists tells a missing path apart from a failed check.
 func remotePathExists(n initNode, path string) (bool, error) {
-	out, err := sshOutput(n.target, pathExistsCommand(path, n.useSudo))
+	out, err := sshOutput(n.target, pathExistsCommand(path, n.useSudo), n.acceptHostKeys)
 	if err != nil {
 		return false, err
 	}
@@ -654,10 +685,23 @@ fi
 }
 
 // checkRemoteHost verifies host prerequisites. With requireSandbox it also needs KVM, and
-// installs bubblewrap if it is missing.
-func checkRemoteHost(target string, requireSandbox bool) (name, arch string, useSudo bool, err error) {
+// installs bubblewrap if it is missing. When acceptHostKeys is false, an unknown host key
+// triggers an interactive OpenSSH prompt on a TTY, or fails with guidance non-interactively.
+func checkRemoteHost(target string, requireSandbox, acceptHostKeys bool) (name, arch string, useSudo bool, err error) {
+	script := "sh -c " + shellQuote(hostCheckScript(requireSandbox))
 	// Run under sh: the login shell may be one that does not word-split ${sudo}.
-	out, err := sshOutput(target, "sh -c "+shellQuote(hostCheckScript(requireSandbox)))
+	out, err := sshOutput(target, script, acceptHostKeys)
+	if err != nil && !acceptHostKeys && isUnknownHostKeyError(err) {
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			return "", "", false, fmt.Errorf("%w (add the host key to ~/.ssh/known_hosts or pass --accept-host-keys)", err)
+		}
+		prompt := exec.Command("ssh", "-o", "ConnectTimeout=5", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", target, "true")
+		prompt.Stdin, prompt.Stdout, prompt.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if perr := prompt.Run(); perr != nil {
+			return "", "", false, fmt.Errorf("SSH host key confirmation failed: %w", perr)
+		}
+		out, err = sshOutput(target, script, false)
+	}
 	if err != nil {
 		return "", "", false, err
 	}
@@ -706,8 +750,9 @@ func prepareCommand(stagedBin string, reset, useSudo bool) string {
 		prep = sudo + "systemctl stop cela-sandbox.service cela.service 2>/dev/null || true; " +
 			sudo + "rm -rf /var/lib/cela /run/cela /etc/cela/secrets.key && "
 	}
-	return prep + sudo + "mkdir -p /var/lib/cela/pki /etc/cela && " +
-		sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela && " +
+	return prep + sudo + "mkdir -p /var/lib/cela/pki /var/lib/cela/boxlite /var/lib/cela/state /etc/cela /run/cela/etcd && " +
+		sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela /run/cela/etcd && " +
+		sudo + "chmod 0755 /var/lib/cela/boxlite /var/lib/cela/state /run/cela && " +
 		sudo + "mv -f " + stagedBin + " /usr/local/bin/cela"
 }
 
@@ -718,34 +763,34 @@ func installNode(n initNode, keys *clusterKeys, spec nodeInstallSpec) error {
 	tmpBin := fmt.Sprintf("/tmp/cela.new.%d", os.Getpid())
 	stagedBin := fmt.Sprintf("/usr/local/bin/.cela.new.%d", os.Getpid())
 	fmt.Printf("uploading binary to %s...\n", n.target)
-	if err := scpUpload(n.binPath, scpTarget(n.target)+":"+tmpBin); err != nil {
+	if err := scpUpload(n.binPath, scpTarget(n.target)+":"+tmpBin, n.acceptHostKeys); err != nil {
 		return fmt.Errorf("scp binary: %w", err)
 	}
 	// Before changing anything: a binary that cannot run here must not replace a working node.
-	if err := sshRun(n.target, stageBinaryCommand(tmpBin, stagedBin, n.useSudo), nil); err != nil {
+	if err := sshRun(n.target, stageBinaryCommand(tmpBin, stagedBin, n.useSudo), nil, n.acceptHostKeys); err != nil {
 		return fmt.Errorf("check binary: %w", err)
 	}
 
-	if err := sshRun(n.target, prepareCommand(stagedBin, spec.reset, n.useSudo), nil); err != nil {
+	if err := sshRun(n.target, prepareCommand(stagedBin, spec.reset, n.useSudo), nil, n.acceptHostKeys); err != nil {
 		return fmt.Errorf("prepare dirs and install binary: %w", err)
 	}
 
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.crt", keys.caCertPEM, "0644", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.crt", keys.caCertPEM, "0644", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.key", keys.caKeyPEM, "0600", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/ca.key", keys.caKeyPEM, "0600", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.crt", n.cert, "0644", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.crt", n.cert, "0644", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.key", n.key, "0600", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/server.key", n.key, "0600", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/var/lib/cela/pki/admin.key", []byte(keys.adminKey+"\n"), "0600", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/var/lib/cela/pki/admin.key", []byte(keys.adminKey+"\n"), "0600", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
-	if err := sshWriteFile(n.target, "/etc/cela/secrets.key", []byte(keys.secretsKey+"\n"), "0600", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, "/etc/cela/secrets.key", []byte(keys.secretsKey+"\n"), "0600", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
 
@@ -756,7 +801,12 @@ Wants=network-online.target
 
 [Service]
 ExecStart=%s
+RuntimeDirectory=cela
+RuntimeDirectoryPreserve=yes
 OOMScoreAdjust=-500
+CPUWeight=500
+IOWeight=500
+WatchdogSec=30
 Restart=on-failure
 RestartSec=2
 
@@ -773,18 +823,23 @@ Requires=cela.service
 ExecStart=/usr/local/bin/cela sandbox --control-sock /run/cela/sandboxd.sock --proxy-sock /run/cela/proxy.sock --bridge-addr 127.0.0.1:3128 --home-dir /var/lib/cela/boxlite --kernel-path /var/lib/cela/krunfw-Image-arm64
 PrivateNetwork=yes
 Delegate=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/cela/boxlite /var/lib/cela/state /run/cela /tmp
+InaccessiblePaths=-/var/lib/cela/pki -/var/lib/cela/etcd -/var/lib/cela/local-state -/etc/cela -/run/cela/etcd
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
 `
-	if err := sshWriteFile(n.target, celaUnitPath, []byte(celaUnit), "0644", n.useSudo); err != nil {
+	if err := sshWriteFile(n.target, celaUnitPath, []byte(celaUnit), "0644", n.useSudo, n.acceptHostKeys); err != nil {
 		return err
 	}
 	units := "cela.service"
 	if spec.sandbox {
-		if err := sshWriteFile(n.target, "/etc/systemd/system/cela-sandbox.service", []byte(sandboxUnit), "0644", n.useSudo); err != nil {
+		if err := sshWriteFile(n.target, "/etc/systemd/system/cela-sandbox.service", []byte(sandboxUnit), "0644", n.useSudo, n.acceptHostKeys); err != nil {
 			return err
 		}
 		units += " cela-sandbox.service"
@@ -792,15 +847,15 @@ WantedBy=multi-user.target
 
 	sudo := sudoPrefix(n.useSudo)
 	enableCmd := "(" + sudo + "restorecon -q /usr/local/bin/cela /etc/cela/secrets.key /etc/systemd/system/cela.service /etc/systemd/system/cela-sandbox.service 2>/dev/null || true) && " + sudo + "systemctl daemon-reload && " + sudo + "systemctl enable " + units
-	return sshRun(n.target, enableCmd, nil)
+	return sshRun(n.target, enableCmd, nil, n.acceptHostKeys)
 }
 
 func systemctl(n initNode, args string) error {
-	return sshRun(n.target, sudoPrefix(n.useSudo)+"systemctl "+args, nil)
+	return sshRun(n.target, sudoPrefix(n.useSudo)+"systemctl "+args, nil, n.acceptHostKeys)
 }
 
 func restartCela(n initNode, sandbox bool) error {
-	return sshRun(n.target, restartCelaCommand(sandbox, n.useSudo), nil)
+	return sshRun(n.target, restartCelaCommand(sandbox, n.useSudo), nil, n.acceptHostKeys)
 }
 
 func restartCelaCommand(sandbox, useSudo bool) string {
@@ -827,7 +882,7 @@ done`
 }
 
 func startSandbox(n initNode) error {
-	if err := sshRun(n.target, startSandboxCommand(n.useSudo), nil); err != nil {
+	if err := sshRun(n.target, startSandboxCommand(n.useSudo), nil, n.acceptHostKeys); err != nil {
 		return fmt.Errorf("start cela-sandbox.service on %s: %w", n.target, err)
 	}
 	return nil
@@ -966,8 +1021,8 @@ func runParallelNodes(nodes []initNode, fn func(initNode) error) error {
 	return nil
 }
 
-func sshRun(target, script string, stdin []byte) error {
-	args := append(append([]string(nil), sshBaseArgs...), target, script)
+func sshRun(target, script string, stdin []byte, acceptHostKeys bool) error {
+	args := append(sshArgsFor(acceptHostKeys), target, script)
 	cmd := exec.Command("ssh", args...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -979,8 +1034,8 @@ func sshRun(target, script string, stdin []byte) error {
 	return nil
 }
 
-func scpUpload(src, dest string) error {
-	args := append(append([]string(nil), sshBaseArgs...), "-C", src, dest)
+func scpUpload(src, dest string, acceptHostKeys bool) error {
+	args := append(sshArgsFor(acceptHostKeys), "-C", src, dest)
 	cmd := exec.Command("scp", args...)
 	if term.IsTerminal(int(os.Stderr.Fd())) {
 		// scp draws its progress bar only on a terminal, and prints its own errors there.
@@ -993,8 +1048,8 @@ func scpUpload(src, dest string) error {
 	return nil
 }
 
-func sshOutput(target, script string) (string, error) {
-	args := append(append([]string(nil), sshBaseArgs...), target, script)
+func sshOutput(target, script string, acceptHostKeys bool) (string, error) {
+	args := append(sshArgsFor(acceptHostKeys), target, script)
 	cmd := exec.Command("ssh", args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -1005,9 +1060,9 @@ func sshOutput(target, script string) (string, error) {
 	return stdout.String(), nil
 }
 
-func sshWriteFile(target, remotePath string, data []byte, mode string, useSudo bool) error {
+func sshWriteFile(target, remotePath string, data []byte, mode string, useSudo, acceptHostKeys bool) error {
 	// Stream file content over stdin so secrets never appear in process arguments.
-	return sshRun(target, writeFileCommand(remotePath, mode, len(data), useSudo), data)
+	return sshRun(target, writeFileCommand(remotePath, mode, len(data), useSudo), data, acceptHostKeys)
 }
 
 // writeFileCommand replaces remotePath with size bytes from stdin, or leaves it untouched.

@@ -80,7 +80,7 @@ func TestParseRunArgs(t *testing.T) {
 
 	t.Run("all flags", func(t *testing.T) {
 		m, follow, err := parseRunArgs([]string{
-			"box", "--image", "alpine", "--cpu", "0.5", "--memory", "1Gi", "--state", "20Mi", "--port", "8080",
+			"box", "--image", "alpine", "--cpu", "0.5", "--memory", "1Gi", "--state", "20Mi", "--port", "8080", "--max-restarts", "3",
 			"--env", "A=1", "--env", "B=x=y", "--env", "EMPTY=",
 			"--grant", "example.com", "--grant", "192.168.1.50:11434,private",
 			"-f", "--", "sh", "-c", "echo hi", "-f",
@@ -92,14 +92,15 @@ func TestParseRunArgs(t *testing.T) {
 			t.Error("follow = false, want true")
 		}
 		want := model.SandboxManifest{
-			Sandbox: "box",
-			Image:   "alpine",
-			CPU:     0.5,
-			Memory:  "1Gi",
-			State:   "20Mi",
-			Port:    8080,
-			Env:     map[string]string{"A": "1", "B": "x=y", "EMPTY": ""},
-			Cmd:     []string{"sh", "-c", "echo hi", "-f"},
+			Sandbox:     "box",
+			Image:       "alpine",
+			CPU:         0.5,
+			Memory:      "1Gi",
+			State:       "20Mi",
+			Port:        8080,
+			MaxRestarts: 3,
+			Env:         map[string]string{"A": "1", "B": "x=y", "EMPTY": ""},
+			Cmd:         []string{"sh", "-c", "echo hi", "-f"},
 			Grants: []model.GrantSpec{
 				{Host: "example.com", Port: 443},
 				{Host: "192.168.1.50", Port: 11434, AllowPrivate: true},
@@ -124,22 +125,23 @@ func TestParseRunArgs(t *testing.T) {
 	})
 
 	for name, args := range map[string][]string{
-		"no args":            nil,
-		"missing name":       {"--image", "alpine"},
-		"invalid name":       {"Bad_Name", "--image", "alpine"},
-		"missing image":      {"box"},
-		"empty image":        {"box", "--image", ""},
-		"env without =":      {"box", "--image", "alpine", "--env", "FOO"},
-		"env empty key":      {"box", "--image", "alpine", "--env", "=bar"},
-		"grant empty secret": {"box", "--image", "alpine", "--grant", "example.com="},
-		"grant bad port":     {"box", "--image", "alpine", "--grant", "example.com:0"},
-		"grant public IP":    {"box", "--image", "alpine", "--grant", "1.1.1.1,private"},
-		"bad memory":         {"box", "--image", "alpine", "--memory", "lots"},
-		"memory too small":   {"box", "--image", "alpine", "--memory", "1Mi"},
-		"bad state":          {"box", "--image", "alpine", "--state", "lots"},
-		"negative port":      {"box", "--image", "alpine", "--port", "-1"},
-		"port too large":     {"box", "--image", "alpine", "--port", "70000"},
-		"unknown flag":       {"box", "--image", "alpine", "--nope"},
+		"no args":              nil,
+		"missing name":         {"--image", "alpine"},
+		"invalid name":         {"Bad_Name", "--image", "alpine"},
+		"missing image":        {"box"},
+		"empty image":          {"box", "--image", ""},
+		"env without =":        {"box", "--image", "alpine", "--env", "FOO"},
+		"env empty key":        {"box", "--image", "alpine", "--env", "=bar"},
+		"grant empty secret":   {"box", "--image", "alpine", "--grant", "example.com="},
+		"grant bad port":       {"box", "--image", "alpine", "--grant", "example.com:0"},
+		"grant public IP":      {"box", "--image", "alpine", "--grant", "1.1.1.1,private"},
+		"bad memory":           {"box", "--image", "alpine", "--memory", "lots"},
+		"memory too small":     {"box", "--image", "alpine", "--memory", "1Mi"},
+		"bad state":            {"box", "--image", "alpine", "--state", "lots"},
+		"negative port":        {"box", "--image", "alpine", "--port", "-1"},
+		"port too large":       {"box", "--image", "alpine", "--port", "70000"},
+		"negative max-restart": {"box", "--image", "alpine", "--max-restarts", "-1"},
+		"unknown flag":         {"box", "--image", "alpine", "--nope"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if m, _, err := parseRunArgs(args); err == nil {

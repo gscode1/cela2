@@ -276,7 +276,14 @@ func TestStateKeysAreNamespacedByCluster(t *testing.T) {
 	h.s3Mu.Lock()
 	archive := h.s3Objs["/cela-state/"+key]
 	h.s3Objs["/cela-state/"+foreign] = archive
-	h.s3Objs["/cela-state/"+legacy] = archive
+	h.s3Mu.Unlock()
+	// Legacy unsealed .tar.gz written by an older release (before archive sealing).
+	legacyArchive, err := state.PackDir(ctx, h.srv.stateDir("job"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.s3Mu.Lock()
+	h.s3Objs["/cela-state/"+legacy] = legacyArchive
 	h.s3Mu.Unlock()
 	if keys, err := h.srv.listStateArchives(ctx, "job"); err != nil || !slices.Equal(keys, []string{key}) {
 		t.Fatalf("listed %v, %v; want only %s", keys, err, key)
@@ -876,5 +883,272 @@ func TestRunCleansPullsAndLimitsProxyHeaders(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
 		t.Errorf("100 KiB of headers: status %d, want 431", resp.StatusCode)
+	}
+}
+
+func TestApplyRejectsUnknownJSONFields(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, true)
+	rec := adminCall(h.srv, http.MethodPost, "/v1/sandboxes", `{"sandbox":"web","image":"alpine:3.21","bogus":true}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "bogus") {
+		t.Fatalf("unknown field: %d %q, want 400 mentioning bogus", rec.Code, rec.Body)
+	}
+}
+
+func TestStopSandboxPreservesStateAndAllowsRerun(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, false)
+	skipImagePulls(h.srv)
+	claim := runSandbox(t, h.srv, "job", 0)
+	key := saveStates(t, h.srv, "job", claim, 1)[0]
+
+	rec := adminCall(h.srv, http.MethodPost, "/v1/sandboxes/job/stop", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stop = %d %q", rec.Code, rec.Body)
+	}
+	var stopped model.Sandbox
+	if err := json.Unmarshal(rec.Body.Bytes(), &stopped); err != nil {
+		t.Fatal(err)
+	}
+	if stopped.DesiredState != model.DesiredFinished || stopped.Status != model.StatusFinished || stopped.LatestStateKey != key {
+		t.Fatalf("stopped = %+v", stopped)
+	}
+	if h.srv.isLocallyOwned("job") {
+		t.Error("stopped sandbox still owned locally")
+	}
+	if _, err := h.srv.store.GetClaim(context.Background(), "job"); !errors.Is(err, model.ErrNotFound) {
+		t.Errorf("claim err = %v, want ErrNotFound", err)
+	}
+	if got := h.s3Keys(""); !slices.Equal(got, []string{key}) {
+		t.Errorf("S3 keys = %v, want [%s]", got, key)
+	}
+
+	// Re-applying runs the finished sandbox again with its saved state intact.
+	rec = adminCall(h.srv, http.MethodPost, "/v1/sandboxes", `{"sandbox":"job","image":"alpine:3.21"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-apply = %d %q", rec.Code, rec.Body)
+	}
+	if sb := getSandbox(t, h.srv, "job"); sb.DesiredState != model.DesiredRunning || sb.LatestStateKey != key {
+		t.Fatalf("after re-apply = %+v", sb)
+	}
+}
+
+func TestSealedStateArchiveRoundTripTamperAndLegacy(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	runDir, err := os.MkdirTemp("/tmp", "c2seal-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+	bundle, err := pki.EnsurePKI(filepath.Join(dataDir, "pki"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(store.Config{
+		Name:             "node-1",
+		DataDir:          dataDir,
+		ClientSocketPath: filepath.Join(runDir, "e.sock"),
+		SecretsKeyFile:   filepath.Join(dataDir, "secrets.key"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	s := newTestNode(t, Config{
+		Name:             "node-1",
+		DataDir:          dataDir,
+		AllowLocalState:  true,
+		SelfFenceTimeout: 15 * time.Second,
+		ClaimTTLSeconds:  25,
+	}, bundle, st, filepath.Join(runDir, "sd.sock"))
+	claim := runSandbox(t, s, "job", 0)
+	if err := os.MkdirAll(s.stateDir("job"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.stateDir("job"), "n"), []byte("secret-state"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	key, err := s.saveSandboxState(ctx, "job", claim, 1<<20, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.readLocalState(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.IsRawSealed(raw) {
+		t.Fatal("saved archive was not sealed with CELAENC1")
+	}
+	if bytes.Contains(raw, []byte("secret-state")) {
+		t.Fatal("sealed archive leaked plaintext")
+	}
+	sb := getSandbox(t, s, "job")
+	dir, err := s.prepareSandboxState(ctx, sb)
+	if err != nil {
+		t.Fatalf("restore sealed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "n")); err != nil || string(got) != "secret-state" {
+		t.Fatalf("restored = %q, %v", got, err)
+	}
+
+	// Copying ciphertext to another key must fail AAD check.
+	otherKey := s.statePrefix("job") + "rev-2-2-deadbeef.tar.gz"
+	p, err := s.localStatePath(otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.loadStateArchive(ctx, otherKey, 1<<20); err == nil {
+		t.Fatal("expected AAD mismatch when ciphertext copied to another key")
+	}
+
+	// Tampering with ciphertext must fail GCM check.
+	tampered := bytes.Clone(raw)
+	tampered[len(tampered)-1] ^= 0xff
+	if err := os.WriteFile(p, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.loadStateArchive(ctx, otherKey, 1<<20); err == nil {
+		t.Fatal("expected GCM auth error on tampered archive")
+	}
+
+	// Unsealed legacy .tar.gz must still load cleanly.
+	legacy, err := state.PackDir(ctx, s.stateDir("job"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.loadStateArchive(ctx, otherKey, 1<<20); err != nil || !bytes.Equal(got, legacy) {
+		t.Fatalf("legacy unsealed load failed: len=%d err=%v", len(got), err)
+	}
+}
+
+func TestS3PutFailureEmitsEvent(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, false)
+	claim := runSandbox(t, h.srv, "job", 0)
+	if err := os.MkdirAll(h.srv.stateDir("job"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Point S3 at a closed port so PutObject fails.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadURL := "http://" + ln.Addr().String()
+	_ = ln.Close()
+	if err := h.srv.store.PutS3Config(context.Background(), model.S3Config{
+		Endpoint: deadURL, Bucket: "b", AccessKey: "ak", SecretKey: "sk",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.saveSandboxState(context.Background(), "job", claim, 1<<20, "v1"); err == nil {
+		t.Fatal("expected S3 upload error")
+	}
+	waitFor(t, "state.save_failed event", func() bool {
+		events, err := h.srv.store.ListEvents(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(events, func(ev model.Event) bool {
+			return ev.Type == model.EventStateSaveFailed && ev.Sandbox == "job"
+		})
+	})
+}
+
+func TestStartFailureBackoffAndEvent(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, true)
+	skipImagePulls(h.srv)
+	h.fake.failStart.Store(true)
+	applySandbox(t, h.srv, "flaky", 0)
+	h.srv.claimAndStart(context.Background(), "flaky")
+
+	sb := getSandbox(t, h.srv, "flaky")
+	if sb.CrashCount != 1 || sb.RestartAfter.IsZero() || sb.Status != model.StatusError {
+		t.Fatalf("after start failure: %+v", sb)
+	}
+	waitFor(t, "sandbox.start_failed event", func() bool {
+		events, err := h.srv.store.ListEvents(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(events, func(ev model.Event) bool {
+			return ev.Type == model.EventSandboxStartFailed && ev.Sandbox == "flaky"
+		})
+	})
+}
+
+func TestDiskPressureSkipsClaimsAndFencesLargest(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, true)
+	skipImagePulls(h.srv)
+	runSandbox(t, h.srv, "small", 0)
+	runSandbox(t, h.srv, "big", 0)
+	for name, size := range map[string]int{"small": 1024, "big": 16 * 1024} {
+		if err := os.MkdirAll(h.srv.stateDir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(h.srv.stateDir(name), "data"), bytes.Repeat([]byte("a"), size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.srv.minFreeDiskBytes = 100
+	h.srv.diskFreeFn = func(string) (uint64, error) { return 50, nil }
+	h.srv.checkDiskPressure(context.Background())
+
+	if !h.srv.diskLow.Load() {
+		t.Fatal("expected diskLow=true")
+	}
+	if h.srv.isLocallyOwned("big") {
+		t.Error("largest /state consumer was not fenced")
+	}
+	if !h.srv.isLocallyOwned("small") {
+		t.Error("smaller sandbox should remain running")
+	}
+	if _, err := os.Stat(h.srv.stateDir("big")); !os.IsNotExist(err) {
+		t.Errorf("big state dir not removed: %v", err)
+	}
+
+	// New sandboxes must not be claimed while diskLow is set.
+	applySandbox(t, h.srv, "waiting", 0)
+	h.srv.purged = true
+	h.srv.reconcileOnce(context.Background())
+	if _, err := h.srv.store.GetClaim(context.Background(), "waiting"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("claimed new sandbox under disk pressure: err=%v", err)
+	}
+
+	h.srv.diskFreeFn = func(string) (uint64, error) { return 200, nil }
+	h.srv.checkDiskPressure(context.Background())
+	if h.srv.diskLow.Load() {
+		t.Fatal("expected diskLow cleared once free space recovered")
+	}
+}
+
+func TestSDNotifyWatchdog(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "c2wd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "notify.sock")
+	conn, err := net.ListenPacket("unixgram", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	t.Setenv("NOTIFY_SOCKET", sock)
+	sdNotifyWatchdog()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	n, _, err := conn.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "WATCHDOG=1" {
+		t.Fatalf("got %q, err=%v; want WATCHDOG=1", string(buf[:n]), err)
 	}
 }

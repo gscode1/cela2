@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gscode1/cela2/internal/model"
@@ -36,6 +37,7 @@ import (
 
 type Config struct {
 	Name             string
+	Version          string
 	ListenAddr       string // e.g. 0.0.0.0:8443
 	AdvertiseURL     string // e.g. https://192.168.7.69:8443
 	PeerURL          string // e.g. https://192.168.7.69:2380
@@ -73,9 +75,15 @@ const (
 	storeTimeout  = 5 * time.Second
 	healthTimeout = 2 * time.Second
 
-	policyResyncInterval = 30 * time.Second
-	minWatchBackoff      = 500 * time.Millisecond
-	maxWatchBackoff      = 5 * time.Second
+	policyResyncInterval   = 30 * time.Second
+	minWatchBackoff        = 500 * time.Millisecond
+	maxWatchBackoff        = 5 * time.Second
+	defaultMinFreeDisk     = uint64(1 << 30) // 1 GiB reserve for etcd and host OS
+	imageGCInterval        = 10 * time.Minute
+	imageUnusedTTL         = 24 * time.Hour
+	watchdogNotifyInterval = 5 * time.Second
+	diskCheckInterval      = 1 * time.Second
+	crashResetUptime       = 5 * time.Minute
 )
 
 // nodeStaleTimeout is three missed heartbeats.
@@ -180,7 +188,12 @@ type Server struct {
 	tokenMissMu     sync.Mutex                    // serializes miss reloads; acquired outside tokenMu
 	tokenMissReload time.Time                     // last reload caused by an unknown token
 
-	purged bool // no orphan purge is due; used only by the reconcile goroutine
+	purged           bool // no orphan purge is due; used only by the reconcile goroutine
+	minFreeDiskBytes uint64
+	diskFreeFn       func(string) (uint64, error)
+	diskLow          atomic.Bool
+	diskWarnLast     time.Time
+	watchdogNotify   func()
 
 	mu           sync.Mutex
 	owned        map[string]*ownedSandbox
@@ -191,6 +204,8 @@ type Server struct {
 	imageState   map[string]string // image -> "" | "pulling" | "ready"
 	imageRetry   map[string]time.Time
 	imageErr     map[string]string // image -> last pull error, until a pull succeeds
+	imageFails   map[string]int    // consecutive pull failures per image
+	imageGCLast  time.Time
 }
 
 func Run(ctx context.Context, cfg Config) error {
@@ -232,9 +247,18 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
+	// Keep systemd's watchdog fed during slow 3-node etcd bootstrap or kernel download.
+	startupCtx, startupCancel := context.WithCancel(ctx)
+	defer startupCancel()
+	go runWatchdogTicker(startupCtx, sdNotifyWatchdog)
+
 	var sbClient *sandboxd.Client
 	var memBudgetMiB int
 	if !cfg.ControlOnly {
+		// Every sandbox start restores /state from S3 or local-state, so clearing
+		// leftover working directories lets etcd reopen after a disk-full crash.
+		cleanDirContents(filepath.Join(cfg.DataDir, "state"))
+
 		sbClient = sandboxd.NewClient(filepath.Join(cfg.RunDir, "sandboxd.sock"))
 		// Nothing fences boxes left from before a restart, and while etcd is unreachable
 		// store.Open keeps failing. Best effort: sandboxd may not be up yet, and
@@ -296,10 +320,19 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 
+	etcdSockDir := filepath.Join(cfg.RunDir, "etcd")
+	if len(cfg.EtcdEndpoints) == 0 {
+		if err := os.MkdirAll(etcdSockDir, 0o700); err != nil {
+			return err
+		}
+		if err := os.Chmod(etcdSockDir, 0o700); err != nil {
+			return err
+		}
+	}
 	stCfg := store.Config{
 		Name:             cfg.Name,
 		DataDir:          cfg.DataDir,
-		ClientSocketPath: filepath.Join(cfg.RunDir, "etcd.sock"),
+		ClientSocketPath: filepath.Join(etcdSockDir, "etcd.sock"),
 		InitialCluster:   cfg.InitialCluster,
 		SecretsKeyFile:   cfg.SecretsKeyFile,
 		ClientURL:        cfg.EtcdClientURL,
@@ -329,28 +362,32 @@ func Run(ctx context.Context, cfg Config) error {
 	defer st.Close()
 
 	s := &Server{
-		cfg:            cfg,
-		pki:            bundle,
-		store:          st,
-		sandboxd:       sbClient,
-		nodeHTTPClient: &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
-		certDir:        certDir,
-		clusterID:      clusterID(bundle),
-		memBudgetMiB:   memBudgetMiB,
-		applyWait:      15 * time.Second,
-		eventCh:        make(chan model.Event, 512),
-		reconcileCh:    make(chan struct{}, 1),
-		aggSeen:        make(map[aggKey]struct{}),
-		aggCounts:      make(map[aggKey]int),
-		inboundTokens:  make(map[string]*inboundTokenEntry),
-		owned:          make(map[string]*ownedSandbox),
-		pendingStop:    make(map[string]int),
-		claiming:       make(map[string]int),
-		logBoxes:       make(map[string]bool),
-		backoffUntil:   make(map[string]time.Time),
-		imageState:     make(map[string]string),
-		imageRetry:     make(map[string]time.Time),
-		imageErr:       make(map[string]string),
+		cfg:              cfg,
+		pki:              bundle,
+		store:            st,
+		sandboxd:         sbClient,
+		nodeHTTPClient:   &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
+		certDir:          certDir,
+		clusterID:        clusterID(bundle),
+		memBudgetMiB:     memBudgetMiB,
+		applyWait:        15 * time.Second,
+		eventCh:          make(chan model.Event, 512),
+		reconcileCh:      make(chan struct{}, 1),
+		aggSeen:          make(map[aggKey]struct{}),
+		aggCounts:        make(map[aggKey]int),
+		inboundTokens:    make(map[string]*inboundTokenEntry),
+		minFreeDiskBytes: defaultMinFreeDisk,
+		diskFreeFn:       runtime.AvailableDiskBytes,
+		watchdogNotify:   sdNotifyWatchdog,
+		owned:            make(map[string]*ownedSandbox),
+		pendingStop:      make(map[string]int),
+		claiming:         make(map[string]int),
+		logBoxes:         make(map[string]bool),
+		backoffUntil:     make(map[string]time.Time),
+		imageState:       make(map[string]string),
+		imageRetry:       make(map[string]time.Time),
+		imageErr:         make(map[string]string),
+		imageFails:       make(map[string]int),
 	}
 
 	if !cfg.ControlOnly {
@@ -431,6 +468,10 @@ func Run(ctx context.Context, cfg Config) error {
 			errCh <- fmt.Errorf("api server: %w", err)
 		}
 	}()
+	startupCancel()
+	if cfg.ControlOnly {
+		go runWatchdogTicker(ctx, s.notifyWatchdog)
+	}
 
 	etcdDesc := "unix://" + stCfg.ClientSocketPath
 	if len(cfg.EtcdEndpoints) > 0 {
@@ -448,6 +489,8 @@ func Run(ctx context.Context, cfg Config) error {
 	select {
 	case err := <-errCh:
 		return err
+	case err := <-st.Err():
+		return fmt.Errorf("embedded etcd: %w", err)
 	case <-ctx.Done():
 	}
 
@@ -767,6 +810,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /v1/sandboxes", s.auth(s.handleApplySandbox))
 	mux.HandleFunc("GET /v1/sandboxes", s.auth(s.handleListSandboxes))
+	mux.HandleFunc("POST /v1/sandboxes/{name}/stop", s.auth(s.handleStopSandbox))
 	mux.HandleFunc("DELETE /v1/sandboxes/{name}", s.auth(s.handleDeleteSandbox))
 	mux.HandleFunc("GET /v1/sandboxes/{name}/logs", s.auth(s.handleLogs))
 	mux.HandleFunc("POST /v1/sandboxes/{name}/exec", s.auth(s.handleExec))
@@ -810,7 +854,9 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) handleApplySandbox(w http.ResponseWriter, r *http.Request) {
 	var m model.SandboxManifest
-	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1031,6 +1077,26 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleStopSandbox(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := model.ValidateName(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := storeCtx(r.Context())
+	sb, err := s.store.StopSandbox(ctx, name)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	s.wakeReconcile()
+	if claim, ok := s.ownedClaim(name); ok {
+		s.stopAndRelease(r.Context(), name, claim)
+	}
+	writeJSON(w, http.StatusOK, sb)
 }
 
 func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
@@ -1600,6 +1666,40 @@ func writeStoreError(w http.ResponseWriter, err error, fallback int) {
 func dirExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
+}
+
+// cleanDirContents removes all entries inside dir without removing dir itself.
+func cleanDirContents(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+	}
+}
+
+func (s *Server) notifyWatchdog() {
+	if s.watchdogNotify != nil {
+		s.watchdogNotify()
+	}
+}
+
+func runWatchdogTicker(ctx context.Context, notify func()) {
+	if notify == nil {
+		return
+	}
+	notify()
+	t := time.NewTicker(watchdogNotifyInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			notify()
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

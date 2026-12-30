@@ -166,3 +166,37 @@ func TestWholeRecordAESGCMSealing(t *testing.T) {
 		t.Fatal("expected decrypt failure with wrong key")
 	}
 }
+
+func TestSealerRawRoundTripAndRejectsTampering(t *testing.T) {
+	key := bytes.Repeat([]byte{0x42}, 32)
+	sealer, err := NewSealer(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte("gzip-bytes-placeholder")
+	sealed, err := sealer.SealRaw("state:k1", plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsRawSealed(sealed) {
+		t.Fatal("expected IsRawSealed true")
+	}
+	got, err := sealer.OpenRaw("state:k1", sealed)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("OpenRaw = %q, %v; want %q", got, err, plain)
+	}
+	if _, err := sealer.OpenRaw("state:k2", sealed); err == nil {
+		t.Fatal("expected AAD mismatch")
+	}
+	tampered := bytes.Clone(sealed)
+	tampered[len(tampered)-1] ^= 0x01
+	if _, err := sealer.OpenRaw("state:k1", tampered); err == nil {
+		t.Fatal("expected GCM auth error on tampered ciphertext")
+	}
+	if _, err := sealer.OpenRaw("state:k1", []byte(rawSealedMagic+"short")); err == nil {
+		t.Fatal("expected truncation error")
+	}
+	if _, err := sealer.OpenRaw("state:k1", plain); err == nil {
+		t.Fatal("expected error for unsealed data")
+	}
+}

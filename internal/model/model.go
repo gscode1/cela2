@@ -23,18 +23,19 @@ var (
 )
 
 const (
-	EventSandboxStarted    = "sandbox.started"
-	EventSandboxExited     = "sandbox.exited"
-	EventSandboxDeleted    = "sandbox.deleted"
-	EventSandboxSelfFenced = "sandbox.self_fenced"
-	EventStateSaved        = "state.saved"
-	EventStateRestored     = "state.restored"
-	EventStateSaveFailed   = "state.save_failed"
-	EventGrantAdded        = "grant.added"
-	EventGrantRemoved      = "grant.removed"
-	EventEgressAllowed     = "egress.allowed"
-	EventEgressBlocked     = "egress.blocked"
-	EventEgressRevoked     = "egress.revoked"
+	EventSandboxStarted     = "sandbox.started"
+	EventSandboxExited      = "sandbox.exited"
+	EventSandboxDeleted     = "sandbox.deleted"
+	EventSandboxSelfFenced  = "sandbox.self_fenced"
+	EventSandboxStartFailed = "sandbox.start_failed"
+	EventStateSaved         = "state.saved"
+	EventStateRestored      = "state.restored"
+	EventStateSaveFailed    = "state.save_failed"
+	EventGrantAdded         = "grant.added"
+	EventGrantRemoved       = "grant.removed"
+	EventEgressAllowed      = "egress.allowed"
+	EventEgressBlocked      = "egress.blocked"
+	EventEgressRevoked      = "egress.revoked"
 )
 
 const (
@@ -66,6 +67,7 @@ type Sandbox struct {
 	LatestStateKey  string            `json:"latest_state_key,omitempty"`
 	Generation      int64             `json:"generation,omitempty"`
 	CrashCount      int               `json:"crash_count,omitempty"`
+	MaxRestarts     int               `json:"max_restarts,omitempty"`
 	RestartAfter    time.Time         `json:"restart_after,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
 	Cmd             []string          `json:"cmd,omitempty"`
@@ -123,6 +125,7 @@ type NodeRecord struct {
 	Name      string    `json:"name"`
 	APIURL    string    `json:"api_url"`
 	Role      string    `json:"role,omitempty"` // "control", "control-only", or "worker"
+	Version   string    `json:"version,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 
 	MemBudgetMiB   int `json:"mem_budget_mib,omitempty"`   // 0: control-only or older version
@@ -170,15 +173,16 @@ type Event struct {
 }
 
 type SandboxManifest struct {
-	Sandbox string            `yaml:"sandbox" json:"sandbox"`
-	Image   string            `yaml:"image" json:"image"`
-	CPU     float64           `yaml:"cpu" json:"cpu"`
-	Memory  string            `yaml:"memory" json:"memory"`
-	State   string            `yaml:"state" json:"state"`
-	Env     map[string]string `yaml:"env" json:"env,omitempty"`
-	Cmd     []string          `yaml:"cmd" json:"cmd,omitempty"`
-	Port    int               `yaml:"port" json:"port,omitempty"`
-	Grants  []GrantSpec       `yaml:"grants" json:"grants,omitempty"`
+	Sandbox     string            `yaml:"sandbox" json:"sandbox"`
+	Image       string            `yaml:"image" json:"image"`
+	CPU         float64           `yaml:"cpu" json:"cpu"`
+	Memory      string            `yaml:"memory" json:"memory"`
+	State       string            `yaml:"state" json:"state"`
+	Env         map[string]string `yaml:"env" json:"env,omitempty"`
+	Cmd         []string          `yaml:"cmd" json:"cmd,omitempty"`
+	Port        int               `yaml:"port" json:"port,omitempty"`
+	MaxRestarts int               `yaml:"max_restarts" json:"max_restarts,omitempty"`
+	Grants      []GrantSpec       `yaml:"grants" json:"grants,omitempty"`
 }
 
 type GrantSpec struct {
@@ -377,6 +381,9 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 	if m.Port < 0 || m.Port > 65535 {
 		return Sandbox{}, nil, fmt.Errorf("port %d out of range", m.Port)
 	}
+	if m.MaxRestarts < 0 {
+		return Sandbox{}, nil, fmt.Errorf("max_restarts %d must be non-negative", m.MaxRestarts)
+	}
 	sb := Sandbox{
 		Name:            m.Sandbox,
 		Image:           strings.TrimSpace(m.Image),
@@ -385,6 +392,7 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 		StateLimitBytes: stateBytes,
 		DesiredState:    DesiredRunning,
 		Status:          StatusPending,
+		MaxRestarts:     m.MaxRestarts,
 		Env:             m.Env,
 		Cmd:             m.Cmd,
 		Port:            m.Port,

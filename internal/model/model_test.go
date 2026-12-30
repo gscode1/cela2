@@ -131,3 +131,30 @@ func TestNormalizeHost(t *testing.T) {
 		t.Errorf("one address has two grant IDs: %s and %s", a, b)
 	}
 }
+
+func TestManifestMaxRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		maxRestarts int
+		wantErr     bool
+	}{
+		{maxRestarts: 0},
+		{maxRestarts: 3},
+		{maxRestarts: -1, wantErr: true},
+	} {
+		sb, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine:3.21", MaxRestarts: tc.maxRestarts}, time.Now().UTC())
+		if (err != nil) != tc.wantErr {
+			t.Errorf("max_restarts %d: err = %v, wantErr %v", tc.maxRestarts, err, tc.wantErr)
+			continue
+		}
+		if err == nil && sb.MaxRestarts != tc.maxRestarts {
+			t.Errorf("max_restarts %d: Sandbox.MaxRestarts = %d", tc.maxRestarts, sb.MaxRestarts)
+		}
+	}
+	m, err := ParseSandboxYAML([]byte("sandbox: web\nimage: alpine:3.21\nmax_restarts: 5\n"))
+	if err != nil || m.MaxRestarts != 5 {
+		t.Fatalf("ParseSandboxYAML max_restarts = %d, err = %v", m.MaxRestarts, err)
+	}
+	if _, err := ParseSandboxYAML([]byte("sandbox: web\nimage: alpine:3.21\nmax_restarts: -2\n")); err == nil {
+		t.Fatal("expected error for negative max_restarts")
+	}
+}

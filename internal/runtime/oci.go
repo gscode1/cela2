@@ -42,6 +42,57 @@ var ociCacheMu sync.Mutex
 // not be read just now.
 var errCorruptBundle = errors.New("corrupt OCI bundle")
 
+// OCIBundleName returns the cache directory name for ref on the current architecture.
+func OCIBundleName(ref string) string {
+	sum := sha256.Sum256([]byte(ref + "\x00" + runtime.GOARCH))
+	return hex.EncodeToString(sum[:8]) + "-" + runtime.GOARCH
+}
+
+// TouchOCIBundle updates dir's mtime so GC keeps recently used images.
+func TouchOCIBundle(dir string, now time.Time) {
+	_ = os.Chtimes(dir, now, now)
+}
+
+// PruneUnusedOCIBundles removes cached bundles that are not referenced by activeRefs and
+// have not been touched within maxUnusedAge (<=0 prunes every unreferenced bundle). It
+// returns the removed bundle directory names.
+func PruneUnusedOCIBundles(cacheRoot string, activeRefs map[string]bool, maxUnusedAge time.Duration, now time.Time) ([]string, error) {
+	ociCacheMu.Lock()
+	defer ociCacheMu.Unlock()
+
+	keep := make(map[string]bool, len(activeRefs))
+	for ref := range activeRefs {
+		keep[OCIBundleName(ref)] = true
+	}
+	entries, err := os.ReadDir(cacheRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cutoff := now.Add(-maxUnusedAge)
+	var removed []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || strings.Contains(name, ".tmp.") || keep[name] {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if maxUnusedAge > 0 && info.ModTime().After(cutoff) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(cacheRoot, name)); err != nil {
+			return removed, err
+		}
+		removed = append(removed, name)
+	}
+	return removed, nil
+}
+
 // EnsureOCIBundle resolves ref to a local OCI image layout directory.
 // If ref starts with "/" or "oci:", it validates and uses that existing local OCI layout directly.
 func EnsureOCIBundle(ctx context.Context, ref, cacheRoot string) (string, error) {
@@ -53,10 +104,12 @@ func EnsureOCIBundle(ctx context.Context, ref, cacheRoot string) (string, error)
 		return "", fmt.Errorf("local OCI layout missing oci-layout or index.json: %s", dir)
 	}
 
-	sum := sha256.Sum256([]byte(ref + "\x00" + runtime.GOARCH))
-	base := hex.EncodeToString(sum[:8]) + "-" + runtime.GOARCH
+	base := OCIBundleName(ref)
 	dir := filepath.Join(cacheRoot, base)
 	if hit, err := checkCachedBundle(dir); err != nil || hit {
+		if hit {
+			TouchOCIBundle(dir, time.Now())
+		}
 		return dir, err
 	}
 	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
@@ -243,6 +296,38 @@ func syncPath(path string) error {
 	return f.Sync()
 }
 
+// verifyCachedKernel reports whether kernelPath matches both the pinned source archive
+// digest and the extracted image digest recorded in kernelPath+".sha256".
+func verifyCachedKernel(kernelPath, wantSourceHash string) bool {
+	st, err := os.Stat(kernelPath)
+	if err != nil || st.Size() == 0 {
+		return false
+	}
+	sidecar, err := os.ReadFile(kernelPath + ".sha256")
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(string(sidecar))
+	if len(fields) != 2 || fields[0] != wantSourceHash {
+		return false
+	}
+	got, err := fileSHA256Hex(kernelPath)
+	return err == nil && got == fields[1]
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // EnsureKernelImage extracts the raw ARM64 Linux Image from libkrunfw.so.5 so
 // BoxLite can boot via custom-kernel instead of dlopen()ing libkrunfw.so.5 from
 // its static glibc-2.28 shim on CentOS Stream 10 (glibc 2.39).
@@ -250,30 +335,21 @@ func EnsureKernelImage(ctx context.Context, kernelPath string) error {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "arm64" {
 		return nil
 	}
-	if st, err := os.Stat(kernelPath); err == nil && st.Size() > 0 {
+	if verifyCachedKernel(kernelPath, libkrunfwArm64SHA256) {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(kernelPath), 0o755); err != nil {
 		return err
 	}
 
-	var soPath string
-	if home, err := os.UserHomeDir(); err == nil {
-		matches, _ := filepath.Glob(filepath.Join(home, ".local", "share", "boxlite", "runtimes", "*", "libkrunfw.so.5"))
-		if len(matches) > 0 {
-			soPath = matches[0]
-		}
+	tmpDir, err := os.MkdirTemp("", "cela-krunfw-*")
+	if err != nil {
+		return err
 	}
-	if soPath == "" {
-		tmpDir, err := os.MkdirTemp("", "cela-krunfw-*")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(tmpDir)
-		soPath = filepath.Join(tmpDir, "libkrunfw.so.5.4.0")
-		if err := downloadLibkrunfwArm64(ctx, soPath); err != nil {
-			return err
-		}
+	defer os.RemoveAll(tmpDir)
+	soPath := filepath.Join(tmpDir, "libkrunfw.so.5.4.0")
+	if err := downloadLibkrunfwArm64(ctx, soPath); err != nil {
+		return err
 	}
 	return extractKernelBundle(soPath, kernelPath)
 }
@@ -393,6 +469,16 @@ func extractKernelBundle(soPath, kernelPath string) error {
 	}
 	if err := os.Rename(tmpPath, kernelPath); err != nil {
 		_ = os.Remove(tmpPath)
+		return err
+	}
+	sum := sha256.Sum256(buf)
+	sidecarTmp := kernelPath + ".sha256.tmp." + strconv.Itoa(os.Getpid())
+	sidecarData := fmt.Sprintf("%s %s\n", libkrunfwArm64SHA256, hex.EncodeToString(sum[:]))
+	if err := os.WriteFile(sidecarTmp, []byte(sidecarData), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(sidecarTmp, kernelPath+".sha256"); err != nil {
+		_ = os.Remove(sidecarTmp)
 		return err
 	}
 	return nil

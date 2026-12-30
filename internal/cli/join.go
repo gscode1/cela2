@@ -24,13 +24,14 @@ func cmdJoin(defaultCfgPath string, args []string) error {
 	var bin binarySource
 	bin.addFlags(fs)
 	cfgPath := fs.String("config", defaultCfgPath, "path of the laptop config YAML written by cela init")
+	acceptHostKeys := fs.Bool("accept-host-keys", false, "automatically accept unknown SSH host keys (StrictHostKeyChecking=accept-new)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	bin.applyPrecedence(fs)
 	targets := fs.Args()
 	if *from == "" || len(targets) == 0 {
-		return errors.New("usage: cela join --from <user@control> [--binary path] [--version v] [--base-url url] [--config path] <user@w1> [<user@w2> ...]")
+		return errors.New("usage: cela join --from <user@control> [--binary path] [--version v] [--base-url url] [--config path] [--accept-host-keys] <user@w1> [<user@w2> ...]")
 	}
 	if err := checkJoinTargets(*from, targets); err != nil {
 		return err
@@ -75,11 +76,11 @@ func cmdJoin(defaultCfgPath string, args []string) error {
 		return err
 	}
 
-	keys, fromArch, err := loadControlKeys(*from, cfg)
+	keys, fromArch, err := loadControlKeys(*from, cfg, *acceptHostKeys)
 	if err != nil {
 		return err
 	}
-	workers, err := checkWorkers(targets, fromArch, existing, etcdEndpoints, checkRemoteHost, remotePathExists, readRemoteFile)
+	workers, err := checkWorkers(targets, fromArch, existing, etcdEndpoints, *acceptHostKeys, checkRemoteHost, remotePathExists, readRemoteFile)
 	if err != nil {
 		return err
 	}
@@ -192,13 +193,13 @@ func isNotFound(err error) bool {
 }
 
 // loadControlKeys reads the cluster keys and the CPU architecture from a control node.
-func loadControlKeys(from string, cfg Config) (*clusterKeys, string, error) {
+func loadControlKeys(from string, cfg Config, acceptHostKeys bool) (*clusterKeys, string, error) {
 	fmt.Printf("checking %s...\n", from)
-	_, arch, useSudo, err := checkRemoteHost(from, false)
+	_, arch, useSudo, err := checkRemoteHost(from, false, acceptHostKeys)
 	if err != nil {
 		return nil, "", fmt.Errorf("host check %s failed: %w", from, err)
 	}
-	keys, err := readNodeKeys(initNode{target: from, useSudo: useSudo}, readRemoteFile)
+	keys, err := readNodeKeys(initNode{target: from, useSudo: useSudo, acceptHostKeys: acceptHostKeys}, readRemoteFile)
 	if err != nil {
 		return nil, "", fmt.Errorf("cluster keys on %s: %w", from, err)
 	}
@@ -249,7 +250,8 @@ func checkWorkers(
 	controlArch string,
 	existing map[string]string,
 	etcdEndpoints []string,
-	checkHost func(target string, requireSandbox bool) (name, arch string, useSudo bool, err error),
+	acceptHostKeys bool,
+	checkHost func(target string, requireSandbox, acceptHostKeys bool) (name, arch string, useSudo bool, err error),
 	pathExists func(n initNode, path string) (bool, error),
 	readFile func(n initNode, path string) (data string, found bool, err error),
 ) ([]initNode, error) {
@@ -261,11 +263,11 @@ func checkWorkers(
 			return nil, err
 		}
 		fmt.Printf("checking %s...\n", target)
-		name, arch, useSudo, err := checkHost(target, true)
+		name, arch, useSudo, err := checkHost(target, true, acceptHostKeys)
 		if err != nil {
 			return nil, fmt.Errorf("host check %s failed: %w", target, err)
 		}
-		w := initNode{target: target, host: host, name: name, arch: arch, useSudo: useSudo}
+		w := initNode{target: target, host: host, name: name, arch: arch, useSudo: useSudo, acceptHostKeys: acceptHostKeys}
 		if arch != controlArch {
 			return nil, fmt.Errorf("%s has CPU architecture %s but the control node has %s: all nodes must match", target, arch, controlArch)
 		}
