@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gscode1/cela2/internal/model"
+	"github.com/gscode1/cela2/internal/pki"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.etcd.io/etcd/client/pkg/v3/types"
@@ -39,6 +40,8 @@ const (
 	PrefixClaims        = "/claims/"
 	PrefixNodes         = "/nodes/"
 	PrefixDrain         = "/drain/"
+	PrefixRevokedNodes  = "/revoked-nodes/"
+	KeyAdminKeyHash     = "/config/admin_key_hash"
 
 	prefixSandboxes       = PrefixSandboxes
 	prefixSandboxStatus   = PrefixSandboxStatus
@@ -53,9 +56,11 @@ const (
 	prefixEventsLifecycle = prefixEvents + "lifecycle/"
 	prefixInboundTokens   = "/inbound-tokens/"
 	prefixDrain           = PrefixDrain
+	prefixRevokedNodes    = PrefixRevokedNodes
 	keyS3Config           = "/config/s3"
 	keyClusterID          = "/config/cluster_id"
 	keyRevOffset          = "/config/rev_offset"
+	keyAdminKeyHash       = KeyAdminKeyHash
 
 	// Sandboxes can trigger egress and state events at will, so those must not push out
 	// lifecycle events.
@@ -94,9 +99,13 @@ type Config struct {
 	ClientCertFile string
 	ClientKeyFile  string
 
-	RequireSecretsKey   bool  // fail instead of creating a missing SecretsKeyFile; always on for workers
-	NodeLeaseTTLSeconds int64 // defaults to 60
+	RequireSecretsKey    bool   // fail instead of creating a missing SecretsKeyFile; always on for workers
+	NodeLeaseTTLSeconds  int64  // defaults to 60
+	EtcdAuthRootPassword string // control only: enables etcd cert-CN auth and worker RBAC
 }
+
+// ErrNodeRevoked is returned when attempting to register a node name that has been revoked.
+var ErrNodeRevoked = errors.New("node is revoked")
 
 type Store struct {
 	etcd     *embed.Etcd // nil on workers
@@ -296,6 +305,10 @@ func openControl(cfg Config) (*Store, error) {
 		ec.PeerTLSInfo.KeyFile = cfg.PeerKeyFile
 		ec.PeerTLSInfo.TrustedCAFile = cfg.PeerCAFile
 		ec.PeerTLSInfo.ClientCertAuth = cfg.PeerCAFile != ""
+		if cfg.PeerCAFile != "" && pki.CertHasDNSName(cfg.PeerCertFile, pki.ControlPeerHostname) {
+			// Reject worker certificates signed by the same cluster CA on the :2380 peer port.
+			ec.PeerTLSInfo.AllowedHostnames = []string{pki.ControlPeerHostname}
+		}
 	}
 
 	e, err := embed.StartEtcd(ec)
@@ -323,10 +336,15 @@ func openControl(cfg Config) (*Store, error) {
 		}
 	}
 
-	cli, err := clientv3.New(clientv3.Config{
+	cliCfg := clientv3.Config{
 		Endpoints:   []string{"unix://" + cfg.ClientSocketPath},
 		DialTimeout: 5 * time.Second,
-	})
+	}
+	if cfg.EtcdAuthRootPassword != "" {
+		cliCfg.Username = "root"
+		cliCfg.Password = cfg.EtcdAuthRootPassword
+	}
+	cli, err := clientv3.New(cliCfg)
 	if err != nil {
 		e.Close()
 		return nil, fmt.Errorf("connect embedded etcd: %w", err)
@@ -335,11 +353,215 @@ func openControl(cfg Config) (*Store, error) {
 	st := &Store{etcd: e, client: cli, sealer: sealer, nodeLeaseTTL: cfg.NodeLeaseTTLSeconds}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.StartupTimeout)
 	defer cancel()
+	if cfg.EtcdAuthRootPassword != "" {
+		if err := st.ensureEtcdAuth(ctx, cfg.ClientSocketPath, cfg.EtcdAuthRootPassword); err != nil {
+			_ = st.Close()
+			return nil, fmt.Errorf("configure etcd RBAC: %w", err)
+		}
+	}
 	// Reads and deletes still work without free space, so a failure must not keep the node down.
 	if err := st.RecoverSpace(ctx); err != nil {
 		e.GetLogger().Sugar().Warnf("recover etcd space: %v", err)
 	}
 	return st, nil
+}
+
+func (s *Store) reconnectRootClient(socketPath, rootPassword string) error {
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"unix://" + socketPath},
+		DialTimeout: 5 * time.Second,
+		Username:    "root",
+		Password:    rootPassword,
+	})
+	if err != nil {
+		return err
+	}
+	old := s.client
+	s.client = cli
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
+func isAuthRaceErr(err error) bool {
+	return errors.Is(err, rpctypes.ErrUserEmpty) ||
+		errors.Is(err, rpctypes.ErrInvalidAuthToken) ||
+		errors.Is(err, rpctypes.ErrAuthFailed) ||
+		errors.Is(err, rpctypes.ErrPermissionDenied)
+}
+
+func (s *Store) ensureEtcdAuth(ctx context.Context, socketPath, rootPassword string) error {
+	for attempt := range 2 {
+		err := s.ensureEtcdAuthOnce(ctx, socketPath, rootPassword)
+		if err == nil {
+			return nil
+		}
+		if attempt == 0 && isAuthRaceErr(err) {
+			if rerr := s.reconnectRootClient(socketPath, rootPassword); rerr != nil {
+				return rerr
+			}
+			continue
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureEtcdAuthOnce(ctx context.Context, socketPath, rootPassword string) error {
+	status, err := s.client.AuthStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if !status.Enabled {
+		if _, err := s.client.UserAdd(ctx, "root", rootPassword); err != nil && !errors.Is(err, rpctypes.ErrUserAlreadyExist) {
+			return err
+		}
+		if _, err := s.client.RoleAdd(ctx, "root"); err != nil && !errors.Is(err, rpctypes.ErrRoleAlreadyExist) {
+			return err
+		}
+		if _, err := s.client.UserGrantRole(ctx, "root", "root"); err != nil {
+			return err
+		}
+	}
+	if err := s.ensureWorkerRole(ctx); err != nil {
+		return err
+	}
+	if !status.Enabled {
+		if _, err := s.client.AuthEnable(ctx); err != nil && !errors.Is(err, rpctypes.ErrAuthOldRevision) {
+			return err
+		}
+		return s.reconnectRootClient(socketPath, rootPassword)
+	}
+	return nil
+}
+
+func (s *Store) ensureWorkerRole(ctx context.Context) error {
+	if _, err := s.client.RoleAdd(ctx, "worker"); err != nil && !errors.Is(err, rpctypes.ErrRoleAlreadyExist) {
+		return err
+	}
+	readPrefixes := []string{
+		prefixSandboxes,
+		prefixGrants,
+		prefixSecrets,
+		prefixInboundTokens,
+		"/config/",
+		prefixDrain,
+		prefixRevokedNodes,
+		prefixNodes,
+	}
+	for _, p := range readPrefixes {
+		if _, err := s.client.RoleGrantPermission(ctx, "worker", p, clientv3.GetPrefixRangeEnd(p), clientv3.PermissionType(clientv3.PermRead)); err != nil {
+			return err
+		}
+	}
+	if _, err := s.client.RoleGrantPermission(ctx, "worker", "/healthz", "", clientv3.PermissionType(clientv3.PermRead)); err != nil {
+		return err
+	}
+	rwPrefixes := []string{
+		prefixClaims,
+		prefixSandboxStatus,
+		prefixSandboxState,
+		prefixEvents,
+	}
+	for _, p := range rwPrefixes {
+		if _, err := s.client.RoleGrantPermission(ctx, "worker", p, clientv3.GetPrefixRangeEnd(p), clientv3.PermissionType(clientv3.PermReadWrite)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureWorkerEtcdUser grants etcd RBAC permissions for a worker's CN=worker:<name>
+// certificate. It refuses to register revoked node names.
+func (s *Store) EnsureWorkerEtcdUser(ctx context.Context, name string) error {
+	if err := model.ValidateName(name); err != nil {
+		return fmt.Errorf("worker name: %w", err)
+	}
+	revoked, err := s.IsNodeRevoked(ctx, name)
+	if err != nil {
+		return err
+	}
+	if revoked {
+		return fmt.Errorf("%w: %s", ErrNodeRevoked, name)
+	}
+	status, err := s.client.AuthStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if !status.Enabled {
+		return nil
+	}
+	if err := s.ensureWorkerRole(ctx); err != nil {
+		return err
+	}
+	user := pki.WorkerCNPrefix + name
+	if _, err := s.client.UserAddWithOptions(ctx, user, "", &clientv3.UserAddOptions{NoPassword: true}); err != nil && !errors.Is(err, rpctypes.ErrUserAlreadyExist) {
+		return err
+	}
+	if _, err := s.client.RoleAdd(ctx, user); err != nil && !errors.Is(err, rpctypes.ErrRoleAlreadyExist) {
+		return err
+	}
+	if _, err := s.client.RoleGrantPermission(ctx, user, prefixNodes+name, "", clientv3.PermissionType(clientv3.PermReadWrite)); err != nil {
+		return err
+	}
+	if _, err := s.client.UserGrantRole(ctx, user, "worker"); err != nil {
+		return err
+	}
+	if _, err := s.client.UserGrantRole(ctx, user, user); err != nil {
+		return err
+	}
+	return nil
+}
+
+// RevokeNode adds name to the persistent revocation denylist, deletes its live node
+// record, and removes its etcd user/role so its client certificate loses access immediately.
+func (s *Store) RevokeNode(ctx context.Context, name string) error {
+	if err := model.ValidateName(name); err != nil {
+		return fmt.Errorf("node name: %w", err)
+	}
+	_, err := s.client.Txn(ctx).Then(
+		clientv3.OpPut(prefixRevokedNodes+name, time.Now().UTC().Format(time.RFC3339)),
+		clientv3.OpDelete(prefixNodes+name),
+	).Commit()
+	if err != nil {
+		return err
+	}
+	status, err := s.client.AuthStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if !status.Enabled {
+		return nil
+	}
+	user := pki.WorkerCNPrefix + name
+	if _, err := s.client.UserDelete(ctx, user); err != nil && !errors.Is(err, rpctypes.ErrUserNotFound) {
+		return err
+	}
+	if _, err := s.client.RoleDelete(ctx, user); err != nil && !errors.Is(err, rpctypes.ErrRoleNotFound) {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) IsNodeRevoked(ctx context.Context, name string) (bool, error) {
+	resp, err := s.client.Get(ctx, prefixRevokedNodes+name, clientv3.WithKeysOnly())
+	if err != nil {
+		return false, err
+	}
+	return len(resp.Kvs) > 0, nil
+}
+
+func (s *Store) ListRevokedNodes(ctx context.Context) (map[string]bool, error) {
+	resp, err := s.client.Get(ctx, prefixRevokedNodes, clientv3.WithPrefix(), clientv3.WithKeysOnly())
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		out[strings.TrimPrefix(string(kv.Key), prefixRevokedNodes)] = true
+	}
+	return out, nil
 }
 
 // openSealer returns nil if no key file is configured and none is required.
@@ -615,12 +837,14 @@ func (s *Store) RecoverSpace(ctx context.Context) error {
 
 // ClusterSnapshot holds a consistent point-in-time view of the keys watched by Server.
 type ClusterSnapshot struct {
-	Specs    map[string]model.Sandbox
-	Statuses map[string]model.SandboxStatusRecord
-	States   map[string]model.SandboxStateRecord
-	Claims   map[string]model.Claim
-	Nodes    map[string]model.NodeRecord
-	Draining map[string]bool
+	Specs        map[string]model.Sandbox
+	Statuses     map[string]model.SandboxStatusRecord
+	States       map[string]model.SandboxStateRecord
+	Claims       map[string]model.Claim
+	Nodes        map[string]model.NodeRecord
+	Draining     map[string]bool
+	AdminKeyHash string
+	RevokedNodes map[string]bool
 }
 
 // SnapshotCluster reads all watched cluster prefixes in a single etcd transaction.
@@ -632,17 +856,20 @@ func (s *Store) SnapshotCluster(ctx context.Context) (ClusterSnapshot, int64, er
 		clientv3.OpGet(prefixClaims, clientv3.WithPrefix()),
 		clientv3.OpGet(prefixNodes, clientv3.WithPrefix()),
 		clientv3.OpGet(prefixDrain, clientv3.WithPrefix(), clientv3.WithKeysOnly()),
+		clientv3.OpGet(keyAdminKeyHash),
+		clientv3.OpGet(prefixRevokedNodes, clientv3.WithPrefix(), clientv3.WithKeysOnly()),
 	).Commit()
 	if err != nil {
 		return ClusterSnapshot{}, 0, err
 	}
 	snap := ClusterSnapshot{
-		Specs:    make(map[string]model.Sandbox),
-		Statuses: make(map[string]model.SandboxStatusRecord),
-		States:   make(map[string]model.SandboxStateRecord),
-		Claims:   make(map[string]model.Claim),
-		Nodes:    make(map[string]model.NodeRecord),
-		Draining: make(map[string]bool),
+		Specs:        make(map[string]model.Sandbox),
+		Statuses:     make(map[string]model.SandboxStatusRecord),
+		States:       make(map[string]model.SandboxStateRecord),
+		Claims:       make(map[string]model.Claim),
+		Nodes:        make(map[string]model.NodeRecord),
+		Draining:     make(map[string]bool),
+		RevokedNodes: make(map[string]bool),
 	}
 	for _, kv := range resp.Responses[0].GetResponseRange().Kvs {
 		var sb model.Sandbox
@@ -682,6 +909,12 @@ func (s *Store) SnapshotCluster(ctx context.Context) (ClusterSnapshot, int64, er
 	}
 	for _, kv := range resp.Responses[5].GetResponseRange().Kvs {
 		snap.Draining[strings.TrimPrefix(string(kv.Key), prefixDrain)] = true
+	}
+	if kvs := resp.Responses[6].GetResponseRange().Kvs; len(kvs) > 0 {
+		snap.AdminKeyHash = strings.TrimSpace(string(kvs[0].Value))
+	}
+	for _, kv := range resp.Responses[7].GetResponseRange().Kvs {
+		snap.RevokedNodes[strings.TrimPrefix(string(kv.Key), prefixRevokedNodes)] = true
 	}
 	return snap, resp.Header.Revision, nil
 }
@@ -1182,6 +1415,9 @@ func (s *Store) PutGrant(ctx context.Context, g model.Grant) error {
 	if g.Port < 1 || g.Port > 65535 {
 		return fmt.Errorf("invalid port %d", g.Port)
 	}
+	if g.TCP && strings.TrimSpace(g.Secret) != "" {
+		return errors.New("tcp grant cannot be combined with a secret")
+	}
 	if g.ID == "" {
 		g.ID = model.GrantID(g.Host, g.Port)
 	}
@@ -1275,6 +1511,16 @@ func (s *Store) PutSecret(ctx context.Context, sec model.Secret) error {
 	if sec.Value == "" || strings.ContainsAny(sec.Value, "\r\n") {
 		return errors.New("secret value must be non-empty and single-line")
 	}
+	methods, err := normalizeSecretMethods(sec.Methods)
+	if err != nil {
+		return err
+	}
+	sec.Methods = methods
+	prefix, err := normalizeSecretPathPrefix(sec.PathPrefix)
+	if err != nil {
+		return err
+	}
+	sec.PathPrefix = prefix
 	sec.UpdatedAt = time.Now().UTC()
 	raw, err := json.Marshal(sec)
 	if err != nil {
@@ -1697,6 +1943,115 @@ func (s *Store) EnsureClusterID(ctx context.Context, fallbackID string) (string,
 	return fallbackID, nil
 }
 
+// GetClusterID returns the stored cluster ID without writing (safe for worker RBAC).
+func (s *Store) GetClusterID(ctx context.Context) (string, error) {
+	resp, err := s.client.Get(ctx, keyClusterID)
+	if err != nil {
+		return "", err
+	}
+	if len(resp.Kvs) == 0 || len(resp.Kvs[0].Value) == 0 {
+		return "", model.ErrNotFound
+	}
+	return string(resp.Kvs[0].Value), nil
+}
+
+// EnsureAdminKeyHash stores hashHex atomically if absent and returns the active hash.
+func (s *Store) EnsureAdminKeyHash(ctx context.Context, hashHex string) (string, error) {
+	if _, err := decodeTokenHash(hashHex); err != nil {
+		return "", err
+	}
+	hashHex = strings.ToLower(hashHex)
+	resp, err := s.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(keyAdminKeyHash), "=", 0)).
+		Then(clientv3.OpPut(keyAdminKeyHash, hashHex)).
+		Else(clientv3.OpGet(keyAdminKeyHash)).
+		Commit()
+	if err != nil {
+		return "", err
+	}
+	if resp.Succeeded {
+		return hashHex, nil
+	}
+	if kvs := resp.Responses[0].GetResponseRange().Kvs; len(kvs) > 0 && len(kvs[0].Value) > 0 {
+		return strings.TrimSpace(string(kvs[0].Value)), nil
+	}
+	return hashHex, nil
+}
+
+func (s *Store) GetAdminKeyHash(ctx context.Context) (string, error) {
+	resp, err := s.client.Get(ctx, keyAdminKeyHash)
+	if err != nil {
+		return "", err
+	}
+	if len(resp.Kvs) == 0 || len(resp.Kvs[0].Value) == 0 {
+		return "", model.ErrNotFound
+	}
+	return strings.TrimSpace(string(resp.Kvs[0].Value)), nil
+}
+
+func (s *Store) PutAdminKeyHash(ctx context.Context, hashHex string) error {
+	if _, err := decodeTokenHash(hashHex); err != nil {
+		return err
+	}
+	_, err := s.client.Put(ctx, keyAdminKeyHash, strings.ToLower(hashHex))
+	return err
+}
+
+func normalizeSecretMethods(methods []string) ([]string, error) {
+	if len(methods) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(methods))
+	out := make([]string, 0, len(methods))
+	for _, raw := range methods {
+		m := strings.ToUpper(strings.TrimSpace(raw))
+		if m == "" {
+			continue
+		}
+		if m == "TRACE" || m == "CONNECT" {
+			return nil, fmt.Errorf("secret method %q is not allowed", m)
+		}
+		for i := range len(m) {
+			if m[i] < 'A' || m[i] > 'Z' {
+				return nil, fmt.Errorf("invalid secret HTTP method %q", raw)
+			}
+		}
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func normalizeSecretPathPrefix(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("secret path_prefix %q must start with '/'", raw)
+	}
+	if strings.ContainsAny(p, "?#") {
+		return "", fmt.Errorf("secret path_prefix %q must not contain '?' or '#'", raw)
+	}
+	for i := range len(p) {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return "", fmt.Errorf("secret path_prefix %q contains control characters", raw)
+		}
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("secret path_prefix %q must not contain '..'", raw)
+		}
+	}
+	return p, nil
+}
+
 // GetRevOffset returns the revision floor persisted by logical backup restores.
 func (s *Store) GetRevOffset(ctx context.Context) (int64, error) {
 	resp, err := s.client.Get(ctx, keyRevOffset)
@@ -1801,10 +2156,10 @@ func (s *Store) ReplaceMember(ctx context.Context, oldName, newName, newPeerURL 
 }
 
 func allowedBackupKey(key string) bool {
-	if key == keyS3Config || key == keyClusterID {
+	if key == keyS3Config || key == keyClusterID || key == keyAdminKeyHash {
 		return true
 	}
-	for _, p := range []string{prefixSandboxes, prefixSandboxStatus, prefixSandboxState, prefixGrants, prefixSecrets, prefixInboundTokens} {
+	for _, p := range []string{prefixSandboxes, prefixSandboxStatus, prefixSandboxState, prefixGrants, prefixSecrets, prefixInboundTokens, prefixRevokedNodes} {
 		if strings.HasPrefix(key, p) && len(key) > len(p) {
 			return true
 		}
@@ -1822,7 +2177,7 @@ func (s *Store) ExportBackup(ctx context.Context) (model.BackupSnapshot, error) 
 	var entries []model.BackupEntry
 	var clusterID string
 	var maxRev int64
-	for _, key := range []string{keyClusterID, keyS3Config} {
+	for _, key := range []string{keyClusterID, keyS3Config, keyAdminKeyHash} {
 		resp, err := s.client.Get(ctx, key)
 		if err != nil {
 			return model.BackupSnapshot{}, err
@@ -1836,7 +2191,7 @@ func (s *Store) ExportBackup(ctx context.Context) (model.BackupSnapshot, error) 
 			entries = append(entries, model.BackupEntry{Key: key, Value: val})
 		}
 	}
-	for _, prefix := range []string{prefixSandboxes, prefixSandboxStatus, prefixSandboxState, prefixGrants, prefixSecrets, prefixInboundTokens} {
+	for _, prefix := range []string{prefixSandboxes, prefixSandboxStatus, prefixSandboxState, prefixGrants, prefixSecrets, prefixInboundTokens, prefixRevokedNodes} {
 		resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
 		if err != nil {
 			return model.BackupSnapshot{}, err
