@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -62,12 +64,18 @@ func NewS3Client(cfg model.S3Config) (*S3Client, error) {
 			Transport: &http.Transport{
 				DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 				ResponseHeaderTimeout: 30 * time.Second,
-				// Clients are created per operation; without this each one would
-				// leak its idle connection.
-				IdleConnTimeout: 30 * time.Second,
+				MaxIdleConnsPerHost:   8,
+				IdleConnTimeout:       60 * time.Second,
 			},
 		},
 	}, nil
+}
+
+// CloseIdleConnections releases pooled HTTP connections when a cached client is replaced.
+func (c *S3Client) CloseIdleConnections() {
+	if tr, ok := c.http.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
 }
 
 func (c *S3Client) HeadBucket(ctx context.Context) error {
@@ -123,6 +131,90 @@ func (c *S3Client) PutObject(ctx context.Context, key string, data []byte) error
 		return fmt.Errorf("S3 PUT %s failed: HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	return nil
+}
+
+func (c *S3Client) PutFile(ctx context.Context, key, filePath string) error {
+	key = strings.TrimLeft(key, "/")
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	var body io.Reader
+	if st.Size() > 0 {
+		body = f
+	}
+	req, err := c.newSignedStreamRequest(ctx, http.MethodPut, "/"+c.bucket+"/"+key, nil, "application/gzip", body, st.Size(), hex.EncodeToString(h.Sum(nil)))
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("S3 PUT %s failed: HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+func (c *S3Client) GetToFile(ctx context.Context, key, dstPath string, maxBytes int64) (int64, error) {
+	key = strings.TrimLeft(key, "/")
+	req, err := c.newSignedRequest(ctx, http.MethodGet, "/"+c.bucket+"/"+key, nil, "", nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("%w: GET %s: %s", ErrObjectNotFound, key, strings.TrimSpace(string(msg)))
+	}
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("S3 GET %s failed: HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	bw := bufio.NewWriterSize(dst, 64<<10)
+	var src io.Reader = resp.Body
+	if maxBytes > 0 {
+		src = io.LimitReader(resp.Body, maxBytes+1)
+	}
+	n, copyErr := io.Copy(bw, src)
+	if copyErr == nil && maxBytes > 0 && n > maxBytes {
+		copyErr = ErrStateLimitExceeded
+	}
+	if copyErr == nil {
+		copyErr = bw.Flush()
+	}
+	closeErr := dst.Close()
+	if copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		_ = os.Remove(dstPath)
+		return 0, copyErr
+	}
+	return n, nil
 }
 
 func (c *S3Client) GetObject(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
@@ -228,6 +320,18 @@ func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
 }
 
 func (c *S3Client) newSignedRequest(ctx context.Context, method, rawPath string, query url.Values, contentType string, body []byte) (*http.Request, error) {
+	var r io.Reader
+	if len(body) > 0 {
+		r = bytes.NewReader(body)
+	}
+	contentLength := int64(-1)
+	if body != nil {
+		contentLength = int64(len(body))
+	}
+	return c.newSignedStreamRequest(ctx, method, rawPath, query, contentType, r, contentLength, sha256Hex(body))
+}
+
+func (c *S3Client) newSignedStreamRequest(ctx context.Context, method, rawPath string, query url.Values, contentType string, body io.Reader, contentLength int64, payloadHash string) (*http.Request, error) {
 	encPath := encodeS3Path(rawPath)
 	// The server signs the path it receives, including any endpoint path prefix.
 	canonPath := strings.TrimRight(c.endpoint.EscapedPath(), "/") + encPath
@@ -236,23 +340,18 @@ func (c *S3Client) newSignedRequest(ctx context.Context, method, rawPath string,
 	if canonQuery != "" {
 		fullURL += "?" + canonQuery
 	}
-	var r io.Reader
-	if len(body) > 0 {
-		r = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, r)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Host = c.endpoint.Host
-	if body != nil {
-		req.ContentLength = int64(len(body))
+	if contentLength >= 0 {
+		req.ContentLength = contentLength
 	}
 
 	now := time.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
-	payloadHash := sha256Hex(body)
 
 	req.Header.Set("x-amz-date", amzDate)
 	req.Header.Set("x-amz-content-sha256", payloadHash)

@@ -871,7 +871,7 @@ func TestPackDirCompressedLimit(t *testing.T) {
 
 	const limit = 64 * 1024
 	var buf bytes.Buffer
-	if _, err := gzip.NewWriter(limitWriter{&buf, limit}).Write(random); !errors.Is(err, ErrStateLimitExceeded) {
+	if _, err := gzip.NewWriter(&limitCountWriter{w: &buf, limit: limit}).Write(random); !errors.Is(err, ErrStateLimitExceeded) {
 		t.Fatalf("expected gzip to stop with ErrStateLimitExceeded, got %v", err)
 	}
 	if buf.Len() > limit {
@@ -1074,5 +1074,147 @@ func TestUnpackRestoresMtimes(t *testing.T) {
 		if !info.ModTime().Equal(m.time) {
 			t.Errorf("%s: mtime %v, want %v", m.rel, info.ModTime(), m.time)
 		}
+	}
+}
+
+func TestPackUnpackFileAndSpoolCleanup(t *testing.T) {
+	src := t.TempDir()
+	payload := bytes.Repeat([]byte("stream-state-"), 20000)
+	if err := os.WriteFile(filepath.Join(src, "big.txt"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archivePath := filepath.Join(t.TempDir(), "state.tar.gz")
+	n, err := PackDirToFile(context.Background(), src, archivePath, 1<<20)
+	if err != nil {
+		t.Fatalf("PackDirToFile: %v", err)
+	}
+	info, err := os.Stat(archivePath)
+	if err != nil || info.Size() != n || info.Mode().Perm() != 0o600 {
+		t.Fatalf("archive stat: info=%v n=%d err=%v", info, n, err)
+	}
+	dst := filepath.Join(t.TempDir(), "restored")
+	if err := UnpackFile(archivePath, dst, 1<<20); err != nil {
+		t.Fatalf("UnpackFile: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "big.txt"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("restored mismatch: len=%d err=%v", len(got), err)
+	}
+	// Limit rejection removes the output file.
+	badPath := filepath.Join(t.TempDir(), "too-big.tar.gz")
+	if _, err := PackDirToFile(context.Background(), src, badPath, 1024); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("expected ErrStateLimitExceeded, got %v", err)
+	}
+	if _, err := os.Stat(badPath); !os.IsNotExist(err) {
+		t.Fatalf("expected failed archive removed, stat err=%v", err)
+	}
+	if err := UnpackFile(archivePath, filepath.Join(t.TempDir(), "bad"), n-1); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("UnpackFile limit: got %v, want ErrStateLimitExceeded", err)
+	}
+
+	parent := t.TempDir()
+	spool := filepath.Join(parent, ".web.spool.pack.abcd")
+	if err := os.WriteFile(spool, []byte("tmp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	CleanUnpackTempDirs(parent)
+	if _, err := os.Stat(spool); !os.IsNotExist(err) {
+		t.Fatalf("expected spool file cleaned, stat err=%v", err)
+	}
+}
+
+func TestS3ClientPutFileAndGetToFile(t *testing.T) {
+	var mu sync.Mutex
+	objs := make(map[string][]byte)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sig, _ := strings.Cut(r.Header.Get("Authorization"), "Signature=")
+		want := ""
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			// expectedS3Signature omits content-type, so verify PUT signatures with it included.
+			amzDate := r.Header.Get("x-amz-date")
+			payloadHash := r.Header.Get("x-amz-content-sha256")
+			canonReq := strings.Join([]string{
+				r.Method,
+				r.URL.EscapedPath(),
+				"",
+				"content-type:" + ct,
+				"host:" + r.Host,
+				"x-amz-content-sha256:" + payloadHash,
+				"x-amz-date:" + amzDate,
+				"",
+				"content-type;host;x-amz-content-sha256;x-amz-date",
+				payloadHash,
+			}, "\n")
+			date, _, _ := strings.Cut(amzDate, "T")
+			toSign := strings.Join([]string{
+				"AWS4-HMAC-SHA256",
+				amzDate,
+				date + "/us-east-1/s3/aws4_request",
+				sha256Hex([]byte(canonReq)),
+			}, "\n")
+			want = hex.EncodeToString(hmacSHA256(deriveSigningKey("sk", date, "us-east-1", "s3"), toSign))
+		} else {
+			want = expectedS3Signature(r, "sk")
+		}
+		if sig != want {
+			t.Errorf("%s %s: signature %q, want %q", r.Method, r.URL, sig, want)
+			http.Error(w, "SignatureDoesNotMatch", http.StatusForbidden)
+			return
+		}
+		switch r.Method {
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			if r.Header.Get("x-amz-content-sha256") != sha256Hex(body) {
+				http.Error(w, "bad payload hash", http.StatusForbidden)
+				return
+			}
+			mu.Lock()
+			objs[r.URL.Path] = body
+			mu.Unlock()
+		case http.MethodGet:
+			mu.Lock()
+			body, ok := objs[r.URL.Path]
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(body)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := NewS3Client(model.S3Config{Endpoint: srv.URL, Bucket: "b", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.CloseIdleConnections()
+
+	src := filepath.Join(t.TempDir(), "upload.bin")
+	payload := bytes.Repeat([]byte("s3-stream-"), 10000)
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := cli.PutFile(ctx, "state/sb/obj.tar.gz", src); err != nil {
+		t.Fatalf("PutFile: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "download.bin")
+	n, err := cli.GetToFile(ctx, "state/sb/obj.tar.gz", dst, int64(len(payload)))
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("GetToFile: n=%d err=%v", n, err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded mismatch: len=%d err=%v", len(got), err)
+	}
+	overDst := filepath.Join(t.TempDir(), "over.bin")
+	if _, err := cli.GetToFile(ctx, "state/sb/obj.tar.gz", overDst, 100); !errors.Is(err, ErrStateLimitExceeded) {
+		t.Fatalf("expected ErrStateLimitExceeded, got %v", err)
+	}
+	if _, err := os.Stat(overDst); !os.IsNotExist(err) {
+		t.Fatalf("expected oversized download removed, stat err=%v", err)
+	}
+	if _, err := cli.GetToFile(ctx, "state/sb/missing.tar.gz", overDst, 100); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("expected ErrObjectNotFound, got %v", err)
 	}
 }
