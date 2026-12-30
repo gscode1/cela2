@@ -227,3 +227,26 @@ func TestManifestStateLimitCapAndMergeSandbox(t *testing.T) {
 		t.Fatalf("zero gen merge: %+v", got)
 	}
 }
+
+func TestGrantTCPAndSecretMetaScope(t *testing.T) {
+	_, grants, err := ManifestToModel(SandboxManifest{
+		Sandbox: "web",
+		Image:   "alpine",
+		Grants:  []GrantSpec{{Host: "db.example.com", Port: 5432, TCP: true}},
+	}, time.Now().UTC())
+	if err != nil || len(grants) != 1 || !grants[0].TCP {
+		t.Fatalf("tcp grant: %+v err=%v", grants, err)
+	}
+	if _, _, err := ManifestToModel(SandboxManifest{
+		Sandbox: "web",
+		Image:   "alpine",
+		Grants:  []GrantSpec{{Host: "api.example.com", TCP: true, Secret: "tok"}},
+	}, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "tcp cannot be combined with secret") {
+		t.Fatalf("expected tcp+secret error, got %v", err)
+	}
+	sec := Secret{Name: "k", Host: "api.example.com", Header: "Authorization", Value: "v", Methods: []string{"POST"}, PathPrefix: "/v1/"}
+	meta := sec.Meta()
+	if len(meta.Methods) != 1 || meta.Methods[0] != "POST" || meta.PathPrefix != "/v1/" {
+		t.Fatalf("Secret.Meta() lost scope: %+v", meta)
+	}
+}

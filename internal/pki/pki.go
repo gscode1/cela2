@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -21,8 +22,18 @@ import (
 	"time"
 )
 
-// renewBefore is how long before expiry the server cert is reissued.
-const renewBefore = 30 * 24 * time.Hour
+const (
+	// renewBefore is how long before expiry the server cert is reissued.
+	renewBefore = 30 * 24 * time.Hour
+
+	// ControlPeerHostname is embedded as a DNS SAN only on control-node certificates so
+	// etcd peer listeners (:2380) reject worker certificates signed by the same CA.
+	ControlPeerHostname = "cela-control.internal"
+
+	// WorkerCNPrefix marks worker certificates so etcd RBAC and peer-auth reject them
+	// from control-only operations.
+	WorkerCNPrefix = "worker:"
+)
 
 type Bundle struct {
 	Dir        string
@@ -66,8 +77,73 @@ func EnsurePKI(dir string, hostSANs []string) (*Bundle, error) {
 	}, nil
 }
 
+// LoadWorkerPKI loads only the cluster CA public cert and the worker's own TLS keypair,
+// without requiring ca.key or admin.key on worker nodes.
+func LoadWorkerPKI(dir string) (*Bundle, error) {
+	caCertPEM, err := os.ReadFile(filepath.Join(dir, "ca.crt"))
+	if err != nil {
+		return nil, fmt.Errorf("CA cert: %w", err)
+	}
+	caCert, err := parseCertPEM(caCertPEM)
+	if err != nil {
+		return nil, fmt.Errorf("CA cert: %w", err)
+	}
+	srvTLSCert, err := tls.LoadX509KeyPair(filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key"))
+	if err != nil {
+		return nil, fmt.Errorf("server cert: %w", err)
+	}
+	return &Bundle{
+		Dir:        dir,
+		CACert:     caCert,
+		CACertPEM:  caCertPEM,
+		ServerCert: srvTLSCert,
+	}, nil
+}
+
+// EnsureEgressCA loads or generates a node-local CA used exclusively for egress TLS MITM,
+// isolating sandbox-trusted interception keys from the cluster identity CA.
+func EnsureEgressCA(dir string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, nil, nil, err
+	}
+	return loadOrCreateNamedCA(filepath.Join(dir, "egress-ca.crt"), filepath.Join(dir, "egress-ca.key"), "Cela 2.0 Node Egress CA")
+}
+
+// DeriveEtcdRootPassword derives a deterministic etcd root password from the cluster CA
+// private key so all control nodes authenticate identically without distributing it to workers.
+func DeriveEtcdRootPassword(caKey *ecdsa.PrivateKey) (string, error) {
+	if caKey == nil {
+		return "", errors.New("CA key is required")
+	}
+	der, err := x509.MarshalECPrivateKey(caKey)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	h.Write([]byte("cela-etcd-root:"))
+	h.Write(der)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// CertHasDNSName reports whether the PEM certificate at certPath lists dnsName in its SANs.
+func CertHasDNSName(certPath, dnsName string) bool {
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		return false
+	}
+	cert, err := parseCertPEM(data)
+	if err != nil {
+		return false
+	}
+	return slices.Contains(cert.DNSNames, dnsName)
+}
+
 // GenerateCA creates a new root CA certificate and key pair in memory.
 func GenerateCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, error) {
+	return generateNamedCA("Cela 2.0 Root CA")
+}
+
+func generateNamedCA(commonName string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -79,7 +155,7 @@ func GenerateCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, error) 
 	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "Cela 2.0 Root CA"},
+		Subject:               pkix.Name{CommonName: commonName},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -175,8 +251,39 @@ func (h *CertHolder) RenewIfNeeded() (bool, error) {
 	return true, nil
 }
 
+// IssueControlCert signs a control-node cert carrying ControlPeerHostname so etcd :2380
+// can distinguish control peers from worker nodes.
+func IssueControlCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName string, hostSANs []string) (certPEM, keyPEM []byte, err error) {
+	sans := append(slices.Clone(hostSANs), ControlPeerHostname)
+	return IssueNodeCert(caCert, caKey, nodeName, sans)
+}
+
+// IssueWorkerCert signs a worker cert with CN="worker:<nodeName>" and without ControlPeerHostname.
+func IssueWorkerCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName string, hostSANs []string) (certPEM, keyPEM []byte, err error) {
+	name := strings.TrimSpace(nodeName)
+	if name == "" {
+		return nil, nil, errors.New("worker node name is required")
+	}
+	sans := make([]string, 0, len(hostSANs)+1)
+	if name != "localhost" && net.ParseIP(name) == nil {
+		sans = append(sans, name)
+	}
+	for _, s := range hostSANs {
+		s = strings.TrimSpace(s)
+		if s == "" || s == ControlPeerHostname {
+			continue
+		}
+		sans = append(sans, s)
+	}
+	return issueNodeCertWithCN(caCert, caKey, WorkerCNPrefix+name, "", sans)
+}
+
 // IssueNodeCert signs a dual-purpose server/client cert for a cluster node.
 func IssueNodeCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName string, hostSANs []string) (certPEM, keyPEM []byte, err error) {
+	return issueNodeCertWithCN(caCert, caKey, nodeName, nodeName, hostSANs)
+}
+
+func issueNodeCertWithCN(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, commonName, dnsNodeName string, hostSANs []string) (certPEM, keyPEM []byte, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
@@ -185,7 +292,7 @@ func IssueNodeCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName s
 	if err != nil {
 		return nil, nil, err
 	}
-	cn := strings.TrimSpace(nodeName)
+	cn := strings.TrimSpace(commonName)
 	if cn == "" {
 		cn = "cela-server"
 	}
@@ -200,8 +307,8 @@ func IssueNodeCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, nodeName s
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
 		DNSNames:     []string{"localhost"},
 	}
-	if nodeName != "" && nodeName != "localhost" && net.ParseIP(nodeName) == nil {
-		tmpl.DNSNames = append(tmpl.DNSNames, nodeName)
+	if dnsNodeName != "" && dnsNodeName != "localhost" && net.ParseIP(dnsNodeName) == nil {
+		tmpl.DNSNames = append(tmpl.DNSNames, dnsNodeName)
 	}
 	for _, s := range hostSANs {
 		s = strings.TrimSpace(s)
@@ -239,6 +346,10 @@ func GenerateAdminKey() (string, error) {
 }
 
 func loadOrCreateCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
+	return loadOrCreateNamedCA(certPath, keyPath, "Cela 2.0 Root CA")
+}
+
+func loadOrCreateNamedCA(certPath, keyPath, commonName string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
 	certPEM, err := os.ReadFile(certPath)
 	if err == nil {
 		keyPEM, err := os.ReadFile(keyPath)
@@ -259,7 +370,7 @@ func loadOrCreateCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.Private
 		return nil, nil, nil, err
 	}
 
-	cert, key, certPEM, keyPEM, err := GenerateCA()
+	cert, key, certPEM, keyPEM, err := generateNamedCA(commonName)
 	if err != nil {
 		return nil, nil, nil, err
 	}
