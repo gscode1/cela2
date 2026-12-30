@@ -385,6 +385,24 @@ func TestSSHDetectsDeadConnections(t *testing.T) {
 			t.Errorf("ssh args %q lack %q", args, want)
 		}
 	}
+	if strings.Contains(args, "accept-new") {
+		t.Errorf("default ssh args %q must not bypass host key verification", args)
+	}
+	if got := strings.Join(sshArgsFor(true), " "); !strings.Contains(got, "-o StrictHostKeyChecking=accept-new") {
+		t.Errorf("acceptHostKeys ssh args %q lack accept-new", got)
+	}
+}
+
+func TestIsUnknownHostKeyError(t *testing.T) {
+	if !isUnknownHostKeyError(errors.New("No ED25519 host key is known. Host key verification failed.")) {
+		t.Error("expected unknown host key error to match")
+	}
+	if isUnknownHostKeyError(errors.New("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! Host key verification failed.")) {
+		t.Error("changed host key must never be treated as unknown")
+	}
+	if isUnknownHostKeyError(errors.New("Permission denied (publickey)")) {
+		t.Error("unrelated error matched")
+	}
 }
 
 func TestInitRefusesUnresolvableHost(t *testing.T) {
@@ -728,7 +746,7 @@ func TestCheckExistingEtcd(t *testing.T) {
 					t.Errorf("checked %s", path)
 				}
 				return strings.Contains(tt.etcd, n.target), nil
-			})
+			}, func(initNode, string) (string, bool, error) { return "", false, nil })
 			if tt.err == "" {
 				if err != nil || existing != tt.existing {
 					t.Errorf("got %v, %v; want %v", existing, err, tt.existing)
@@ -745,14 +763,24 @@ func TestCheckExistingEtcd(t *testing.T) {
 	// One lost control node: --reset would wipe a cluster that still works.
 	_, err := checkExistingEtcd([]initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}, func(n initNode, _ string) (bool, error) {
 		return n.target != "n2", nil
-	})
+	}, nil)
 	wantErr(t, err, "2 control nodes still hold cluster data (n1, n3) but n2 does not: replacing a lost control node in place is unsupported")
 	if err != nil && strings.Contains(err.Error(), "--reset") {
 		t.Errorf("err = %v, must not suggest --reset", err)
 	}
+	// Two lost control nodes of a 3-node cluster: the single survivor's unit lists --initial-cluster.
+	_, err = checkExistingEtcd([]initNode{{target: "n1"}, {target: "n2"}, {target: "n3"}}, func(n initNode, _ string) (bool, error) {
+		return n.target == "n1", nil
+	}, func(n initNode, _ string) (string, bool, error) {
+		return "ExecStart=/usr/local/bin/cela server --initial-cluster n1=https://10.0.0.1:2380,n2=https://10.0.0.2:2380,n3=https://10.0.0.3:2380\n", true, nil
+	})
+	wantErr(t, err, "1 control nodes still hold cluster data (n1) but n2, n3 does not: replacing a lost control node in place is unsupported")
+	if err != nil && strings.Contains(err.Error(), "--reset") {
+		t.Errorf("err = %v, must not suggest --reset when survivor belongs to a 3-node cluster", err)
+	}
 	if _, err := checkExistingEtcd([]initNode{{target: "n1"}}, func(initNode, string) (bool, error) {
 		return false, errors.New("ssh failed")
-	}); err == nil || !strings.Contains(err.Error(), "ssh failed") {
+	}, nil); err == nil || !strings.Contains(err.Error(), "ssh failed") {
 		t.Errorf("failed check: err = %v", err)
 	}
 }
@@ -1035,6 +1063,18 @@ func TestInstallNode(t *testing.T) {
 			}
 			if got := strings.Contains(log, "enable cela.service cela-sandbox.service"); got != tt.spec.sandbox {
 				t.Errorf("sandbox unit enabled = %v, want %v", got, tt.spec.sandbox)
+			}
+			for _, want := range []string{"/run/cela/etcd", "RuntimeDirectory=cela", "CPUWeight=500", "IOWeight=500", "WatchdogSec=30"} {
+				if !strings.Contains(log, want) {
+					t.Errorf("install log missing %q", want)
+				}
+			}
+			if tt.spec.sandbox {
+				for _, want := range []string{"ProtectSystem=strict", "ProtectHome=yes", "InaccessiblePaths=-/var/lib/cela/pki", "-/run/cela/etcd", "NoNewPrivileges=yes"} {
+					if !strings.Contains(log, want) {
+						t.Errorf("sandbox unit missing %q", want)
+					}
+				}
 			}
 		})
 	}

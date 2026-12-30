@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gscode1/cela2/internal/cli"
 	"github.com/gscode1/cela2/internal/sandboxd"
 	"github.com/gscode1/cela2/internal/server"
 )
@@ -83,6 +84,7 @@ func runNodeCommand(cmd string, args []string) error {
 		}
 		return server.Run(ctx, server.Config{
 			Name:             *name,
+			Version:          cli.DefaultVersion(),
 			ListenAddr:       *listen,
 			AdvertiseURL:     *advertiseURL,
 			PeerURL:          *peerURL,

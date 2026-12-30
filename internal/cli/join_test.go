@@ -184,10 +184,13 @@ func TestCheckWorkers(t *testing.T) {
 		{name: "failed host check", targets: []string{"root@10.0.0.16"}, err: "missing /dev/kvm"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			workers, err := checkWorkers(tt.targets, "aarch64", tt.existing, []string{m1, m2, m3},
-				func(target string, requireSandbox bool) (string, string, bool, error) {
+			workers, err := checkWorkers(tt.targets, "aarch64", tt.existing, []string{m1, m2, m3}, false,
+				func(target string, requireSandbox, acceptHostKeys bool) (string, string, bool, error) {
 					if !requireSandbox {
 						t.Error("workers must be checked for sandbox support")
+					}
+					if acceptHostKeys {
+						t.Error("unexpected acceptHostKeys")
 					}
 					h, ok := hosts[target]
 					if !ok {
