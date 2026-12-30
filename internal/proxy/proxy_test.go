@@ -58,8 +58,10 @@ func newTestEnv(t *testing.T, tweaks ...func(*Options)) *testEnv {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"x_api_key":     r.Header.Values("x-api-key"),
+				"api_key":       r.Header.Values("Api-Key"),
 				"proxy_auth":    r.Header.Values("Proxy-Authorization"),
 				"authorization": r.Header.Values("Authorization"),
+				"cookie":        r.Header.Values("Cookie"),
 			})
 		case "/v1/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -416,7 +418,7 @@ func (e *testEnv) allowAll() {
 		[]model.Grant{
 			{Sandbox: "researcher", Host: secretHost, Port: 443, Secret: "anthropic-key"},
 			{Sandbox: "researcher", Host: "stream.example", Port: 443},
-			{Sandbox: "researcher", Host: "silent.example", Port: 443},
+			{Sandbox: "researcher", Host: "silent.example", Port: 443, TCP: true},
 		},
 		[]model.Secret{{Name: "anthropic-key", Host: secretHost, Header: "x-api-key", Value: "sk-real-999"}},
 	)
@@ -884,6 +886,147 @@ func TestSpecialRangesAlwaysBlocked(t *testing.T) {
 	for _, s := range []string{"168.63.129.17", "192.88.98.1", "2606:4700::1111"} {
 		if err := checkAddr(netip.MustParseAddr(s), false); err != nil {
 			t.Errorf("public address %s: %v", s, err)
+		}
+	}
+}
+
+func TestTunnelSNIAndTCPOptOut(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	env := newTestEnv(t, func(o *Options) {
+		o.TestUpstreams["raw.example:443"] = echoLn.Addr().String()
+	})
+	env.proxy.UpdatePolicy([]model.Grant{
+		{Sandbox: "researcher", Host: "stream.example", Port: 443},
+		{Sandbox: "researcher", Host: "raw.example", Port: 443},
+	}, nil)
+
+	// Matching SNI succeeds (env.streamSrv uses Go's example.com test cert).
+	conn, status := env.connect(t, "stream.example:443")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", status)
+	}
+	tc := tls.Client(conn, &tls.Config{InsecureSkipVerify: true, ServerName: "stream.example"})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("matching SNI handshake failed: %v", err)
+	}
+	_ = tc.Close()
+
+	// Mismatched SNI is rejected and logged.
+	conn, status = env.connect(t, "stream.example:443")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", status)
+	}
+	bad := tls.Client(conn, &tls.Config{RootCAs: env.clientPool, ServerName: "evil.example"})
+	if err := bad.Handshake(); err == nil {
+		_ = bad.Close()
+		t.Fatal("mismatched SNI handshake succeeded, want rejected")
+	}
+
+	// Non-TLS plaintext is blocked without tcp: true.
+	conn, status = env.connect(t, "raw.example:443")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", status)
+	}
+	_, _ = io.WriteString(conn, "PING\n")
+	if got, err := io.ReadAll(conn); err != nil || len(got) != 0 {
+		t.Fatalf("non-TLS without tcp grant echoed %q err=%v, want closed empty", got, err)
+	}
+
+	// With tcp: true, plaintext raw TCP succeeds.
+	env.proxy.UpdatePolicy([]model.Grant{
+		{Sandbox: "researcher", Host: "raw.example", Port: 443, TCP: true},
+	}, nil)
+	conn, status = env.connect(t, "raw.example:443")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", status)
+	}
+	_, _ = io.WriteString(conn, "PING\n")
+	_ = conn.(*net.TCPConn).CloseWrite()
+	if got, err := io.ReadAll(conn); err != nil || string(got) != "PING\n" {
+		t.Fatalf("non-TLS with tcp grant got %q err=%v, want PING", got, err)
+	}
+	if !env.hasEvent(model.EventEgressBlocked, "stream.example") || !env.hasEvent(model.EventEgressBlocked, "raw.example") {
+		t.Fatal("expected egress.blocked events for SNI mismatch and non-TLS traffic")
+	}
+}
+
+func TestMITMSecretScopeAndCredentialHeaderStripping(t *testing.T) {
+	env := newTestEnv(t)
+	env.proxy.UpdatePolicy(
+		[]model.Grant{{Sandbox: "researcher", Host: secretHost, Port: 443, Secret: "scoped"}},
+		[]model.Secret{{
+			Name:       "scoped",
+			Host:       secretHost,
+			Header:     "x-api-key",
+			Value:      "sk-real-999",
+			Methods:    []string{"POST"},
+			PathPrefix: "/v1/",
+		}},
+	)
+
+	// Allowed method and path strips other credential headers and injects secret header.
+	conn, _ := env.connectMITM(t)
+	_, err := fmt.Fprintf(conn,
+		"POST /v1/messages HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer leak\r\nApi-Key: leak2\r\nCookie: sid=leak3\r\nx-api-key: dummy\r\nConnection: close\r\n\r\n",
+		secretHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		conn.Close()
+		t.Fatalf("allowed scoped request: resp=%v err=%v", resp, err)
+	}
+	var echoed struct {
+		XAPIKey       []string `json:"x_api_key"`
+		APIKey        []string `json:"api_key"`
+		Authorization []string `json:"authorization"`
+		Cookie        []string `json:"cookie"`
+		ProxyAuth     []string `json:"proxy_auth"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&echoed); err != nil {
+		resp.Body.Close()
+		conn.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	conn.Close()
+	if len(echoed.XAPIKey) != 1 || echoed.XAPIKey[0] != "sk-real-999" {
+		t.Fatalf("x-api-key = %#v", echoed.XAPIKey)
+	}
+	if len(echoed.Authorization) != 0 || len(echoed.APIKey) != 0 || len(echoed.Cookie) != 0 || len(echoed.ProxyAuth) != 0 {
+		t.Fatalf("credential headers leaked: %+v", echoed)
+	}
+
+	// Wrong method, wrong path, and traversal are rejected with 403.
+	for _, reqLine := range []string{
+		"GET /v1/messages HTTP/1.1",
+		"POST /v2/messages HTTP/1.1",
+		"POST /v1/../admin HTTP/1.1",
+	} {
+		conn, _ = env.connectMITM(t)
+		_, _ = fmt.Fprintf(conn, "%s\r\nHost: %s\r\nConnection: close\r\n\r\n", reqLine, secretHost)
+		raw, _ := io.ReadAll(conn)
+		conn.Close()
+		if !strings.HasPrefix(string(raw), "HTTP/1.1 403 ") || strings.Contains(string(raw), "sk-real-999") {
+			t.Errorf("%s: got %q, want 403 without secret", reqLine, raw)
 		}
 	}
 }

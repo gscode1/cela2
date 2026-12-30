@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -14,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +61,7 @@ type connEntry struct {
 	secretName   string
 	secretHash   [32]byte
 	allowPrivate bool
+	tcp          bool
 	closeFn      func()
 	closed       atomic.Bool
 }
@@ -260,7 +264,7 @@ func (p *Proxy) judge(e *connEntry) string {
 	if !ok {
 		return "grant removed"
 	}
-	if g.Secret != e.secretName || g.AllowPrivate != e.allowPrivate {
+	if g.Secret != e.secretName || g.AllowPrivate != e.allowPrivate || g.TCP != e.tcp {
 		return "grant route changed"
 	}
 	if e.secretName != "" {
@@ -393,7 +397,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, "forbidden: "+err.Error(), http.StatusForbidden)
 		return
 	}
-	p.serveTunnel(w, sandbox, host, port, dialAddr, grant.AllowPrivate)
+	p.serveTunnel(w, sandbox, host, port, dialAddr, grant.AllowPrivate, grant.TCP)
 }
 
 func (p *Proxy) rejectLongHost(w http.ResponseWriter, sandbox, host string) {
@@ -441,30 +445,35 @@ func hijack(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
 	return hj.Hijack()
 }
 
-func (p *Proxy) serveTunnel(w http.ResponseWriter, sandbox, host string, port int, dialAddr string, allowPrivate bool) {
-	up, err := net.DialTimeout("tcp", dialAddr, p.opts.ConnectTimeout)
-	if err != nil {
-		http.Error(w, "bad gateway", http.StatusBadGateway)
-		return
-	}
+func (p *Proxy) serveTunnel(w http.ResponseWriter, sandbox, host string, port int, dialAddr string, allowPrivate, allowTCP bool) {
 	clientConn, clientBuf, err := hijack(w)
 	if err != nil {
-		_ = up.Close()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer clientConn.Close()
-	defer up.Close()
+
+	var upMu sync.Mutex
+	var upConn net.Conn
+	var entryClosed bool
+	closeBoth := func() {
+		upMu.Lock()
+		entryClosed = true
+		u := upConn
+		upMu.Unlock()
+		_ = clientConn.Close()
+		if u != nil {
+			_ = u.Close()
+		}
+	}
 
 	entry := p.track(&connEntry{
 		sandbox:      sandbox,
 		host:         host,
 		port:         port,
 		allowPrivate: allowPrivate,
-		closeFn: func() {
-			_ = clientConn.Close()
-			_ = up.Close()
-		},
+		tcp:          allowTCP,
+		closeFn:      closeBoth,
 	})
 	defer p.untrack(entry)
 
@@ -478,6 +487,41 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, sandbox, host string, port in
 		return
 	}
 	if err := clientBuf.Flush(); err != nil {
+		return
+	}
+
+	var clientSrc io.Reader = clientBuf
+	if !allowTCP {
+		sni, replay, perr := peekClientHelloSNI(clientConn, clientBuf, p.opts.HandshakeTimeout)
+		if perr != nil {
+			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: "non-TLS traffic requires tcp grant"})
+			return
+		}
+		if _, ipErr := netip.ParseAddr(host); ipErr != nil {
+			if sni == "" || !strings.EqualFold(sni, host) {
+				p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: fmt.Sprintf("TLS SNI %q does not match granted host %q", sni, host)})
+				return
+			}
+		}
+		clientSrc = io.MultiReader(bytes.NewReader(replay), clientBuf)
+	}
+
+	up, err := net.DialTimeout("tcp", dialAddr, p.opts.ConnectTimeout)
+	if err != nil {
+		return
+	}
+	upMu.Lock()
+	if entryClosed {
+		upMu.Unlock()
+		_ = up.Close()
+		return
+	}
+	upConn = up
+	upMu.Unlock()
+	defer up.Close()
+
+	if reason := p.judge(entry); reason != "" {
+		p.emit(model.Event{Type: model.EventEgressRevoked, Sandbox: sandbox, Host: host, Port: port, Detail: reason})
 		return
 	}
 	p.emit(model.Event{Type: model.EventEgressAllowed, Sandbox: sandbox, Host: host, Port: port})
@@ -503,7 +547,7 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, sandbox, host string, port in
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(up, &activityReader{r: clientBuf, onData: onData})
+		_, _ = io.Copy(up, &activityReader{r: clientSrc, onData: onData})
 		finish(up)
 	}()
 	go func() {
@@ -641,6 +685,18 @@ func (p *Proxy) serveMITM(w http.ResponseWriter, sandbox, host string, port int,
 			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: "secret unavailable"})
 			return
 		}
+		if len(sec.Methods) > 0 && !slices.Contains(sec.Methods, strings.ToUpper(req.Method)) {
+			_ = req.Body.Close()
+			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: fmt.Sprintf("secret %s disallows method %s", sec.Name, req.Method)})
+			_, _ = io.WriteString(tlsConn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+		if !secretPathAllowed(req.URL.Path, sec.PathPrefix) {
+			_ = req.Body.Close()
+			p.emit(model.Event{Type: model.EventEgressBlocked, Sandbox: sandbox, Host: host, Port: port, Detail: fmt.Sprintf("secret %s disallows path %s", sec.Name, req.URL.Path)})
+			_, _ = io.WriteString(tlsConn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
 
 		req.URL.Scheme = "https"
 		if port == 443 {
@@ -655,6 +711,9 @@ func (p *Proxy) serveMITM(w http.ResponseWriter, sandbox, host string, port int,
 		req.Header.Del("Proxy-Authorization")
 		req.Header.Del("Proxy-Connection")
 		req.Header.Del("Connection")
+		for _, h := range []string{"Authorization", "X-Api-Key", "Api-Key", "Cookie"} {
+			req.Header.Del(h)
+		}
 		req.Header.Set(sec.Header, sec.Value)
 
 		// Once the request is read, only the next one or a disconnect can arrive. An
@@ -806,8 +865,27 @@ func grantLookupKey(sandbox, host string, port int) string {
 	return sandbox + "\x00" + model.NormalizeHost(host) + ":" + strconv.Itoa(port)
 }
 
+func secretPathAllowed(reqPath, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if !strings.HasPrefix(reqPath, prefix) {
+		return false
+	}
+	for seg := range strings.SplitSeq(reqPath, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	cleaned := path.Clean(reqPath)
+	if strings.HasSuffix(prefix, "/") {
+		return strings.HasPrefix(cleaned, prefix) || (cleaned == strings.TrimSuffix(prefix, "/") && reqPath == prefix)
+	}
+	return strings.HasPrefix(cleaned, prefix)
+}
+
 func secretHash(s model.Secret) [32]byte {
-	return sha256.Sum256([]byte(s.Host + "\x00" + s.Header + "\x00" + s.Value))
+	return sha256.Sum256([]byte(s.Host + "\x00" + s.Header + "\x00" + s.Value + "\x00" + strings.Join(s.Methods, ",") + "\x00" + s.PathPrefix))
 }
 
 func closeWrite(c net.Conn) {
