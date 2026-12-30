@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -77,6 +79,16 @@ func (s *Server) isLocallyOwned(name string) bool {
 	_, ok := s.owned[name]
 	s.mu.Unlock()
 	return ok
+}
+
+func (s *Server) ownedClaim(name string) (model.Claim, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.owned[name]
+	if !ok || o.fencing {
+		return model.Claim{}, false
+	}
+	return o.claim, true
 }
 
 // isOwnedOrClaiming takes one lock because a claim in progress turns into ownership,
@@ -348,6 +360,7 @@ func (s *Server) renewOne(ctx context.Context, name string, claim model.Claim) {
 func (s *Server) runWatchdog(ctx context.Context) {
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
+	var lastNotify, lastDiskCheck time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -365,8 +378,82 @@ func (s *Server) runWatchdog(ctx context.Context) {
 			for _, o := range expired {
 				go s.fenceSandbox(o.name, o.claim.Revision, "lease renewal timeout")
 			}
+			if time.Since(lastNotify) >= watchdogNotifyInterval {
+				lastNotify = time.Now()
+				s.notifyWatchdog()
+			}
+			if time.Since(lastDiskCheck) >= diskCheckInterval {
+				lastDiskCheck = time.Now()
+				s.checkDiskPressure(ctx)
+			}
 		}
 	}
+}
+
+// checkDiskPressure stops claiming new sandboxes when free space on DataDir falls below
+// minFreeDiskBytes, prunes unreferenced images immediately, and fences the largest local
+// /state consumer so one runaway sandbox cannot take down embedded etcd.
+func (s *Server) checkDiskPressure(ctx context.Context) {
+	if s.minFreeDiskBytes == 0 || s.diskFreeFn == nil {
+		return
+	}
+	avail, err := s.diskFreeFn(s.cfg.DataDir)
+	if err != nil {
+		return
+	}
+	if avail >= s.minFreeDiskBytes {
+		s.diskLow.Store(false)
+		return
+	}
+	s.diskLow.Store(true)
+	if time.Since(s.diskWarnLast) >= 30*time.Second {
+		s.diskWarnLast = time.Now()
+		fmt.Fprintf(os.Stderr, "%s disk space low on %s: %d MiB free (floor %d MiB)\n",
+			time.Now().UTC().Format(time.RFC3339Nano), s.cfg.DataDir, avail>>20, s.minFreeDiskBytes>>20)
+	}
+	if s.store != nil {
+		lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		sandboxes, lerr := s.store.ListSandboxes(lctx)
+		cancel()
+		if lerr == nil {
+			active := make(map[string]bool, len(sandboxes))
+			for _, sb := range sandboxes {
+				active[sb.Image] = true
+			}
+			s.gcImagesWithActive(active, 0)
+		}
+	}
+	var worst *ownedSandbox
+	var worstBytes int64
+	for _, o := range s.snapshotOwned() {
+		if o.fencing {
+			continue
+		}
+		if sz := dirSizeBytes(s.stateDir(o.name)); sz > worstBytes {
+			worstBytes = sz
+			worst = o
+		}
+	}
+	if worst != nil {
+		fmt.Fprintf(os.Stderr, "%s fencing sandbox=%s to free disk (%d MiB in /state)\n",
+			time.Now().UTC().Format(time.RFC3339Nano), worst.name, worstBytes>>20)
+		s.fenceSandbox(worst.name, worst.claim.Revision, "host disk low")
+		_ = os.RemoveAll(s.stateDir(worst.name))
+	}
+}
+
+func dirSizeBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // fenceSandbox immediately revokes proxy access and hard-kills the sandbox without releasing

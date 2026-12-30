@@ -50,6 +50,7 @@ func (s *Server) publishNode(ctx context.Context) {
 		Name:         s.cfg.Name,
 		APIURL:       s.cfg.AdvertiseURL,
 		Role:         s.cfg.role(),
+		Version:      s.cfg.Version,
 		UpdatedAt:    time.Now().UTC(),
 		MemBudgetMiB: s.memBudgetMiB,
 	})
@@ -148,7 +149,9 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 
 	// Pre-pull images on every node for all desired-running sandboxes. A node that is only
 	// full for now may still get the sandbox later; one that is too small never will.
+	activeImages := make(map[string]bool, len(sandboxes))
 	for _, sb := range sandboxes {
+		activeImages[sb.Image] = true
 		if sb.DesiredState != model.DesiredRunning {
 			continue
 		}
@@ -156,6 +159,10 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			continue
 		}
 		s.ensureImageAsync(ctx, sb.Image)
+	}
+	if time.Since(s.imageGCLast) >= imageGCInterval {
+		s.imageGCLast = time.Now()
+		s.gcImagesWithActive(activeImages, imageUnusedTTL)
 	}
 
 	// Stop locally owned sandboxes that were deleted, finished, or updated to a newer spec generation.
@@ -232,7 +239,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 				if sb.BoxID != o.boxID || sb.Status != model.StatusRunning {
 					_, _ = s.markRunning(ctx, o.name, o.claim, o.generation, o.boxID)
 				}
-				if sb.CrashCount > 0 && !o.startedAt.IsZero() && time.Since(o.startedAt) > 30*time.Second {
+				if sb.CrashCount > 0 && !o.startedAt.IsZero() && time.Since(o.startedAt) > crashResetUptime {
 					uctx, ucancel := context.WithTimeout(ctx, 3*time.Second)
 					_, _ = s.store.ResetCrashCountIfClaimed(uctx, o.name, o.claim.Revision, o.generation)
 					ucancel()
@@ -266,7 +273,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 	}
 
 	// Boxes left by an earlier sandboxd run may still use RAM that is not reserved here.
-	if !s.purged {
+	if !s.purged || s.diskLow.Load() {
 		return
 	}
 
@@ -511,7 +518,7 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 		s.setBackoff(name, 2*time.Second)
 		fmt.Fprintf(os.Stderr, "%s restore state sandbox=%s failed: %v\n",
 			time.Now().UTC().Format(time.RFC3339Nano), name, err)
-		s.recordStartError(name, claim, sb.Generation, err)
+		s.recordStartFailure(name, claim, sb.Generation, err)
 		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = s.store.ReleaseClaim(rctx, name, claim)
 		rcancel()
@@ -632,7 +639,9 @@ func (s *Server) abortStart(name string, claim model.Claim, generation int64, me
 	s.setBackoff(name, 2*time.Second)
 	fmt.Fprintf(os.Stderr, "%s start sandbox=%s failed: %v\n",
 		time.Now().UTC().Format(time.RFC3339Nano), name, startErr)
-	s.recordStartError(name, claim, generation, startErr)
+	if startErr != nil {
+		s.recordStartFailure(name, claim, generation, startErr)
+	}
 	if stopErr == nil {
 		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = s.store.ReleaseClaim(rctx, name, claim)
@@ -640,13 +649,47 @@ func (s *Server) abortStart(name string, claim model.Claim, generation int64, me
 	}
 }
 
-func (s *Server) recordStartError(name string, claim model.Claim, generation int64, startErr error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_, _ = s.store.UpdateSandboxStatusIfClaimed(ctx, name, claim.Revision, generation, func(sb *model.Sandbox) {
+// recordStartFailure applies cluster-wide crash backoff, emits sandbox.start_failed, and
+// stores startErr unless max_restarts has already moved the sandbox to DesiredFinished.
+func (s *Server) recordStartFailure(name string, claim model.Claim, generation int64, startErr error) {
+	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_, _ = s.store.RecordCrashIfClaimed(cctx, name, claim.Revision, generation, nil, time.Now().UTC())
+	cancel()
+	s.enqueueEvent(model.Event{
+		Type:    model.EventSandboxStartFailed,
+		Sandbox: name,
+		Detail:  startErr.Error(),
+	})
+	uctx, ucancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer ucancel()
+	_, _ = s.store.UpdateSandboxStatusIfClaimed(uctx, name, claim.Revision, generation, func(sb *model.Sandbox) {
+		if sb.DesiredState == model.DesiredFinished {
+			return
+		}
 		sb.Status = model.StatusError
 		sb.Error = startErr.Error()
 	})
+}
+
+func (s *Server) gcImagesWithActive(active map[string]bool, maxUnusedAge time.Duration) {
+	removed, err := runtime.PruneUnusedOCIBundles(filepath.Join(s.cfg.DataDir, "images"), active, maxUnusedAge, time.Now())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s image GC failed: %v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+	}
+	if len(removed) == 0 {
+		return
+	}
+	gone := make(map[string]bool, len(removed))
+	for _, dir := range removed {
+		gone[dir] = true
+	}
+	s.mu.Lock()
+	for img := range s.imageState {
+		if gone[runtime.OCIBundleName(img)] {
+			delete(s.imageState, img)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) ensureImageAsync(ctx context.Context, image string) {
@@ -680,13 +723,20 @@ func (s *Server) recordImagePull(image string, err error) {
 		s.imageState[image] = "ready"
 		delete(s.imageRetry, image)
 		delete(s.imageErr, image)
+		delete(s.imageFails, image)
 		return
 	}
+	if s.imageFails == nil {
+		s.imageFails = make(map[string]int)
+	}
+	s.imageFails[image]++
+	shift := min(s.imageFails[image]-1, 6)
+	backoff := min(5*time.Second<<shift, 5*time.Minute)
 	s.imageState[image] = ""
-	s.imageRetry[image] = time.Now().Add(5 * time.Second)
+	s.imageRetry[image] = time.Now().Add(backoff)
 	s.imageErr[image] = err.Error()
-	fmt.Fprintf(os.Stderr, "%s image pull %s failed: %v\n",
-		time.Now().UTC().Format(time.RFC3339Nano), image, err)
+	fmt.Fprintf(os.Stderr, "%s image pull %s failed: %v (retry in %s)\n",
+		time.Now().UTC().Format(time.RFC3339Nano), image, err, backoff)
 }
 
 // imagePullError explains why this node cannot start sandboxes with image, or returns "".
