@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -259,5 +260,77 @@ func TestSyncDirTree(t *testing.T) {
 	}
 	if syncDirTree(filepath.Join(dir, "missing")) == nil {
 		t.Error("missing directory accepted")
+	}
+}
+
+func TestPruneUnusedOCIBundles(t *testing.T) {
+	cacheRoot := t.TempDir()
+	now := time.Now()
+	img := randomImage(t)
+	mk := func(name string, age time.Duration) string {
+		dir := filepath.Join(cacheRoot, name)
+		writeLayout(t, dir, img, false)
+		mt := now.Add(-age)
+		if err := os.Chtimes(dir, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	active := mk(OCIBundleName("app:active"), 48*time.Hour)
+	recent := mk(OCIBundleName("app:recent"), 1*time.Hour)
+	stale := mk(OCIBundleName("app:stale"), 48*time.Hour)
+	tmp := mk(OCIBundleName("app:tmp")+".tmp.1", 48*time.Hour)
+
+	removed, err := PruneUnusedOCIBundles(cacheRoot, map[string]bool{"app:active": true}, 24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != filepath.Base(stale) {
+		t.Fatalf("removed = %v, want [%s]", removed, filepath.Base(stale))
+	}
+	for _, keep := range []string{active, recent, tmp} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("kept dir missing: %s: %v", keep, err)
+		}
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale dir still present: %v", err)
+	}
+
+	// maxUnusedAge <= 0 prunes every unreferenced bundle immediately (disk pressure).
+	removed, err = PruneUnusedOCIBundles(cacheRoot, map[string]bool{"app:active": true}, 0, now)
+	if err != nil || len(removed) != 1 || removed[0] != filepath.Base(recent) {
+		t.Fatalf("pressure prune removed = %v, err = %v; want [%s]", removed, err, filepath.Base(recent))
+	}
+}
+
+func TestVerifyCachedKernel(t *testing.T) {
+	dir := t.TempDir()
+	kp := filepath.Join(dir, "krunfw-Image-arm64")
+	data := []byte("kernel-bytes")
+	if err := os.WriteFile(kp, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if verifyCachedKernel(kp, libkrunfwArm64SHA256) {
+		t.Fatal("accepted kernel without sidecar")
+	}
+	sum, err := fileSHA256Hex(kp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kp+".sha256", []byte(libkrunfwArm64SHA256+" "+sum+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !verifyCachedKernel(kp, libkrunfwArm64SHA256) {
+		t.Fatal("rejected valid kernel")
+	}
+	if verifyCachedKernel(kp, "0000") {
+		t.Fatal("accepted kernel with wrong source hash")
+	}
+	if err := os.WriteFile(kp, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if verifyCachedKernel(kp, libkrunfwArm64SHA256) {
+		t.Fatal("accepted tampered kernel")
 	}
 }
