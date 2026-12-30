@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/url"
@@ -31,17 +33,26 @@ import (
 )
 
 const (
-	prefixSandboxes       = "/sandboxes/"
+	PrefixSandboxes     = "/sandboxes/"
+	PrefixSandboxStatus = "/sandbox-status/"
+	PrefixSandboxState  = "/sandbox-state/"
+	PrefixClaims        = "/claims/"
+	PrefixNodes         = "/nodes/"
+	PrefixDrain         = "/drain/"
+
+	prefixSandboxes       = PrefixSandboxes
+	prefixSandboxStatus   = PrefixSandboxStatus
+	prefixSandboxState    = PrefixSandboxState
 	prefixGrants          = "/grants/"
 	prefixSecrets         = "/secrets/"
-	prefixClaims          = "/claims/"
-	prefixNodes           = "/nodes/"
+	prefixClaims          = PrefixClaims
+	prefixNodes           = PrefixNodes
 	prefixEvents          = "/events/"
 	prefixEventsEgress    = prefixEvents + "egress/"
 	prefixEventsState     = prefixEvents + "state/"
 	prefixEventsLifecycle = prefixEvents + "lifecycle/"
 	prefixInboundTokens   = "/inbound-tokens/"
-	prefixDrain           = "/drain/"
+	prefixDrain           = PrefixDrain
 	keyS3Config           = "/config/s3"
 	keyClusterID          = "/config/cluster_id"
 	keyRevOffset          = "/config/rev_offset"
@@ -459,6 +470,98 @@ func (s *Store) OpenBytes(aad string, stored []byte) ([]byte, error) {
 	return s.sealer.OpenRaw(aad, stored)
 }
 
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// SealToFile streams srcPath into dstPath (mode 0600), encrypting with CELAENC2 when
+// a sealer is configured. It returns the number of bytes written to dstPath.
+func (s *Store) SealToFile(aad, srcPath, dstPath string) (int64, error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return 0, err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	bw := bufio.NewWriterSize(dst, 64<<10)
+	cw := &countWriter{w: bw}
+	if s.sealer == nil {
+		_, err = io.Copy(cw, src)
+	} else {
+		err = s.sealer.SealStream(aad, src, cw)
+	}
+	if err == nil {
+		err = bw.Flush()
+	}
+	cerr := dst.Close()
+	if err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dstPath)
+		return 0, err
+	}
+	return cw.n, nil
+}
+
+// OpenToFile streams srcPath into dstPath (mode 0600), decrypting CELAENC2/CELAENC1
+// or passing through legacy unsealed blobs while enforcing maxPlaintextBytes (when > 0).
+func (s *Store) OpenToFile(aad, srcPath, dstPath string, maxPlaintextBytes int64) (int64, error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return 0, err
+	}
+	defer src.Close()
+	br := bufio.NewReaderSize(src, 64<<10)
+	head, peekErr := br.Peek(len(rawSealedMagic))
+	if peekErr != nil && !errors.Is(peekErr, io.EOF) {
+		return 0, peekErr
+	}
+	sealed := IsRawSealed(head)
+	if sealed && s.sealer == nil {
+		return 0, errors.New("stored blob is encrypted but no secrets key is configured")
+	}
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	bw := bufio.NewWriterSize(dst, 64<<10)
+	cw := &countWriter{w: bw}
+	if sealed {
+		err = s.sealer.OpenStream(aad, br, cw, maxPlaintextBytes)
+	} else if maxPlaintextBytes > 0 {
+		_, err = io.Copy(cw, io.LimitReader(br, maxPlaintextBytes+1))
+		if err == nil && cw.n > maxPlaintextBytes {
+			err = ErrSizeLimitExceeded
+		}
+	} else {
+		_, err = io.Copy(cw, br)
+	}
+	if err == nil {
+		err = bw.Flush()
+	}
+	cerr := dst.Close()
+	if err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dstPath)
+		return 0, err
+	}
+	return cw.n, nil
+}
+
 // HealthCheck does a linearizable read, which fails unless etcd has a quorum.
 func (s *Store) HealthCheck(ctx context.Context) error {
 	_, err := s.client.Get(clientv3.WithRequireLeader(ctx), "/healthz", clientv3.WithKeysOnly())
@@ -510,52 +613,250 @@ func (s *Store) RecoverSpace(ctx context.Context) error {
 	return nil
 }
 
+// ClusterSnapshot holds a consistent point-in-time view of the keys watched by Server.
+type ClusterSnapshot struct {
+	Specs    map[string]model.Sandbox
+	Statuses map[string]model.SandboxStatusRecord
+	States   map[string]model.SandboxStateRecord
+	Claims   map[string]model.Claim
+	Nodes    map[string]model.NodeRecord
+	Draining map[string]bool
+}
+
+// SnapshotCluster reads all watched cluster prefixes in a single etcd transaction.
+func (s *Store) SnapshotCluster(ctx context.Context) (ClusterSnapshot, int64, error) {
+	resp, err := s.client.Txn(ctx).Then(
+		clientv3.OpGet(prefixSandboxes, clientv3.WithPrefix()),
+		clientv3.OpGet(prefixSandboxStatus, clientv3.WithPrefix()),
+		clientv3.OpGet(prefixSandboxState, clientv3.WithPrefix()),
+		clientv3.OpGet(prefixClaims, clientv3.WithPrefix()),
+		clientv3.OpGet(prefixNodes, clientv3.WithPrefix()),
+		clientv3.OpGet(prefixDrain, clientv3.WithPrefix(), clientv3.WithKeysOnly()),
+	).Commit()
+	if err != nil {
+		return ClusterSnapshot{}, 0, err
+	}
+	snap := ClusterSnapshot{
+		Specs:    make(map[string]model.Sandbox),
+		Statuses: make(map[string]model.SandboxStatusRecord),
+		States:   make(map[string]model.SandboxStateRecord),
+		Claims:   make(map[string]model.Claim),
+		Nodes:    make(map[string]model.NodeRecord),
+		Draining: make(map[string]bool),
+	}
+	for _, kv := range resp.Responses[0].GetResponseRange().Kvs {
+		var sb model.Sandbox
+		if err := json.Unmarshal(kv.Value, &sb); err != nil {
+			return ClusterSnapshot{}, 0, err
+		}
+		snap.Specs[strings.TrimPrefix(string(kv.Key), prefixSandboxes)] = sb
+	}
+	for _, kv := range resp.Responses[1].GetResponseRange().Kvs {
+		var st model.SandboxStatusRecord
+		if err := json.Unmarshal(kv.Value, &st); err != nil {
+			return ClusterSnapshot{}, 0, err
+		}
+		snap.Statuses[strings.TrimPrefix(string(kv.Key), prefixSandboxStatus)] = st
+	}
+	for _, kv := range resp.Responses[2].GetResponseRange().Kvs {
+		var sr model.SandboxStateRecord
+		if err := json.Unmarshal(kv.Value, &sr); err != nil {
+			return ClusterSnapshot{}, 0, err
+		}
+		snap.States[strings.TrimPrefix(string(kv.Key), prefixSandboxState)] = sr
+	}
+	for _, kv := range resp.Responses[3].GetResponseRange().Kvs {
+		var c model.Claim
+		if err := json.Unmarshal(kv.Value, &c); err != nil {
+			return ClusterSnapshot{}, 0, err
+		}
+		c.Revision = kv.CreateRevision
+		snap.Claims[strings.TrimPrefix(string(kv.Key), prefixClaims)] = c
+	}
+	for _, kv := range resp.Responses[4].GetResponseRange().Kvs {
+		var n model.NodeRecord
+		if err := json.Unmarshal(kv.Value, &n); err != nil {
+			return ClusterSnapshot{}, 0, err
+		}
+		snap.Nodes[strings.TrimPrefix(string(kv.Key), prefixNodes)] = n
+	}
+	for _, kv := range resp.Responses[5].GetResponseRange().Kvs {
+		snap.Draining[strings.TrimPrefix(string(kv.Key), prefixDrain)] = true
+	}
+	return snap, resp.Header.Revision, nil
+}
+
+func specOnlySandbox(sb model.Sandbox) model.Sandbox {
+	return model.Sandbox{
+		Name:            sb.Name,
+		Image:           sb.Image,
+		CPU:             sb.CPU,
+		MemoryMiB:       sb.MemoryMiB,
+		StateLimitBytes: sb.StateLimitBytes,
+		DesiredState:    sb.DesiredState,
+		Status:          model.StatusPending,
+		Generation:      sb.Generation,
+		MaxRestarts:     sb.MaxRestarts,
+		Env:             sb.Env,
+		Cmd:             sb.Cmd,
+		Port:            sb.Port,
+		GraceSeconds:    sb.GraceSeconds,
+		DiskGB:          sb.DiskGB,
+		CreatedAt:       sb.CreatedAt,
+		UpdatedAt:       sb.UpdatedAt,
+	}
+}
+
+func statusRecordFromSandbox(sb model.Sandbox) model.SandboxStatusRecord {
+	rec := model.SandboxStatusRecord{
+		Sandbox:      sb.Name,
+		Node:         sb.Node,
+		BoxID:        sb.BoxID,
+		Status:       sb.Status,
+		ExitCode:     sb.ExitCode,
+		CrashCount:   sb.CrashCount,
+		RestartAfter: sb.RestartAfter,
+		Error:        sb.Error,
+		UpdatedAt:    sb.UpdatedAt,
+	}
+	if sb.DesiredState == model.DesiredFinished {
+		rec.Finished = true
+		rec.FinishedGeneration = sb.Generation
+	}
+	return rec
+}
+
 func (s *Store) PutSandbox(ctx context.Context, sb model.Sandbox) error {
-	raw, err := json.Marshal(sb)
+	specRaw, err := json.Marshal(specOnlySandbox(sb))
 	if err != nil {
 		return err
 	}
-	_, err = s.client.Put(ctx, prefixSandboxes+sb.Name, string(raw))
+	stRaw, err := json.Marshal(statusRecordFromSandbox(sb))
+	if err != nil {
+		return err
+	}
+	ops := []clientv3.Op{
+		clientv3.OpPut(prefixSandboxes+sb.Name, string(specRaw)),
+		clientv3.OpPut(prefixSandboxStatus+sb.Name, string(stRaw)),
+	}
+	if sb.LatestStateKey != "" {
+		srRaw, err := json.Marshal(model.SandboxStateRecord{
+			Sandbox:        sb.Name,
+			LatestStateKey: sb.LatestStateKey,
+			UpdatedAt:      sb.UpdatedAt,
+		})
+		if err != nil {
+			return err
+		}
+		ops = append(ops, clientv3.OpPut(prefixSandboxState+sb.Name, string(srRaw)))
+	} else {
+		ops = append(ops, clientv3.OpDelete(prefixSandboxState+sb.Name))
+	}
+	_, err = s.client.Txn(ctx).Then(ops...).Commit()
 	return err
 }
 
 func (s *Store) GetSandbox(ctx context.Context, name string) (model.Sandbox, error) {
-	resp, err := s.client.Get(ctx, prefixSandboxes+name)
+	resp, err := s.client.Txn(ctx).Then(
+		clientv3.OpGet(prefixSandboxes+name),
+		clientv3.OpGet(prefixSandboxStatus+name),
+		clientv3.OpGet(prefixSandboxState+name),
+	).Commit()
 	if err != nil {
 		return model.Sandbox{}, err
 	}
-	if len(resp.Kvs) == 0 {
+	sbKvs := resp.Responses[0].GetResponseRange().Kvs
+	if len(sbKvs) == 0 {
 		return model.Sandbox{}, model.ErrNotFound
 	}
-	var sb model.Sandbox
-	if err := json.Unmarshal(resp.Kvs[0].Value, &sb); err != nil {
+	var spec model.Sandbox
+	if err := json.Unmarshal(sbKvs[0].Value, &spec); err != nil {
 		return model.Sandbox{}, err
 	}
-	return sb, nil
+	var st *model.SandboxStatusRecord
+	if stKvs := resp.Responses[1].GetResponseRange().Kvs; len(stKvs) > 0 {
+		var rec model.SandboxStatusRecord
+		if err := json.Unmarshal(stKvs[0].Value, &rec); err != nil {
+			return model.Sandbox{}, err
+		}
+		st = &rec
+	}
+	var sr *model.SandboxStateRecord
+	if srKvs := resp.Responses[2].GetResponseRange().Kvs; len(srKvs) > 0 {
+		var rec model.SandboxStateRecord
+		if err := json.Unmarshal(srKvs[0].Value, &rec); err != nil {
+			return model.Sandbox{}, err
+		}
+		sr = &rec
+	}
+	return model.MergeSandbox(spec, st, sr), nil
 }
 
 func (s *Store) ListSandboxes(ctx context.Context) ([]model.Sandbox, error) {
-	resp, err := s.client.Get(ctx, prefixSandboxes, clientv3.WithPrefix())
-	if err != nil {
-		return nil, err
-	}
-	out := make([]model.Sandbox, 0, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		var sb model.Sandbox
-		if err := json.Unmarshal(kv.Value, &sb); err != nil {
+	// Read /sandboxes/ first (not bundled in the txn below) so callers and tests
+	// observing the /sandboxes/ Get stay synchronized with the snapshot revision.
+	for range 2 {
+		specResp, err := s.client.Get(ctx, prefixSandboxes, clientv3.WithPrefix())
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, sb)
+		rev := specResp.Header.Revision
+		auxResp, err := s.client.Txn(ctx).Then(
+			clientv3.OpGet(prefixSandboxStatus, clientv3.WithPrefix(), clientv3.WithRev(rev)),
+			clientv3.OpGet(prefixSandboxState, clientv3.WithPrefix(), clientv3.WithRev(rev)),
+		).Commit()
+		if errors.Is(err, rpctypes.ErrCompacted) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		statuses := make(map[string]model.SandboxStatusRecord)
+		for _, kv := range auxResp.Responses[0].GetResponseRange().Kvs {
+			var rec model.SandboxStatusRecord
+			if err := json.Unmarshal(kv.Value, &rec); err != nil {
+				return nil, err
+			}
+			statuses[strings.TrimPrefix(string(kv.Key), prefixSandboxStatus)] = rec
+		}
+		states := make(map[string]model.SandboxStateRecord)
+		for _, kv := range auxResp.Responses[1].GetResponseRange().Kvs {
+			var rec model.SandboxStateRecord
+			if err := json.Unmarshal(kv.Value, &rec); err != nil {
+				return nil, err
+			}
+			states[strings.TrimPrefix(string(kv.Key), prefixSandboxState)] = rec
+		}
+		out := make([]model.Sandbox, 0, len(specResp.Kvs))
+		for _, kv := range specResp.Kvs {
+			var spec model.Sandbox
+			if err := json.Unmarshal(kv.Value, &spec); err != nil {
+				return nil, err
+			}
+			name := strings.TrimPrefix(string(kv.Key), prefixSandboxes)
+			var st *model.SandboxStatusRecord
+			if rec, ok := statuses[name]; ok {
+				st = &rec
+			}
+			var sr *model.SandboxStateRecord
+			if rec, ok := states[name]; ok {
+				sr = &rec
+			}
+			out = append(out, model.MergeSandbox(spec, st, sr))
+		}
+		return out, nil
 	}
-	return out, nil
+	return nil, rpctypes.ErrCompacted
 }
 
-// ApplySandbox saves the sandbox using ModRevision CAS so concurrent LatestStateKey
-// saves are never rolled back. It replaces only YAML-managed grants, validates every
-// secret binding, and bumps Generation only when execution spec fields change or a
-// finished sandbox is applied again, which re-runs it.
+// ApplySandbox saves the sandbox spec using ModRevision CAS so concurrent status and
+// state updates are never rolled back. It replaces only YAML-managed grants, validates
+// every secret binding, and bumps Generation only when execution spec fields change or
+// a finished sandbox is applied again, which re-runs it.
 func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants []model.Grant) (model.Sandbox, error) {
 	sbKey := prefixSandboxes + sb.Name
+	stKey := prefixSandboxStatus + sb.Name
+	srKey := prefixSandboxState + sb.Name
 	base := sb
 	for range 3 {
 		// Validate on every attempt: a secret deleted meanwhile also fails the transaction.
@@ -565,54 +866,122 @@ func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants [
 			}
 		}
 		sb = base
-		var expectedModRev int64
-		getResp, err := s.client.Get(ctx, sbKey)
+		var expectedSbModRev, expectedStModRev, expectedSrModRev int64
+		getResp, err := s.client.Txn(ctx).Then(
+			clientv3.OpGet(sbKey),
+			clientv3.OpGet(stKey),
+			clientv3.OpGet(srKey),
+		).Commit()
 		if err != nil {
 			return model.Sandbox{}, err
 		}
-		if len(getResp.Kvs) > 0 {
-			kv := getResp.Kvs[0]
-			expectedModRev = kv.ModRevision
-			var existing model.Sandbox
-			if err := json.Unmarshal(kv.Value, &existing); err != nil {
+		sbKvs := getResp.Responses[0].GetResponseRange().Kvs
+		stKvs := getResp.Responses[1].GetResponseRange().Kvs
+		srKvs := getResp.Responses[2].GetResponseRange().Kvs
+		if len(stKvs) > 0 {
+			expectedStModRev = stKvs[0].ModRevision
+		}
+		if len(srKvs) > 0 {
+			expectedSrModRev = srKvs[0].ModRevision
+		}
+
+		now := time.Now().UTC()
+		var merged model.Sandbox
+		var conds []clientv3.Cmp
+		var ops []clientv3.Op
+		if len(sbKvs) > 0 {
+			expectedSbModRev = sbKvs[0].ModRevision
+			var existingSpec model.Sandbox
+			if err := json.Unmarshal(sbKvs[0].Value, &existingSpec); err != nil {
 				return model.Sandbox{}, err
 			}
+			var st *model.SandboxStatusRecord
+			if len(stKvs) > 0 {
+				var rec model.SandboxStatusRecord
+				if err := json.Unmarshal(stKvs[0].Value, &rec); err != nil {
+					return model.Sandbox{}, err
+				}
+				st = &rec
+			}
+			var sr *model.SandboxStateRecord
+			if len(srKvs) > 0 {
+				var rec model.SandboxStateRecord
+				if err := json.Unmarshal(srKvs[0].Value, &rec); err != nil {
+					return model.Sandbox{}, err
+				}
+				sr = &rec
+			}
+			existing := model.MergeSandbox(existingSpec, st, sr)
 			sb.CreatedAt = existing.CreatedAt
-			sb.Node = existing.Node
-			sb.BoxID = existing.BoxID
-			sb.Status = existing.Status
-			sb.ExitCode = existing.ExitCode
-			sb.LatestStateKey = existing.LatestStateKey
 			sb.Generation = existing.Generation
-			sb.CrashCount = existing.CrashCount
-			sb.RestartAfter = existing.RestartAfter
 			finished := existing.DesiredState == model.DesiredFinished
-			if finished || sandboxSpecChanged(existing, sb) {
+			specChanged := sandboxSpecChanged(existing, sb)
+			if finished || specChanged {
 				sb.Generation++
-				sb.CrashCount = 0
-				sb.RestartAfter = time.Time{}
-				sb.ExitCode = nil
+			}
+			sb.UpdatedAt = now
+			merged = sb
+			merged.Node = existing.Node
+			merged.BoxID = existing.BoxID
+			merged.Status = existing.Status
+			merged.ExitCode = existing.ExitCode
+			merged.LatestStateKey = existing.LatestStateKey
+			merged.CrashCount = existing.CrashCount
+			merged.RestartAfter = existing.RestartAfter
+			merged.Error = existing.Error
+			if finished || specChanged {
+				merged.CrashCount = 0
+				merged.RestartAfter = time.Time{}
+				merged.ExitCode = nil
 			}
 			if finished {
-				sb.Status = model.StatusPending
-				sb.Error = ""
+				merged.Status = model.StatusPending
+				merged.Error = ""
 			}
-		} else if sb.Generation == 0 {
-			sb.Generation = 1
+			// Grant-only updates on an already-split sandbox avoid touching statusKey or
+			// stateKey so there is zero contention with concurrent status/state writers.
+			if finished || specChanged || expectedStModRev == 0 {
+				nextStatus := statusRecordFromSandbox(merged)
+				nextStatus.UpdatedAt = now
+				stRaw, err := json.Marshal(nextStatus)
+				if err != nil {
+					return model.Sandbox{}, err
+				}
+				conds = append(conds, clientv3.Compare(clientv3.ModRevision(stKey), "=", expectedStModRev))
+				ops = append(ops, clientv3.OpPut(stKey, string(stRaw)))
+			}
+			// Migrate legacy LatestStateKey off /sandboxes/<name> before writing spec-only bytes.
+			if expectedSrModRev == 0 && existing.LatestStateKey != "" {
+				srRaw, err := json.Marshal(model.SandboxStateRecord{
+					Sandbox:        sb.Name,
+					LatestStateKey: existing.LatestStateKey,
+					UpdatedAt:      now,
+				})
+				if err != nil {
+					return model.Sandbox{}, err
+				}
+				conds = append(conds, clientv3.Compare(clientv3.ModRevision(srKey), "=", 0))
+				ops = append(ops, clientv3.OpPut(srKey, string(srRaw)))
+			}
+		} else {
+			if sb.Generation == 0 {
+				sb.Generation = 1
+			}
+			sb.UpdatedAt = now
+			merged = sb
 		}
-		sb.UpdatedAt = time.Now().UTC()
 
 		existingGrants, err := s.ListGrantsForSandbox(ctx, sb.Name)
 		if err != nil {
 			return model.Sandbox{}, err
 		}
 
-		sbRaw, err := json.Marshal(sb)
+		sbRaw, err := json.Marshal(specOnlySandbox(sb))
 		if err != nil {
 			return model.Sandbox{}, err
 		}
-		conds := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(sbKey), "=", expectedModRev)}
-		ops := []clientv3.Op{clientv3.OpPut(sbKey, string(sbRaw))}
+		conds = append(conds, clientv3.Compare(clientv3.ModRevision(sbKey), "=", expectedSbModRev))
+		ops = append(ops, clientv3.OpPut(sbKey, string(sbRaw)))
 
 		desiredIDs := make(map[string]struct{}, len(yamlGrants))
 		for _, g := range yamlGrants {
@@ -641,7 +1010,7 @@ func (s *Store) ApplySandbox(ctx context.Context, sb model.Sandbox, yamlGrants [
 			return model.Sandbox{}, err
 		}
 		if txnResp.Succeeded {
-			return sb, nil
+			return merged, nil
 		}
 	}
 	return model.Sandbox{}, errors.New("concurrent sandbox apply conflict")
@@ -663,46 +1032,105 @@ func sandboxSpecChanged(prev, next model.Sandbox) bool {
 // saved state snapshots.
 func (s *Store) StopSandbox(ctx context.Context, name string) (model.Sandbox, error) {
 	sbKey := prefixSandboxes + name
+	stKey := prefixSandboxStatus + name
+	srKey := prefixSandboxState + name
 	for range 3 {
-		getResp, err := s.client.Get(ctx, sbKey)
+		getResp, err := s.client.Txn(ctx).Then(
+			clientv3.OpGet(sbKey),
+			clientv3.OpGet(stKey),
+			clientv3.OpGet(srKey),
+		).Commit()
 		if err != nil {
 			return model.Sandbox{}, err
 		}
-		if len(getResp.Kvs) == 0 {
+		sbKvs := getResp.Responses[0].GetResponseRange().Kvs
+		if len(sbKvs) == 0 {
 			return model.Sandbox{}, model.ErrNotFound
 		}
-		kv := getResp.Kvs[0]
-		var sb model.Sandbox
-		if err := json.Unmarshal(kv.Value, &sb); err != nil {
+		stKvs := getResp.Responses[1].GetResponseRange().Kvs
+		srKvs := getResp.Responses[2].GetResponseRange().Kvs
+		var expectedStModRev, expectedSrModRev int64
+		var st *model.SandboxStatusRecord
+		if len(stKvs) > 0 {
+			expectedStModRev = stKvs[0].ModRevision
+			var rec model.SandboxStatusRecord
+			if err := json.Unmarshal(stKvs[0].Value, &rec); err != nil {
+				return model.Sandbox{}, err
+			}
+			st = &rec
+		}
+		var sr *model.SandboxStateRecord
+		if len(srKvs) > 0 {
+			expectedSrModRev = srKvs[0].ModRevision
+			var rec model.SandboxStateRecord
+			if err := json.Unmarshal(srKvs[0].Value, &rec); err != nil {
+				return model.Sandbox{}, err
+			}
+			sr = &rec
+		}
+		var spec model.Sandbox
+		if err := json.Unmarshal(sbKvs[0].Value, &spec); err != nil {
 			return model.Sandbox{}, err
 		}
+		existing := model.MergeSandbox(spec, st, sr)
+		now := time.Now().UTC()
+		spec.DesiredState = model.DesiredFinished
+		spec.UpdatedAt = now
+		nextStatus := statusRecordFromSandbox(existing)
 		// Keep StatusError intact when a sandbox already ended with an error.
-		if sb.DesiredState != model.DesiredFinished || sb.Status != model.StatusError {
-			sb.DesiredState = model.DesiredFinished
-			sb.Status = model.StatusFinished
+		if existing.DesiredState != model.DesiredFinished || existing.Status != model.StatusError {
+			nextStatus.Status = model.StatusFinished
 		}
-		sb.RestartAfter = time.Time{}
-		sb.UpdatedAt = time.Now().UTC()
-		raw, err := json.Marshal(sb)
+		nextStatus.Finished = true
+		nextStatus.FinishedGeneration = existing.Generation
+		nextStatus.RestartAfter = time.Time{}
+		nextStatus.UpdatedAt = now
+
+		specRaw, err := json.Marshal(specOnlySandbox(spec))
 		if err != nil {
 			return model.Sandbox{}, err
 		}
-		txnResp, err := s.client.Txn(ctx).
-			If(clientv3.Compare(clientv3.ModRevision(sbKey), "=", kv.ModRevision)).
-			Then(clientv3.OpPut(sbKey, string(raw))).
-			Commit()
+		stRaw, err := json.Marshal(nextStatus)
+		if err != nil {
+			return model.Sandbox{}, err
+		}
+		conds := []clientv3.Cmp{
+			clientv3.Compare(clientv3.ModRevision(sbKey), "=", sbKvs[0].ModRevision),
+			clientv3.Compare(clientv3.ModRevision(stKey), "=", expectedStModRev),
+		}
+		ops := []clientv3.Op{
+			clientv3.OpPut(sbKey, string(specRaw)),
+			clientv3.OpPut(stKey, string(stRaw)),
+		}
+		if expectedSrModRev == 0 && existing.LatestStateKey != "" {
+			srRaw, err := json.Marshal(model.SandboxStateRecord{
+				Sandbox:        name,
+				LatestStateKey: existing.LatestStateKey,
+				UpdatedAt:      now,
+			})
+			if err != nil {
+				return model.Sandbox{}, err
+			}
+			conds = append(conds, clientv3.Compare(clientv3.ModRevision(srKey), "=", 0))
+			ops = append(ops, clientv3.OpPut(srKey, string(srRaw)))
+		}
+		txnResp, err := s.client.Txn(ctx).If(conds...).Then(ops...).Commit()
 		if err != nil {
 			return model.Sandbox{}, err
 		}
 		if txnResp.Succeeded {
-			return sb, nil
+			return model.MergeSandbox(specOnlySandbox(spec), &nextStatus, &model.SandboxStateRecord{
+				Sandbox:        name,
+				LatestStateKey: existing.LatestStateKey,
+				UpdatedAt:      now,
+			}), nil
 		}
 	}
 	return model.Sandbox{}, errors.New("concurrent sandbox stop conflict")
 }
 
-// DeleteSandbox transactionally removes the sandbox, its grants, its claim, and its
-// inbound token, then revokes the claim's lease so the old owner stops renewing immediately.
+// DeleteSandbox transactionally removes the sandbox, its status/state records, grants,
+// claim, and inbound token, then revokes the claim's lease so the old owner stops renewing immediately.
 // It returns the store revision of the delete and whether the sandbox existed.
 func (s *Store) DeleteSandbox(ctx context.Context, name string) (rev int64, deleted bool, err error) {
 	var leaseID int64
@@ -711,6 +1139,8 @@ func (s *Store) DeleteSandbox(ctx context.Context, name string) (rev int64, dele
 	}
 	resp, err := s.client.Txn(ctx).Then(
 		clientv3.OpDelete(prefixSandboxes+name),
+		clientv3.OpDelete(prefixSandboxStatus+name),
+		clientv3.OpDelete(prefixSandboxState+name),
 		clientv3.OpDelete(prefixGrants+name+"/", clientv3.WithPrefix()),
 		clientv3.OpDelete(prefixClaims+name),
 		clientv3.OpDelete(prefixInboundTokens+name),
@@ -1374,7 +1804,7 @@ func allowedBackupKey(key string) bool {
 	if key == keyS3Config || key == keyClusterID {
 		return true
 	}
-	for _, p := range []string{prefixSandboxes, prefixGrants, prefixSecrets, prefixInboundTokens} {
+	for _, p := range []string{prefixSandboxes, prefixSandboxStatus, prefixSandboxState, prefixGrants, prefixSecrets, prefixInboundTokens} {
 		if strings.HasPrefix(key, p) && len(key) > len(p) {
 			return true
 		}
@@ -1406,7 +1836,7 @@ func (s *Store) ExportBackup(ctx context.Context) (model.BackupSnapshot, error) 
 			entries = append(entries, model.BackupEntry{Key: key, Value: val})
 		}
 	}
-	for _, prefix := range []string{prefixSandboxes, prefixGrants, prefixSecrets, prefixInboundTokens} {
+	for _, prefix := range []string{prefixSandboxes, prefixSandboxStatus, prefixSandboxState, prefixGrants, prefixSecrets, prefixInboundTokens} {
 		resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
 		if err != nil {
 			return model.BackupSnapshot{}, err
@@ -1438,7 +1868,8 @@ func (s *Store) ImportBackup(ctx context.Context, snap model.BackupSnapshot) err
 	}
 	for _, e := range snap.Entries {
 		val := e.Value
-		if strings.HasPrefix(e.Key, prefixSandboxes) {
+		switch {
+		case strings.HasPrefix(e.Key, prefixSandboxes):
 			var sb model.Sandbox
 			if err := json.Unmarshal([]byte(val), &sb); err != nil {
 				return fmt.Errorf("decode sandbox %q: %w", e.Key, err)
@@ -1451,6 +1882,23 @@ func (s *Store) ImportBackup(ctx context.Context, snap model.BackupSnapshot) err
 				sb.Error = ""
 			}
 			raw, err := json.Marshal(sb)
+			if err != nil {
+				return err
+			}
+			val = string(raw)
+		case strings.HasPrefix(e.Key, prefixSandboxStatus):
+			var st model.SandboxStatusRecord
+			if err := json.Unmarshal([]byte(val), &st); err != nil {
+				return fmt.Errorf("decode sandbox status %q: %w", e.Key, err)
+			}
+			st.Node = ""
+			st.BoxID = ""
+			if !st.Finished {
+				st.Status = model.StatusPending
+				st.RestartAfter = time.Time{}
+				st.Error = ""
+			}
+			raw, err := json.Marshal(st)
 			if err != nil {
 				return err
 			}

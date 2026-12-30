@@ -57,8 +57,9 @@ const (
 )
 
 const (
-	minCPU = 0.125
-	maxCPU = 16
+	minCPU             = 0.125
+	maxCPU             = 16
+	MaxStateLimitBytes = int64(1 << 30) // 1 GiB
 )
 
 type Sandbox struct {
@@ -85,6 +86,61 @@ type Sandbox struct {
 	Error           string            `json:"error,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
 	UpdatedAt       time.Time         `json:"updated_at"`
+}
+
+// SandboxStatusRecord stores mutable runtime status separately from the sandbox spec
+// so status changes never rewrite /sandboxes/<name>.
+type SandboxStatusRecord struct {
+	Sandbox            string    `json:"sandbox"`
+	Node               string    `json:"node,omitempty"`
+	BoxID              string    `json:"box_id,omitempty"`
+	Status             string    `json:"status,omitempty"`
+	ExitCode           *int      `json:"exit_code,omitempty"`
+	CrashCount         int       `json:"crash_count,omitempty"`
+	RestartAfter       time.Time `json:"restart_after,omitempty"`
+	Error              string    `json:"error,omitempty"`
+	Finished           bool      `json:"finished,omitempty"`
+	FinishedGeneration int64     `json:"finished_generation,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// SandboxStateRecord stores the latest committed state archive key separately from the
+// sandbox spec so .commit saves never trigger /sandboxes/ watches.
+type SandboxStateRecord struct {
+	Sandbox        string    `json:"sandbox"`
+	LatestStateKey string    `json:"latest_state_key,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// MergeSandbox overlays split status and state records onto a sandbox spec.
+// When st or sr is nil, the corresponding legacy fields on spec remain intact.
+func MergeSandbox(spec Sandbox, st *SandboxStatusRecord, sr *SandboxStateRecord) Sandbox {
+	if st != nil {
+		spec.Node = st.Node
+		spec.BoxID = st.BoxID
+		if st.Status != "" {
+			spec.Status = st.Status
+		}
+		spec.ExitCode = st.ExitCode
+		spec.CrashCount = st.CrashCount
+		spec.RestartAfter = st.RestartAfter
+		spec.Error = st.Error
+		if st.Finished && st.FinishedGeneration == spec.Generation {
+			spec.DesiredState = DesiredFinished
+		}
+		if st.UpdatedAt.After(spec.UpdatedAt) {
+			spec.UpdatedAt = st.UpdatedAt
+		}
+	}
+	if sr != nil {
+		if sr.LatestStateKey != "" {
+			spec.LatestStateKey = sr.LatestStateKey
+		}
+		if sr.UpdatedAt.After(spec.UpdatedAt) {
+			spec.UpdatedAt = sr.UpdatedAt
+		}
+	}
+	return spec
 }
 
 type Grant struct {
@@ -412,6 +468,9 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 		stateBytes, err = ParseSize(m.State)
 		if err != nil {
 			return Sandbox{}, nil, fmt.Errorf("state: %w", err)
+		}
+		if stateBytes > MaxStateLimitBytes {
+			return Sandbox{}, nil, fmt.Errorf("state %q exceeds maximum 1Gi", m.State)
 		}
 	}
 	// 0 means the sandbox declares no inbound port.

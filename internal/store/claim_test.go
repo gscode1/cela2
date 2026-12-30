@@ -400,3 +400,76 @@ func TestRecordCrashMaxRestarts(t *testing.T) {
 		t.Fatalf("after crash 2: %+v", got)
 	}
 }
+
+func TestSplitSchemaProtectsSpecAndUnknownFields(t *testing.T) {
+	st, ctx := openTestStore(t)
+	sbKey := prefixSandboxes + "split"
+	// Simulate a future spec record containing an unknown field and legacy state/status fields.
+	raw := `{"name":"split","image":"alpine:3.21","cpu":1,"memory_mib":512,"desired_state":"running","status":"pending","generation":1,"future_field":"keep-me"}`
+	if _, err := st.Client().Put(ctx, sbKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.Client().Get(ctx, sbKey)
+	if err != nil || len(before.Kvs) != 1 {
+		t.Fatal(err)
+	}
+	beforeModRev := before.Kvs[0].ModRevision
+
+	c, err := st.AcquireClaim(ctx, "split", "node-1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.UpdateSandboxStateIfClaimed(ctx, "split", "state/cid/split/rev-1-1-aa.tar.gz", c.Revision); err != nil || !ok {
+		t.Fatalf("UpdateSandboxStateIfClaimed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateSandboxStatusIfClaimed(ctx, "split", c.Revision, 1, func(sb *model.Sandbox) {
+		sb.Node = "node-1"
+		sb.BoxID = "box-1"
+		sb.Status = model.StatusRunning
+	}); err != nil || !ok {
+		t.Fatalf("UpdateSandboxStatusIfClaimed: ok=%v err=%v", ok, err)
+	}
+	code := 2
+	if ok, err := st.RecordCrashIfClaimed(ctx, "split", "node-1", c.Revision, 1, &code, time.Now().UTC()); err != nil || !ok {
+		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.ResetCrashCountIfClaimed(ctx, "split", c.Revision, 1); err != nil || !ok {
+		t.Fatalf("ResetCrashCountIfClaimed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.FinishSandboxIfClaimed(ctx, "split", "node-1", "box-1", 0, c.Revision, 1); err != nil || !ok {
+		t.Fatalf("FinishSandboxIfClaimed: ok=%v err=%v", ok, err)
+	}
+
+	after, err := st.Client().Get(ctx, sbKey)
+	if err != nil || len(after.Kvs) != 1 {
+		t.Fatal(err)
+	}
+	if after.Kvs[0].ModRevision != beforeModRev {
+		t.Fatalf("/sandboxes/split ModRevision changed from %d to %d", beforeModRev, after.Kvs[0].ModRevision)
+	}
+	if !strings.Contains(string(after.Kvs[0].Value), `"future_field":"keep-me"`) {
+		t.Fatalf("unknown spec field lost: %s", after.Kvs[0].Value)
+	}
+	got, err := st.GetSandbox(ctx, "split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DesiredState != model.DesiredFinished || got.Status != model.StatusFinished || got.LatestStateKey != "state/cid/split/rev-1-1-aa.tar.gz" {
+		t.Fatalf("merged sandbox unexpected: %+v", got)
+	}
+
+	// Legacy single-key record preserves LatestStateKey across ApplySandbox.
+	legacyRaw := `{"name":"legacy","image":"alpine:3.21","cpu":1,"memory_mib":512,"desired_state":"running","status":"running","node":"old","box_id":"b0","latest_state_key":"state/legacy/s1.tar.gz","generation":1}`
+	if _, err := st.Client().Put(ctx, prefixSandboxes+"legacy", legacyRaw); err != nil {
+		t.Fatal(err)
+	}
+	legacyGot, err := st.GetSandbox(ctx, "legacy")
+	if err != nil || legacyGot.LatestStateKey != "state/legacy/s1.tar.gz" || legacyGot.Node != "old" {
+		t.Fatalf("legacy GetSandbox: %+v err=%v", legacyGot, err)
+	}
+	sbSpec, _, _ := model.ManifestToModel(model.SandboxManifest{Sandbox: "legacy", Image: "alpine:3.21", Memory: "512Mi"}, time.Now().UTC())
+	applied, err := st.ApplySandbox(ctx, sbSpec, nil)
+	if err != nil || applied.LatestStateKey != "state/legacy/s1.tar.gz" {
+		t.Fatalf("legacy ApplySandbox lost state key: %+v err=%v", applied, err)
+	}
+}

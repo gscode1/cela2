@@ -177,3 +177,53 @@ func TestManifestGraceAndDisk(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestStateLimitCapAndMergeSandbox(t *testing.T) {
+	sb, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine", State: "1Gi"}, time.Now().UTC())
+	if err != nil || sb.StateLimitBytes != MaxStateLimitBytes {
+		t.Fatalf("state 1Gi: bytes=%d err=%v", sb.StateLimitBytes, err)
+	}
+	if _, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine", State: "2Gi"}, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "1Gi") {
+		t.Fatalf("state 2Gi: err=%v, want error mentioning 1Gi", err)
+	}
+
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+	t2 := t1.Add(time.Minute)
+	legacy := Sandbox{
+		Name:           "web",
+		Generation:     2,
+		DesiredState:   DesiredRunning,
+		Status:         StatusRunning,
+		Node:           "legacy-node",
+		BoxID:          "legacy-box",
+		LatestStateKey: "state/legacy.tar.gz",
+		UpdatedAt:      t0,
+	}
+	// Nil overlays keep legacy fields intact.
+	if got := MergeSandbox(legacy, nil, nil); got.Node != "legacy-node" || got.LatestStateKey != "state/legacy.tar.gz" {
+		t.Fatalf("nil merge altered legacy fields: %+v", got)
+	}
+	// Mismatched FinishedGeneration must not mark a newer generation finished.
+	code := 0
+	stOld := &SandboxStatusRecord{
+		Node: "node-1", BoxID: "b1", Status: StatusRunning, ExitCode: &code,
+		Finished: true, FinishedGeneration: 1, UpdatedAt: t1,
+	}
+	got := MergeSandbox(legacy, stOld, &SandboxStateRecord{LatestStateKey: "state/new.tar.gz", UpdatedAt: t2})
+	if got.DesiredState != DesiredRunning || got.Node != "node-1" || got.LatestStateKey != "state/new.tar.gz" || !got.UpdatedAt.Equal(t2) {
+		t.Fatalf("mismatched gen merge: %+v", got)
+	}
+	// Matching FinishedGeneration marks DesiredFinished.
+	stMatch := *stOld
+	stMatch.FinishedGeneration = 2
+	if got := MergeSandbox(legacy, &stMatch, nil); got.DesiredState != DesiredFinished {
+		t.Fatalf("matching gen merge: desired=%q, want finished", got.DesiredState)
+	}
+	// Hand-constructed Generation==0 sandboxes finish when FinishedGeneration==0.
+	zeroGen := Sandbox{Name: "z", DesiredState: DesiredRunning, Status: StatusPending}
+	stZero := &SandboxStatusRecord{Status: StatusFinished, Finished: true, FinishedGeneration: 0}
+	if got := MergeSandbox(zeroGen, stZero, nil); got.DesiredState != DesiredFinished || got.Status != StatusFinished {
+		t.Fatalf("zero gen merge: %+v", got)
+	}
+}
