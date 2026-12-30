@@ -168,6 +168,15 @@ type Server struct {
 	nodeProxyTransport *http.Transport
 	guestTransport     *http.Transport
 
+	clusterCache *clusterCache
+
+	s3Mu        sync.Mutex
+	s3CachedKey string
+	s3CachedCli *state.S3Client
+
+	stateSemOnce sync.Once
+	stateOpSem   chan struct{}
+
 	eventCh     chan model.Event
 	reconcileCh chan struct{}
 
@@ -392,6 +401,8 @@ func Run(ctx context.Context, cfg Config) error {
 		memBudgetMiB:     memBudgetMiB,
 		defaultGrace:     cfg.DefaultGrace,
 		applyWait:        15 * time.Second,
+		clusterCache:     newClusterCache(),
+		stateOpSem:       make(chan struct{}, maxConcurrentStateOps),
 		eventCh:          make(chan model.Event, 512),
 		reconcileCh:      make(chan struct{}, 1),
 		aggSeen:          make(map[aggKey]struct{}),
@@ -450,6 +461,7 @@ func Run(ctx context.Context, cfg Config) error {
 	go s.runEventWriter(ctx)
 	go s.runEventAggregator(ctx)
 	go s.watchPolicy(ctx)
+	go s.watchCluster(ctx)
 	go s.runNodeHeartbeat(ctx)
 	go s.runCertRenewal(ctx)
 
@@ -471,7 +483,6 @@ func Run(ctx context.Context, cfg Config) error {
 
 		go s.runRenewalLoop(ctx)
 		go s.runWatchdog(ctx)
-		go s.watchCluster(ctx)
 		go s.runReconcile(ctx)
 
 		_ = os.Remove(proxySock)

@@ -729,8 +729,8 @@ func TestHTTPProxyStatusCodes(t *testing.T) {
 		{"refused", http.StatusBadGateway},
 		{"eof", http.StatusBadGateway},
 		{"vanished", http.StatusBadGateway},
-		{"owner-down", http.StatusBadGateway},
-		{"owner-unknown", http.StatusBadGateway},
+		{"owner-down", http.StatusServiceUnavailable},
+		{"owner-unknown", http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.sandbox, func(t *testing.T) {
 			wantStatus(t, do(t, ts, newRequest(t, h.srv, http.MethodGet, ts.URL+"/v1/sandboxes/"+tc.sandbox+"/http/", nil)), tc.status)
