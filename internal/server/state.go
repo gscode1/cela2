@@ -309,7 +309,12 @@ func (s *Server) pruneSandboxStateArchives(name, keepKey string, keepN int) {
 
 // deleteSandboxStateArchives deletes the archives saved up to maxRev, the revision of the
 // delete. Later ones belong to a new sandbox with the same name.
+func (s *Server) effectiveRev(rev int64) int64 {
+	return rev + s.revOffset.Load()
+}
+
 func (s *Server) deleteSandboxStateArchives(name string, maxRev int64) {
+	maxRev = s.effectiveRev(maxRev)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	keys, err := s.listStateArchives(ctx, name)
@@ -436,7 +441,7 @@ func (s *Server) saveSandboxState(ctx context.Context, name string, claim model.
 		return "", err
 	}
 
-	key := fmt.Sprintf("%srev-%d-%d-%s.tar.gz", s.statePrefix(name), claim.Revision, time.Now().UTC().UnixNano(), randomStateHex4())
+	key := fmt.Sprintf("%srev-%d-%d-%s.tar.gz", s.statePrefix(name), s.effectiveRev(claim.Revision), time.Now().UTC().UnixNano(), randomStateHex4())
 	payload, err := s.store.SealBytes("state:"+key, archive)
 	if err != nil {
 		s.enqueueEvent(model.Event{

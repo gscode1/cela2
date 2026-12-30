@@ -162,6 +162,7 @@ func (s *Server) handleCreateInboundToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 	_ = s.reloadInboundTokens(r.Context())
+	s.enqueueEvent(model.Event{Type: model.EventTokenCreated, Sandbox: name})
 	writeJSON(w, http.StatusOK, map[string]string{"sandbox": name, "token": token})
 }
 
@@ -183,6 +184,7 @@ func (s *Server) handleRevokeInboundToken(w http.ResponseWriter, r *http.Request
 		http.Error(w, fmt.Sprintf("sandbox %q has no token", name), http.StatusNotFound)
 		return
 	}
+	s.enqueueEvent(model.Event{Type: model.EventTokenRevoked, Sandbox: name})
 	w.WriteHeader(http.StatusNoContent)
 }
 

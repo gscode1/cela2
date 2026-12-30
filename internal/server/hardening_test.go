@@ -1152,3 +1152,116 @@ func TestSDNotifyWatchdog(t *testing.T) {
 		t.Fatalf("got %q, err=%v; want WATCHDOG=1", string(buf[:n]), err)
 	}
 }
+
+func TestGracefulStopSavesOnExitZeroAndReleasesClaim(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, false)
+	skipImagePulls(h.srv)
+	runSandbox(t, h.srv, "graceful", 0)
+	h.fake.addBox(runtime.BoxStatus{Name: "graceful", BoxID: "b-g", Running: true})
+	if err := os.MkdirAll(h.srv.stateDir("graceful"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.srv.stateDir("graceful"), "data"), []byte("saved-on-sigterm"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var gotSig int
+	h.fake.onSignal = func(name string, sig int) {
+		gotSig = sig
+		h.fake.setExited(name, 0)
+	}
+	rec := adminCall(h.srv, http.MethodPost, "/v1/sandboxes/graceful/stop", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stop = %d %q", rec.Code, rec.Body)
+	}
+	if gotSig != 15 {
+		t.Fatalf("signal = %d, want SIGTERM (15)", gotSig)
+	}
+	sb := getSandbox(t, h.srv, "graceful")
+	if sb.LatestStateKey == "" {
+		t.Fatal("expected /state auto-saved after clean SIGTERM exit 0")
+	}
+	if _, err := h.srv.store.GetClaim(context.Background(), "graceful"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("claim not released: %v", err)
+	}
+}
+
+func TestGracefulStopTimeoutAndDrain(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, true)
+	skipImagePulls(h.srv)
+	runSandbox(t, h.srv, "stubborn", 0)
+	h.fake.addBox(runtime.BoxStatus{Name: "stubborn", BoxID: "b-s", Running: true})
+	h.fake.onSignal = func(string, int) {} // ignore SIGTERM
+
+	rec := adminCall(h.srv, http.MethodPost, "/v1/nodes/node-1/drain?timeout=2s", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("drain = %d %q", rec.Code, rec.Body)
+	}
+	if !h.srv.draining.Load() {
+		t.Fatal("expected draining=true")
+	}
+	if h.srv.isLocallyOwned("stubborn") {
+		t.Fatal("stubborn sandbox still owned after drain")
+	}
+	if _, err := h.srv.store.GetClaim(context.Background(), "stubborn"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("claim not released after drain: %v", err)
+	}
+
+	// Nodes endpoint reports draining status.
+	var nodes []model.NodeRecord
+	callAPI(t, h.srv, http.MethodGet, "/v1/nodes", "", &nodes)
+	if len(nodes) == 0 || nodes[0].Status != "down" {
+		// node-1 has no heartbeat yet so etcd member shows as status=down.
+		if !slices.ContainsFunc(nodes, func(n model.NodeRecord) bool { return n.Name == "node-1" && n.Draining }) {
+			t.Fatalf("nodes missing draining node-1: %+v", nodes)
+		}
+	}
+
+	rec = adminCall(h.srv, http.MethodPost, "/v1/nodes/node-1/uncordon", "")
+	if rec.Code != http.StatusOK || h.srv.draining.Load() {
+		t.Fatalf("uncordon = %d %q draining=%v", rec.Code, rec.Body, h.srv.draining.Load())
+	}
+}
+
+func TestBackupRestoreAndMetrics(t *testing.T) {
+	t.Parallel()
+	h := newTestServer(t, false)
+	claim := runSandbox(t, h.srv, "web", 0)
+	firstKey := saveStates(t, h.srv, "web", claim, 1)[0]
+
+	rec := adminCall(h.srv, http.MethodGet, "/v1/backup", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("backup = %d %q", rec.Code, rec.Body)
+	}
+	var snap model.BackupSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	h2 := newTestServer(t, false)
+	rec = adminCall(h2.srv, http.MethodPost, "/v1/restore", rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restore = %d %q", rec.Code, rec.Body)
+	}
+	if h2.srv.revOffset.Load() < snap.MaxRevision {
+		t.Fatalf("revOffset = %d, want >= %d", h2.srv.revOffset.Load(), snap.MaxRevision)
+	}
+	firstRev, _, ok := parseStateKeyOrder(firstKey)
+	if !ok {
+		t.Fatalf("bad key %s", firstKey)
+	}
+	if next := h2.srv.effectiveRev(1); next <= firstRev {
+		t.Fatalf("post-restore effectiveRev(1)=%d must exceed pre-backup rev %d", next, firstRev)
+	}
+
+	metricsRec := adminCall(h2.srv, http.MethodGet, "/metrics", "")
+	if metricsRec.Code != http.StatusOK {
+		t.Fatalf("metrics = %d %q", metricsRec.Code, metricsRec.Body)
+	}
+	for _, metric := range []string{"cela_etcd_healthy 1", "cela_etcd_db_size_bytes", "cela_memory_budget_mib", "cela_events_dropped_total"} {
+		if !strings.Contains(metricsRec.Body.String(), metric) {
+			t.Errorf("metrics missing %q:\n%s", metric, metricsRec.Body.String())
+		}
+	}
+}

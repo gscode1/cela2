@@ -62,11 +62,20 @@ func (s *Server) watchCluster(ctx context.Context) {
 	keepWatching(ctx, func(ctx context.Context) {
 		sbCh := s.store.WatchPrefix(ctx, "/sandboxes/")
 		clCh := s.store.WatchPrefix(ctx, "/claims/")
+		drCh := s.store.WatchPrefix(ctx, "/drain/")
 		for {
 			var ok bool
 			select {
 			case _, ok = <-sbCh:
 			case _, ok = <-clCh:
+			case _, ok = <-drCh:
+				if ok {
+					dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					if draining, err := s.store.IsNodeDraining(dctx, s.cfg.Name); err == nil {
+						s.draining.Store(draining)
+					}
+					cancel()
+				}
 			}
 			if !ok {
 				return
@@ -165,7 +174,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 		s.gcImagesWithActive(activeImages, imageUnusedTTL)
 	}
 
-	// Stop locally owned sandboxes that were deleted, finished, or updated to a newer spec generation.
+	// Stop locally owned sandboxes that were deleted, finished, updated to a newer spec generation, or draining.
 	for _, o := range s.snapshotOwned() {
 		sb, exists := sbByName[o.name]
 		c, held := claimByName[o.name]
@@ -173,8 +182,16 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 		case exists && sb.DesiredState == model.DesiredFinished && sb.BoxID == o.boxID:
 			// Marked finished, but this node missed the reply or has not released it yet.
 			s.releaseFinished(ctx, o.name, o.claim)
-		case !exists || sb.DesiredState != model.DesiredRunning || sb.Generation > o.generation:
+		case !exists:
 			s.stopAndRelease(ctx, o.name, o.claim)
+		case sb.DesiredState != model.DesiredRunning || sb.Generation > o.generation || s.draining.Load():
+			if s.tryMarkStopping(o.name, o.claim.Revision) {
+				oCopy, sbCopy := o, sb
+				go func() {
+					defer s.clearStopping(oCopy.name, oCopy.claim.Revision)
+					s.gracefulStopAndRelease(ctx, oCopy, sbCopy)
+				}()
+			}
 		case !o.fencing && (!held || c.Revision != o.claim.Revision):
 			// Deleted and applied again, or claimed after the list above. The renewal
 			// checks the current claim and fences if it is lost.
@@ -220,7 +237,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			s.wakeReconcile()
 		}
 		for _, o := range ownedBefore {
-			if o.starting || o.finishing || s.isFencingOrGone(o.name, o.claim.Revision) {
+			if o.starting || o.stopping || o.finishing || s.isFencingOrGone(o.name, o.claim.Revision) {
 				continue
 			}
 			sb, exists := sbByName[o.name]
@@ -268,12 +285,13 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			}
 			if _, exists := sbByName[e.Name()]; !exists && !s.isOwnedOrClaiming(e.Name()) {
 				_ = os.RemoveAll(s.stateDir(e.Name()))
+				runtime.RemovePersistedLogs(filepath.Join(s.cfg.DataDir, "logs"), e.Name())
 			}
 		}
 	}
 
 	// Boxes left by an earlier sandboxd run may still use RAM that is not reserved here.
-	if !s.purged || s.diskLow.Load() {
+	if !s.purged || s.diskLow.Load() || s.draining.Load() {
 		return
 	}
 
@@ -305,7 +323,7 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 // crashAndRelease records a crash with backoff and frees the sandbox for a restart on any node.
 func (s *Server) crashAndRelease(ctx context.Context, o *ownedSandbox, exitCode *int, detail string) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_, _ = s.store.RecordCrashIfClaimed(cctx, o.name, o.claim.Revision, o.generation, exitCode, time.Now().UTC())
+	_, _ = s.store.RecordCrashIfClaimed(cctx, o.name, s.cfg.Name, o.claim.Revision, o.generation, exitCode, time.Now().UTC())
 	cancel()
 	s.enqueueEvent(model.Event{
 		Type:    model.EventSandboxExited,
@@ -561,6 +579,7 @@ func (s *Server) claimAndStart(ctx context.Context, name string) {
 		OCIDir:    ociDir,
 		CPU:       sb.CPU,
 		MemoryMiB: sb.MemoryMiB,
+		DiskGB:    sb.DiskGB,
 		Env:       env,
 		Cmd:       sb.Cmd,
 		Port:      sb.Port,
@@ -653,7 +672,7 @@ func (s *Server) abortStart(name string, claim model.Claim, generation int64, me
 // stores startErr unless max_restarts has already moved the sandbox to DesiredFinished.
 func (s *Server) recordStartFailure(name string, claim model.Claim, generation int64, startErr error) {
 	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	_, _ = s.store.RecordCrashIfClaimed(cctx, name, claim.Revision, generation, nil, time.Now().UTC())
+	_, _ = s.store.RecordCrashIfClaimed(cctx, name, s.cfg.Name, claim.Revision, generation, nil, time.Now().UTC())
 	cancel()
 	s.enqueueEvent(model.Event{
 		Type:    model.EventSandboxStartFailed,
