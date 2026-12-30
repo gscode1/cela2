@@ -39,7 +39,7 @@ cela logs researcher
 cela delete researcher
 ```
 
-Applying a finished sandbox again re-runs it. `cela stop <sandbox>` stops a sandbox without deleting its saved state, and `max_restarts:` stops crash-looping sandboxes after that many crashes. `cela version` prints the binary version, and `cela nodes` shows each node's version. Unknown YAML fields and unknown API JSON fields are rejected.
+Applying a finished sandbox again re-runs it. `cela stop <sandbox>` stops a sandbox without deleting its saved state, `grace:` sets the `SIGTERM` grace period on planned stops, `disk:` sets the guest COW root disk size (1–512 GiB), and `max_restarts:` stops crash-looping sandboxes after that many crashes. `cela version` prints the binary version, and `cela nodes` shows each node's status (`ready`, `draining`, `down`) and version. `cela list` shows restart counts and crash details. Unknown YAML fields and unknown API JSON fields are rejected.
 
 ## Setup
 
@@ -59,7 +59,7 @@ cela s3 set --endpoint https://s3.example.com --bucket cela-state
 - The machines need glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+).
 - The S3 bucket must already exist and be reachable from the machines, not just the laptop. A fresh 3-node `init` reminds you to run `s3 set`, and `cela demo` fails fast without S3 on a multi-node or control-only cluster.
 - `cela join --from root@machine1 root@worker1` adds workers once S3 is set, using the same checks and binary. `cela nodes` lists all nodes. `init --control-only` sets up control nodes that run no sandboxes and need no KVM.
-- Re-running `init` or `join` upgrades nodes in place: files first, then a restart of one node at a time. Going from 1 to 3 control nodes in place is refused, and so is replacing a failed control node.
+- Re-running `init` or `join` upgrades nodes in place: binaries are staged (saving `/usr/local/bin/cela.prev`), drained, swapped, restarted one node at a time, and uncordoned. Silent role changes require `--allow-role-change`. `cela init --skip <host>` upgrades the 2 surviving control nodes of a 3-node cluster; `cela control replace` replaces a dead control member; `cela backup` / `cela init --restore` export and restore logical cluster records (keeping secrets sealed and advancing `rev_offset`); `cela config --from` recovers a lost laptop config without restarting services. Going from 1 to 3 control nodes in place is refused.
 - `secret set` and `s3 set` ask for the secret values (including S3 access key and secret key), so they never appear in shell history.
 - The laptop keeps one config file with the addresses of the control nodes, the CA certificate and the admin key. If one machine is down or does not answer a read within 10 s, the CLI tries the next. `init` backs up a different cluster's config to `config.yaml.bak.<timestamp>` before replacing it.
 - `demo/try-local.sh` sets up one node in a local Lima VM, without S3 or failover.
@@ -86,7 +86,11 @@ Control-only nodes run `cela.service` without `cela-sandbox.service`. Single-nod
 
 **Keys.** The proxy decrypts HTTPS only for hosts whose grant has a secret, overwrites (`Header.Set`) the secret header (so SDKs like Anthropic work with a dummy placeholder key), and strips `Proxy-Authorization`. Removing a grant that does not exist returns `404`; removing an existing one closes both pass-through `CONNECT` tunnels and active MITM streams and upstream connections. All other traffic passes through unopened (HTTPS `CONNECT`).
 
-**Node certificates.** Each node renews its server certificate on startup when it is within 30 days of expiry.
+**Node certificates.** Each node checks its server certificate daily and renews it live via TLS callbacks when within 30 days of expiry.
+
+**Cluster ID and backups.** `cluster_id` is stored under `/config/cluster_id` (initialized from the CA fingerprint for backwards compatibility), decoupling S3 state namespaces from future CA changes. `cela backup` exports durable records with secrets/S3 credentials still sealed, and `cela init --restore` restores them while advancing `/config/rev_offset` so post-restore snapshots rank newer during pruning.
+
+**Observability.** `GET /metrics` (admin auth) exposes Prometheus gauges for etcd health/DB size, free disk, cert expiry, drain state, owned sandboxes, memory budget/reserved, and dropped events. Audit events (including `exec`, secret, S3, token, stop, and drain actions) are mirrored as JSON lines to stderr/journald. Sandbox output is persisted in rotating log files (`/var/lib/cela/logs`, 2×256 KiB per sandbox) so crash logs remain readable until deletion.
 
 **Certificate.** To add a key, the proxy shows the sandbox its own certificate, made by `init`. Cela builds a merged CA bundle (system root CAs plus Cela's CA), mounts it into the sandbox at start, and sets `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` to the merged bundle, plus `NODE_EXTRA_CA_CERTS` to Cela's CA (and `NODE_USE_ENV_PROXY=1` so Node's `fetch` uses `HTTPS_PROXY`), so both secret-injected hosts and public HTTPS sites (`example.com`) verify.
 
@@ -106,7 +110,7 @@ Each node that runs sandboxes has a memory budget of `max(MemTotal - 768, 512)` 
 
 **In:** the four primitives (Sandbox, Grant, Claim, Event), one admin key, and 1 or 3 control nodes plus N workers: Linux machines with KVM (optional on control-only nodes) and the same CPU architecture on one network. Authenticated HTTP and WebSocket connections to a sandbox's declared `port`, brokered through the Cela API on `:8443` with the admin key or a per-sandbox inbound token, are now also in scope.
 
-**Out:** users and logins, IdP/SSO, RBAC, sandbox-to-sandbox (A2A) grants, passing on grants, pools, containers, subagents, extensions, sleep and wake, drain, public ingress, TLS/DNS management and per-user auth for sandbox connections, growing from 1 to 3 control nodes in place, replacing a failed control node in place, credential gateways such as OneCLI, scraping raw kernel-dropped bypass attempts into events (only proxy-denied attempts appear in `events`), OpenTelemetry, RPM and bootc packages, NAT, and any web interface.
+**Out:** users and logins, IdP/SSO, RBAC, sandbox-to-sandbox (A2A) grants, passing on grants, pools, containers, subagents, extensions, sleep and wake, public ingress, TLS/DNS management and per-user auth for sandbox connections, growing from 1 to 3 control nodes in place, credential gateways such as OneCLI, scraping raw kernel-dropped bypass attempts into events (only proxy-denied attempts appear in `events`), OpenTelemetry, RPM and bootc packages, NAT, and any web interface.
 
 **The rule:** if the demo works without it, it is out. New ideas go into `docs/requriments.md`, which is the long-term vision.
 

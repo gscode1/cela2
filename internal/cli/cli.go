@@ -68,6 +68,10 @@ func Run(args []string) error {
 		return cmdInit(cfgPath, rest)
 	case "join":
 		return cmdJoin(cfgPath, rest)
+	case "config":
+		return cmdConfig(cfgPath, rest)
+	case "control":
+		return cmdControl(cfgPath, rest)
 	}
 	run, ok := clusterCommands[cmd]
 	if !ok {
@@ -85,7 +89,7 @@ func Run(args []string) error {
 	return run(client, rest)
 }
 
-const usage = "usage: cela [--config path] <init|join|nodes|apply|run|stop|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|version|server|sandbox>"
+const usage = "usage: cela [--config path] <init|join|config|control|nodes|drain|uncordon|backup|apply|run|stop|delete|grant|secret|token|s3|list|events|logs|exec|port-forward|demo|version|server|sandbox>"
 
 // DefaultVersion returns the release tag embedded at build time, or "dev" for source builds.
 func DefaultVersion() string {
@@ -97,6 +101,9 @@ func DefaultVersion() string {
 
 var clusterCommands = map[string]func(*apiClient, []string) error{
 	"nodes":        cmdNodes,
+	"drain":        cmdDrain,
+	"uncordon":     cmdUncordon,
+	"backup":       cmdBackup,
 	"apply":        cmdApply,
 	"run":          cmdRun,
 	"stop":         cmdStop,
@@ -429,13 +436,13 @@ func cmdList(c *apiClient, _ []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATUS\tNODE\tBOX\tPORT\tIMAGE")
+	fmt.Fprintln(tw, "NAME\tSTATUS\tNODE\tBOX\tPORT\tRESTARTS\tIMAGE")
 	for _, sb := range list {
 		port := "-"
 		if sb.Port != 0 {
 			port = fmt.Sprintf("%d", sb.Port)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID, port, sb.Image)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n", sb.Name, sb.Status, sb.Node, sb.BoxID, port, sb.CrashCount, sb.Image)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -443,6 +450,12 @@ func cmdList(c *apiClient, _ []string) error {
 	for _, sb := range list {
 		if sb.Error != "" {
 			fmt.Fprintf(os.Stderr, "%s: %s\n", sb.Name, sb.Error)
+		} else if sb.CrashCount > 0 && sb.Status != model.StatusRunning {
+			if sb.ExitCode != nil {
+				fmt.Fprintf(os.Stderr, "%s: %d restart(s), last exit code %d\n", sb.Name, sb.CrashCount, *sb.ExitCode)
+			} else {
+				fmt.Fprintf(os.Stderr, "%s: %d restart(s)\n", sb.Name, sb.CrashCount)
+			}
 		}
 	}
 	return nil
@@ -458,11 +471,15 @@ func cmdNodes(c *apiClient, args []string) error {
 	}
 	now := time.Now()
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tROLE\tVERSION\tSANDBOXES\tMEMORY\tAPI\tLAST_SEEN")
+	fmt.Fprintln(tw, "NAME\tROLE\tSTATUS\tVERSION\tSANDBOXES\tMEMORY\tAPI\tLAST_SEEN")
 	for _, n := range list {
 		role := n.Role
 		if role == "" {
 			role = "-"
+		}
+		status := n.Status
+		if status == "" {
+			status = "-"
 		}
 		version := n.Version
 		if version == "" {
@@ -476,7 +493,7 @@ func cmdNodes(c *apiClient, args []string) error {
 		} else if n.Sandboxes > 0 {
 			sandboxes = fmt.Sprintf("%d", n.Sandboxes)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, role, version, sandboxes, memory, n.APIURL, formatAge(n.UpdatedAt, now))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, role, status, version, sandboxes, memory, n.APIURL, formatAge(n.UpdatedAt, now))
 	}
 	return tw.Flush()
 }

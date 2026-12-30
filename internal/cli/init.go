@@ -2,11 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -15,6 +17,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gscode1/cela2/internal/model"
 	"github.com/gscode1/cela2/internal/pki"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/term"
@@ -36,6 +40,7 @@ type initNode struct {
 	useSudo        bool   // SSH user is not root
 	acceptHostKeys bool   // pass StrictHostKeyChecking=accept-new for scripts
 	binPath        string // local path of the Linux binary to install
+	stagedBin      string // remote staged path when stageOnly is used
 	cert           []byte
 	key            []byte
 }
@@ -151,6 +156,10 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	cfgPath := fs.String("config", defaultCfgPath, "output path for laptop config YAML")
 	reset := fs.Bool("reset", false, "wipe /var/lib/cela and /run/cela before initializing")
 	controlOnly := fs.Bool("control-only", false, "run no sandboxes on these nodes (no /dev/kvm needed); add workers with cela join")
+	allowRoleChange := fs.Bool("allow-role-change", false, "allow switching existing control nodes between control and control-only")
+	skipHost := fs.String("skip", "", "skip an unreachable control node during a 3-node upgrade")
+	restorePath := fs.String("restore", "", "restore cluster state from a backup JSON created by cela backup")
+	secretsKeyPath := fs.String("secrets-key", "", "path to 64-hex secrets.key file to install with --restore")
 	acceptHostKeys := fs.Bool("accept-host-keys", false, "automatically accept unknown SSH host keys (StrictHostKeyChecking=accept-new)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -158,9 +167,32 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	bin.applyPrecedence(fs)
 	hosts := fs.Args()
 	if len(hosts) != 1 && len(hosts) != 3 {
-		return errors.New("usage: cela init [--binary path] [--version v] [--base-url url] [--config path] [--control-only] [--accept-host-keys] [--reset] <user@m1> [<user@m2> <user@m3>]")
+		return errors.New("usage: cela init [--binary path] [--version v] [--base-url url] [--config path] [--control-only] [--allow-role-change] [--skip host] [--restore backup.json --secrets-key path] [--accept-host-keys] [--reset] <user@m1> [<user@m2> <user@m3>]")
 	}
 	singleNode := len(hosts) == 1
+	if *skipHost != "" && singleNode {
+		return errors.New("--skip is only valid for 3-node control upgrades")
+	}
+	var restoreRaw []byte
+	var restoreSnap *model.BackupSnapshot
+	var restoreSecretsKey string
+	if *restorePath != "" {
+		var err error
+		if restoreRaw, restoreSnap, err = loadBackupFile(*restorePath); err != nil {
+			return err
+		}
+		if *secretsKeyPath != "" {
+			data, err := os.ReadFile(*secretsKeyPath)
+			if err != nil {
+				return fmt.Errorf("read --secrets-key: %w", err)
+			}
+			k := strings.TrimSpace(string(data))
+			if _, err := pki.ParseSecretsKey(k); err != nil {
+				return fmt.Errorf("invalid --secrets-key: %w", err)
+			}
+			restoreSecretsKey = k
+		}
+	}
 	if err := bin.validate(); err != nil {
 		return err
 	}
@@ -169,18 +201,35 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	}
 
 	nodes := make([]initNode, len(hosts))
+	var activeIdx []int
 	for i, target := range hosts {
 		host, err := targetHost(target)
 		if err != nil {
 			return err
 		}
+		if *skipHost != "" && (target == *skipHost || host == *skipHost) {
+			nodes[i] = initNode{target: target, host: host, name: host, acceptHostKeys: *acceptHostKeys}
+			continue
+		}
 		if err := checkResolvableHost(host, net.LookupHost); err != nil {
 			return err
 		}
-		nodes[i] = initNode{target: target, host: host}
+		nodes[i] = initNode{target: target, host: host, acceptHostKeys: *acceptHostKeys}
+		activeIdx = append(activeIdx, i)
+	}
+	if len(activeIdx) == 0 || (*skipHost != "" && len(activeIdx) != 2) {
+		return fmt.Errorf("--skip %q did not match exactly one of the 3 control nodes", *skipHost)
+	}
+	activeNodes := func() []initNode {
+		out := make([]initNode, len(activeIdx))
+		for j, i := range activeIdx {
+			out[j] = nodes[i]
+		}
+		return out
 	}
 	seenNames := make(map[string]bool)
-	for i, target := range hosts {
+	for pos, i := range activeIdx {
+		target := hosts[i]
 		fmt.Printf("checking %s...\n", target)
 		name, arch, useSudo, err := checkRemoteHost(target, !*controlOnly, *acceptHostKeys)
 		if err != nil {
@@ -190,8 +239,8 @@ func cmdInit(defaultCfgPath string, args []string) error {
 			return fmt.Errorf("duplicate node hostname %q", name)
 		}
 		seenNames[name] = true
-		if i > 0 && arch != nodes[0].arch {
-			return fmt.Errorf("%s has CPU architecture %s but %s has %s: all nodes must match", target, arch, nodes[0].target, nodes[0].arch)
+		if pos > 0 && arch != nodes[activeIdx[0]].arch {
+			return fmt.Errorf("%s has CPU architecture %s but %s has %s: all nodes must match", target, arch, nodes[activeIdx[0]].target, nodes[activeIdx[0]].arch)
 		}
 		nodes[i].name, nodes[i].arch, nodes[i].useSudo, nodes[i].acceptHostKeys = name, arch, useSudo, *acceptHostKeys
 		fmt.Printf("checked %s (name=%s arch=%s)\n", target, name, arch)
@@ -206,16 +255,32 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		endpoints = append(endpoints, n.apiURL())
 	}
 	initialCluster := strings.Join(clusterParts, ",")
+	if *skipHost != "" {
+		// Derive the skipped member's real etcd name from a surviving node's unit.
+		if unit, found, err := readRemoteFile(nodes[activeIdx[0]], celaUnitPath); err == nil && found {
+			if existing := unitFlag(unit, "--initial-cluster"); existing != "" {
+				initialCluster = existing
+			}
+		}
+	}
 
 	hasExistingEtcd := false
 	if !*reset {
 		var err error
-		hasExistingEtcd, err = checkExistingEtcd(nodes, remotePathExists, readRemoteFile)
+		hasExistingEtcd, err = checkExistingEtcd(activeNodes(), remotePathExists, readRemoteFile)
 		if err != nil {
 			return err
 		}
-		if err := checkExistingUnits(nodes, initialCluster, hasExistingEtcd, readRemoteFile); err != nil {
+		if *skipHost != "" && !hasExistingEtcd {
+			return errors.New("--skip requires an existing 3-node cluster with etcd data on the 2 surviving nodes")
+		}
+		if err := checkExistingUnits(activeNodes(), initialCluster, hasExistingEtcd, readRemoteFile); err != nil {
 			return err
+		}
+		if hasExistingEtcd {
+			if err := checkRoleChange(activeNodes(), *controlOnly, *allowRoleChange, readRemoteFile); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -227,14 +292,18 @@ func cmdInit(defaultCfgPath string, args []string) error {
 	if temp {
 		defer os.RemoveAll(cacheDir)
 	}
-	if err := bin.fetch(nodes, cacheDir); err != nil {
+	fetched := activeNodes()
+	if err := bin.fetch(fetched, cacheDir); err != nil {
 		return err
+	}
+	for j, i := range activeIdx {
+		nodes[i].binPath = fetched[j].binPath
 	}
 
 	// Reuse existing CA, admin key, and secrets key on re-init so secrets stay decryptable.
 	var keys *clusterKeys
 	if !*reset {
-		keys, err = loadExistingClusterKeys(nodes, readRemoteFile)
+		keys, err = loadExistingClusterKeys(activeNodes(), readRemoteFile)
 		if err != nil {
 			return err
 		}
@@ -250,49 +319,80 @@ func cmdInit(defaultCfgPath string, args []string) error {
 		if err != nil {
 			return err
 		}
+		if restoreSecretsKey != "" {
+			keys.secretsKey = restoreSecretsKey
+		}
+	}
+	if restoreSnap != nil && backupHasSealedData(*restoreSnap) && restoreSecretsKey == "" && keys.source == "" {
+		return errors.New("backup contains encrypted secrets or S3 credentials: pass --secrets-key <path>")
 	}
 
-	for i := range nodes {
+	for _, i := range activeIdx {
 		if err := nodes[i].issueCert(keys); err != nil {
 			return err
 		}
 	}
 
-	// Install binary, PKI, and systemd units on each node. Without --reset, running services are not touched yet.
-	for _, n := range nodes {
+	// Install binary, PKI, and systemd units on each active node. Upgrades stage the binary
+	// so a node keeps its old binary until its turn to restart (and saves .prev for rollback).
+	for _, i := range activeIdx {
 		spec := nodeInstallSpec{
-			execStart: controlExecStart(n, initialCluster, *controlOnly),
+			execStart: controlExecStart(nodes[i], initialCluster, *controlOnly),
 			sandbox:   !*controlOnly,
 			reset:     *reset,
+			stageOnly: hasExistingEtcd,
 		}
-		if err := installNode(n, keys, spec); err != nil {
-			return fmt.Errorf("install %s (%s): %w", n.name, n.target, err)
+		if err := installNodeStaged(&nodes[i], keys, spec); err != nil {
+			return fmt.Errorf("install %s (%s): %w", nodes[i].name, nodes[i].target, err)
 		}
-		fmt.Printf("installed %s (%s)\n", n.name, n.target)
+		fmt.Printf("installed %s (%s)\n", nodes[i].name, nodes[i].target)
 	}
 
+	liveNodes := activeNodes()
 	if hasExistingEtcd {
+		drainClient, _ := newClient(Config{
+			Endpoints: endpoints,
+			CACert:    string(keys.caCertPEM),
+			AdminKey:  keys.adminKey,
+		})
 		// Does nothing on running nodes. If the cluster was down, the first restarted node
 		// could never become healthy without a quorum of the others.
-		if err := runParallelNodes(nodes, func(n initNode) error {
+		if err := runParallelNodes(liveNodes, func(n initNode) error {
 			return systemctl(n, "start cela.service")
 		}); err != nil {
 			return fmt.Errorf("start cela.service: %w", err)
 		}
 		if singleNode {
-			err = rollingRestart(nodes, keys.caCertPEM, !*controlOnly)
+			err = restartNodeWithDrain(liveNodes[0], keys.caCertPEM, !*controlOnly, drainClient)
 		} else {
-			err = restartControlNodes(nodes, func(nodes []initNode, timeout time.Duration) error {
-				return waitClusterHealth(nodes, keys.caCertPEM, timeout)
+			err = restartControlNodes(liveNodes, func(ns []initNode, timeout time.Duration) error {
+				return waitClusterHealth(ns, keys.caCertPEM, timeout)
 			}, func(n initNode) error {
-				return restartNode(n, keys.caCertPEM, !*controlOnly)
+				return restartNodeWithDrain(n, keys.caCertPEM, !*controlOnly, drainClient)
 			})
 		}
 		if err != nil {
 			return err
 		}
-	} else if err := startAll(nodes, keys.caCertPEM, !*controlOnly); err != nil {
+	} else if err := startAll(liveNodes, keys.caCertPEM, !*controlOnly); err != nil {
 		return err
+	}
+
+	if restoreSnap != nil {
+		rc, err := newClient(Config{
+			Endpoints: endpoints,
+			CACert:    string(keys.caCertPEM),
+			AdminKey:  keys.adminKey,
+		})
+		if err != nil {
+			return err
+		}
+		resp, err := rc.send(context.Background(), http.MethodPost, "/v1/restore", restoreRaw, 30*time.Second)
+		if err != nil {
+			return fmt.Errorf("restore backup: %w", err)
+		}
+		resp.Body.Close()
+		fmt.Printf("restored %d backup entries from %s\n", len(restoreSnap.Entries), *restorePath)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(*cfgPath), 0o700); err != nil {
@@ -420,6 +520,59 @@ func checkExistingUnits(nodes []initNode, initialCluster string, hasEtcd bool, r
 		}
 	}
 	return nil
+}
+
+// checkRoleChange refuses to silently convert control nodes between control and control-only.
+func checkRoleChange(nodes []initNode, controlOnly, allow bool, read func(n initNode, path string) (string, bool, error)) error {
+	if allow {
+		return nil
+	}
+	for _, n := range nodes {
+		unit, found, err := read(n, celaUnitPath)
+		if err != nil {
+			return fmt.Errorf("read %s on %s: %w", celaUnitPath, n.target, err)
+		}
+		if !found {
+			continue
+		}
+		wasControlOnly := strings.Contains(unit, "--control-only")
+		if wasControlOnly != controlOnly {
+			return fmt.Errorf("%s role change (%s -> %s) refused: pass --control-only to keep it, or --allow-role-change to convert",
+				n.target, roleName(wasControlOnly), roleName(controlOnly))
+		}
+	}
+	return nil
+}
+
+func roleName(controlOnly bool) string {
+	if controlOnly {
+		return "control-only"
+	}
+	return "control"
+}
+
+func loadBackupFile(path string) ([]byte, *model.BackupSnapshot, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read --restore %s: %w", path, err)
+	}
+	var snap model.BackupSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, nil, fmt.Errorf("parse --restore %s: %w", path, err)
+	}
+	if snap.Version != "v1" {
+		return nil, nil, fmt.Errorf("unsupported backup version %q in %s", snap.Version, path)
+	}
+	return raw, &snap, nil
+}
+
+func backupHasSealedData(snap model.BackupSnapshot) bool {
+	for _, e := range snap.Entries {
+		if strings.HasPrefix(e.Key, "/secrets/") || e.Key == "/config/s3" {
+			return true
+		}
+	}
+	return false
 }
 
 // unitFlag returns the value of a flag in a cela.service unit, empty if it is not set.
@@ -714,16 +867,25 @@ func checkRemoteHost(target string, requireSandbox, acceptHostKeys bool) (name, 
 
 // nodeInstallSpec is what differs between control nodes and workers.
 type nodeInstallSpec struct {
-	execStart string // of cela.service
-	sandbox   bool   // also install cela-sandbox.service
-	reset     bool   // stop the services and wipe all data first
+	execStart    string // of cela.service
+	sandbox      bool   // also install cela-sandbox.service
+	reset        bool   // stop the services and wipe all data first
+	stageOnly    bool   // keep the new binary staged until restartNode swaps it in
+	clusterState string // optional "existing" for member replacement
 }
 
 func controlExecStart(n initNode, initialCluster string, controlOnly bool) string {
+	return controlExecStartWithState(n, initialCluster, controlOnly, "")
+}
+
+func controlExecStartWithState(n initNode, initialCluster string, controlOnly bool, clusterState string) string {
 	host := formatURLHost(n.host)
 	args := []string{celaServerCommand(n), "--etcd-client-url https://" + host + ":2379"}
 	if initialCluster != "" {
 		args = append(args, "--peer-url https://"+host+":2380", "--initial-cluster "+initialCluster, "--peer-tls")
+		if clusterState != "" {
+			args = append(args, "--cluster-state "+clusterState)
+		}
 	}
 	if controlOnly {
 		args = append(args, "--control-only")
@@ -741,8 +903,7 @@ func celaServerCommand(n initNode) string {
 	return fmt.Sprintf("/usr/local/bin/cela server --name %s --listen :8443 --advertise-url %s --secrets-key /etc/cela/secrets.key --data-dir /var/lib/cela --run-dir /run/cela", n.name, n.apiURL())
 }
 
-// prepareCommand creates the directories and installs the staged binary. Without reset the
-// services keep running: mv replaces the binary without touching the one in use.
+// prepareCommand creates the directories and installs the staged binary (unless stagedBin is empty).
 func prepareCommand(stagedBin string, reset, useSudo bool) string {
 	sudo := sudoPrefix(useSudo)
 	prep := ""
@@ -750,15 +911,23 @@ func prepareCommand(stagedBin string, reset, useSudo bool) string {
 		prep = sudo + "systemctl stop cela-sandbox.service cela.service 2>/dev/null || true; " +
 			sudo + "rm -rf /var/lib/cela /run/cela /etc/cela/secrets.key && "
 	}
-	return prep + sudo + "mkdir -p /var/lib/cela/pki /var/lib/cela/boxlite /var/lib/cela/state /etc/cela /run/cela/etcd && " +
+	cmd := prep + sudo + "mkdir -p /var/lib/cela/pki /var/lib/cela/boxlite /var/lib/cela/state /var/lib/cela/logs /etc/cela /run/cela/etcd && " +
 		sudo + "chmod 0700 /var/lib/cela /var/lib/cela/pki /etc/cela /run/cela/etcd && " +
-		sudo + "chmod 0755 /var/lib/cela/boxlite /var/lib/cela/state /run/cela && " +
-		sudo + "mv -f " + stagedBin + " /usr/local/bin/cela"
+		sudo + "chmod 0755 /var/lib/cela/boxlite /var/lib/cela/state /var/lib/cela/logs /run/cela"
+	if stagedBin != "" {
+		cmd += " && " + sudo + "mv -f " + stagedBin + " /usr/local/bin/cela"
+	}
+	return cmd
 }
 
-// installNode writes everything a node needs and enables its units, but starts nothing, so
-// that the caller controls the restart order and downtime stays short.
 func installNode(n initNode, keys *clusterKeys, spec nodeInstallSpec) error {
+	return installNodeStaged(&n, keys, spec)
+}
+
+// installNodeStaged writes everything a node needs and enables its units, but starts nothing,
+// so that the caller controls the restart order and downtime stays short. When spec.stageOnly
+// is true, the new binary stays at n.stagedBin until restartNodeWithDrain swaps it in.
+func installNodeStaged(n *initNode, keys *clusterKeys, spec nodeInstallSpec) error {
 	// Upload to /tmp because a non-root SSH user cannot write to /usr/local/bin.
 	tmpBin := fmt.Sprintf("/tmp/cela.new.%d", os.Getpid())
 	stagedBin := fmt.Sprintf("/usr/local/bin/.cela.new.%d", os.Getpid())
@@ -771,7 +940,12 @@ func installNode(n initNode, keys *clusterKeys, spec nodeInstallSpec) error {
 		return fmt.Errorf("check binary: %w", err)
 	}
 
-	if err := sshRun(n.target, prepareCommand(stagedBin, spec.reset, n.useSudo), nil, n.acceptHostKeys); err != nil {
+	moveBin := stagedBin
+	if spec.stageOnly {
+		moveBin = ""
+		n.stagedBin = stagedBin
+	}
+	if err := sshRun(n.target, prepareCommand(moveBin, spec.reset, n.useSudo), nil, n.acceptHostKeys); err != nil {
 		return fmt.Errorf("prepare dirs and install binary: %w", err)
 	}
 
@@ -800,6 +974,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+EnvironmentFile=-/etc/cela/cela.env
 ExecStart=%s
 RuntimeDirectory=cela
 RuntimeDirectoryPreserve=yes
@@ -807,6 +982,7 @@ OOMScoreAdjust=-500
 CPUWeight=500
 IOWeight=500
 WatchdogSec=30
+TimeoutStopSec=45
 Restart=on-failure
 RestartSec=2
 
@@ -817,15 +993,15 @@ WantedBy=multi-user.target
 	sandboxUnit := `[Unit]
 Description=Cela 2.0 sandbox runtime (isolated network)
 After=cela.service
-Requires=cela.service
+Wants=cela.service
 
 [Service]
-ExecStart=/usr/local/bin/cela sandbox --control-sock /run/cela/sandboxd.sock --proxy-sock /run/cela/proxy.sock --bridge-addr 127.0.0.1:3128 --home-dir /var/lib/cela/boxlite --kernel-path /var/lib/cela/krunfw-Image-arm64
+ExecStart=/usr/local/bin/cela sandbox --control-sock /run/cela/sandboxd.sock --proxy-sock /run/cela/proxy.sock --bridge-addr 127.0.0.1:3128 --home-dir /var/lib/cela/boxlite --log-dir /var/lib/cela/logs --kernel-path /var/lib/cela/krunfw-Image-arm64
 PrivateNetwork=yes
 Delegate=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/cela/boxlite /var/lib/cela/state /run/cela /tmp
+ReadWritePaths=/var/lib/cela/boxlite /var/lib/cela/state /var/lib/cela/logs /run/cela /tmp
 InaccessiblePaths=-/var/lib/cela/pki -/var/lib/cela/etcd -/var/lib/cela/local-state -/etc/cela -/run/cela/etcd
 NoNewPrivileges=yes
 Restart=on-failure
@@ -943,6 +1119,27 @@ func restartControlNodes(nodes []initNode, waitHealthy func(nodes []initNode, ti
 }
 
 func restartNode(n initNode, caCertPEM []byte, sandbox bool) error {
+	return restartNodeWithDrain(n, caCertPEM, sandbox, nil)
+}
+
+func restartNodeWithDrain(n initNode, caCertPEM []byte, sandbox bool, drainClient *apiClient) error {
+	if drainClient != nil {
+		if err := drainClient.doJSON(context.Background(), http.MethodPost, "/v1/nodes/"+url.PathEscape(n.name)+"/drain?timeout=30s", nil, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: drain %s skipped: %v\n", n.name, err)
+		}
+		defer func() {
+			if err := drainClient.doJSON(context.Background(), http.MethodPost, "/v1/nodes/"+url.PathEscape(n.name)+"/uncordon", nil, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: uncordon %s failed: %v\n", n.name, err)
+			}
+		}()
+	}
+	if n.stagedBin != "" {
+		sudo := sudoPrefix(n.useSudo)
+		swapCmd := sudo + "sh -c " + shellQuote(`(cp -f /usr/local/bin/cela /usr/local/bin/cela.prev 2>/dev/null || true) && mv -f "$1" /usr/local/bin/cela`) + " _ " + shellQuote(n.stagedBin)
+		if err := sshRun(n.target, swapCmd, nil, n.acceptHostKeys); err != nil {
+			return fmt.Errorf("swap binary on %s: %w", n.target, err)
+		}
+	}
 	if err := restartCela(n, sandbox); err != nil {
 		return fmt.Errorf("restart cela.service on %s: %w", n.target, err)
 	}
@@ -951,8 +1148,11 @@ func restartNode(n initNode, caCertPEM []byte, sandbox bool) error {
 	}
 	fmt.Printf("healthy %s\n", n.apiURL())
 	if sandbox {
-		// start rather than restart: through Requires=, restarting cela.service already
-		// restarted a running cela-sandbox.service.
+		if n.stagedBin != "" {
+			if err := systemctl(n, "restart cela-sandbox.service"); err != nil {
+				return fmt.Errorf("restart cela-sandbox.service on %s: %w", n.target, err)
+			}
+		}
 		return startSandbox(n)
 	}
 	return nil
