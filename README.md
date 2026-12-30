@@ -30,7 +30,7 @@ cela run my-agent --image python:3.13-alpine --grant api.anthropic.com=anthropic
 
 With `-f`, `cela run` follows the logs and returns an error if the sandbox failed when they end.
 
-Applying a sandbox again (`cela run` or `cela apply`) restarts it only if its spec changed, but a finished sandbox always runs again. `cela stop <sandbox>` stops a sandbox without deleting its saved state, and `max_restarts:` stops crash-looping sandboxes after that many crashes (0 means unlimited). Unknown YAML fields and unknown API JSON fields are rejected.
+Applying a sandbox again (`cela run` or `cela apply`) restarts it only if its spec changed, but a finished sandbox always runs again. `cela stop <sandbox>` stops a sandbox without deleting its saved state, and `max_restarts:` stops crash-looping sandboxes after that many crashes (0 means unlimited). `grace:` (1 s–5 m, default 10 s) sets the `SIGTERM` grace period on planned stops, and `disk:` (1–512 GiB) sets the guest COW root disk size. Unknown YAML fields and unknown API JSON fields are rejected.
 
 `cpu:` accepts `0.125` to `16` in steps of `0.001`. Leaving it out or setting it to `0` means `1`; any other value outside the range is rejected.
 
@@ -58,8 +58,8 @@ A cluster has 1 or 3 **control nodes**, which run embedded etcd, and 0 or more *
 
 One Go binary (`cela`) runs on each machine as two systemd units (control-only nodes run only the first):
 
-- **`cela.service`** (host network, `OOMScoreAdjust=-500`, `CPUWeight=500`, `IOWeight=500`, `WatchdogSec=30`): HTTPS API (`:8443`), embedded etcd on control nodes (local client API on the `0600` Unix socket `/run/cela/etcd/etcd.sock`; mTLS client API for workers on `:2379`; mTLS Raft peer traffic on `:2380` with 3 control nodes), egress proxy (`/run/cela/proxy.sock`), OCI image puller with unused-bundle GC, and claim/state reconciler. Exits immediately if embedded etcd stops unexpectedly.
-- **`cela-sandbox.service`** (`PrivateNetwork=yes`, `Delegate=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `InaccessiblePaths=` hiding PKI, `/etc/cela`, etcd data, local-state, and `/run/cela/etcd`): BoxLite `v0.18.0` microVMs (`BOXLITE_TELEMETRY=off`) with a private loopback-only network namespace and a TCP-to-Unix-socket bridge (`127.0.0.1:3128` → `/run/cela/proxy.sock`).
+- **`cela.service`** (host network, `OOMScoreAdjust=-500`, `CPUWeight=500`, `IOWeight=500`, `WatchdogSec=30`, `TimeoutStopSec=45`, optional `EnvironmentFile=-/etc/cela/cela.env`): HTTPS API (`:8443`), Prometheus `/metrics` (admin auth), embedded etcd on control nodes (local client API on the `0600` Unix socket `/run/cela/etcd/etcd.sock`; mTLS client API for workers on `:2379`; mTLS Raft peer traffic on `:2380` with 3 control nodes), egress proxy (`/run/cela/proxy.sock`), OCI image puller with unused-bundle GC, and claim/state reconciler. On `SIGTERM`, it drains and releases its sandboxes gracefully; it exits immediately if embedded etcd stops unexpectedly.
+- **`cela-sandbox.service`** (`PrivateNetwork=yes`, `Wants=cela.service`, `Delegate=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `InaccessiblePaths=` hiding PKI, `/etc/cela`, etcd data, local-state, and `/run/cela/etcd`): BoxLite `v0.18.0` microVMs (`BOXLITE_TELEMETRY=off`) with a private loopback-only network namespace, rotating persisted logs (`/var/lib/cela/logs`, 2×256 KiB per sandbox), and a TCP-to-Unix-socket bridge (`127.0.0.1:3128` → `/run/cela/proxy.sock`).
 
 No `nftables` rules, no per-sandbox network namespaces, no Kubernetes, and no separate database.
 
@@ -88,7 +88,7 @@ Install your node binary with `cela init --binary ./cela-linux-arm64 ...`, or pa
 
 ## 3-node cluster setup
 
-Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover. To add more machines later, see [Adding worker nodes](#adding-worker-nodes-cela-join); going from 1 to 3 control nodes in place is not supported, and neither is replacing a failed control node with `cela init`.
+Three nodes add failover. A single node has local state, no `:2380` peer port, and no failover. To add more machines later, see [Adding worker nodes](#adding-worker-nodes-cela-join). Going from 1 to 3 control nodes in place is not supported. To replace a failed control member in a 3-node cluster, use `cela control replace`; to upgrade the two healthy survivors while one is unreachable, pass `--skip <host>` to `cela init`.
 
 ```bash
 cela init root@machine1 root@machine2 root@machine3
@@ -102,8 +102,9 @@ cela demo
 - It checks `/dev/kvm`, cgroup v2, and that all nodes have the same CPU architecture, honors your normal `~/.ssh/known_hosts` (prompting interactively for unknown host keys on a TTY, or pass `--accept-host-keys` for scripts; changed host keys are always refused), installs `bwrap` if missing, generates (or preserves on re-run without `--reset`) the root CA, admin key, and `/etc/cela/secrets.key` (`0600`), issues per-node mTLS certs (`ServerAuth` + `ClientAuth`), streams keys over SSH stdin, installs both units, starts `cela.service` then `cela-sandbox.service`, and writes `~/.config/cela/config.yaml` (`0600`). If that file belongs to a different cluster, it is first backed up to `config.yaml.bak.<timestamp>`.
 - The etcd ports `:2379` and `:2380` listen on all interfaces, because the advertised address may not exist on the node (NAT). Only a loopback URL (`localhost`, `127.0.0.0/8`, or `::1`) keeps them on loopback. Clients and peers need a certificate from the cluster CA.
 - Re-running it without `--reset` reuses the keys found on the nodes. It stops if a node's keys are unreadable, incomplete, corrupt, or different from another node's. It also refuses a worker node, and a host list that differs from the cluster's existing control nodes (for a single node, a different address).
-- Re-running it is also how you upgrade. It writes all files first, then restarts one node at a time and waits for each to become healthy. With 3 nodes, it restarts nodes that are down first, and a healthy one only while the other two are healthy. Sandboxes on a restarting node restart from their last save.
-- Each node renews its own certificate on startup when it has 30 days or less left, so restart `cela.service` at least once in that window.
+- Re-running it is also how you upgrade. It stages the new binary on each node (keeping `/usr/local/bin/cela.prev` for rollback), drains each node gracefully before restarting one at a time, waits for each to become healthy, and uncordons it. With 3 nodes, it restarts nodes that are down first, and a healthy one only while the other two are healthy. Silent role changes (`control` ↔ `control-only`) are refused unless `--allow-role-change` is passed.
+- `cela drain <node>` and `cela uncordon <node>` cordon a node and gracefully stop/save/release its sandboxes. `cela backup --out backup.json` exports a logical snapshot (secrets and S3 credentials remain sealed ciphertext), and `cela init --restore backup.json --secrets-key <path>` restores it onto a fresh cluster (preserving `cluster_id` and snapshot revision ordering). `cela config --from <user@control>` recovers a lost laptop config without restarting services.
+- Each node checks its server certificate daily and renews it live via TLS callbacks when 30 days or less remain. All audit events (including `exec`, secret, S3, token, stop, and drain actions) are mirrored as JSON lines to stderr/journald.
 - `secret set` and `s3 set` prompt without echoing so credentials stay out of shell history.
 - `cela secret list` shows each secret's name, host, header, and update time, never its value. `cela secret delete <name>` is refused with `409` while an active grant references the secret.
 - `cela grant remove` returns `404` if the grant does not exist.
@@ -127,12 +128,12 @@ Workers add capacity without joining the etcd quorum. They need S3, because thei
 cela init root@control1                     # or 3 control nodes; add --control-only to run no sandboxes on them
 cela s3 set --endpoint http://<minio-host>:9000 --bucket cela-state
 cela join --from root@control1 root@worker1 root@worker2
-cela nodes                                  # name, role, version, sandboxes, memory, API URL, last heartbeat
+cela nodes                                  # name, role, status, version, sandboxes, memory, API URL, last heartbeat
 ```
 
 - `--from` names any control node. `cela join` copies the cluster keys from it over SSH and stops if its CA differs from the one in your config.
 - It checks every worker before changing any Cela files or services; only `bwrap` may be installed during these checks. It refuses a control node (one with `/var/lib/cela/etcd`), a worker of another cluster, a different CPU architecture, and a hostname already used by another node. Offline nodes drop out of this check after 60 seconds, so do not reuse the hostname of a node that is only temporarily offline.
-- With `--control-only`, control nodes need no `/dev/kvm` or `bwrap`. Pass the flag again whenever you re-run `cela init`; without it, they become normal nodes.
+- With `--control-only`, control nodes need no `/dev/kvm` or `bwrap`. Pass the flag again whenever you re-run `cela init`; switching roles requires `--allow-role-change`.
 - **Upgrade:** upgrade the control nodes first by re-running `cela init` with the same hosts and without `--reset`, then re-run `cela join` with the same workers. Both restart one node at a time.
 - After `cela init --reset`, run `cela s3 set` and `cela join` again, because the old workers have the old keys.
 - **Retire a worker** by running this on it as root. Its sandboxes restart on other nodes from their last save, and it disappears from `cela nodes` within about a minute:
@@ -266,7 +267,7 @@ Additional failover checks from Steps 3–4:
 - Every node that runs sandboxes pre-pulls the image of every running sandbox (with exponential backoff up to 5 minutes on failures), even while the node is full. It skips only sandboxes that need more RAM than its whole budget. Unreferenced bundles are garbage-collected after 24 hours (or immediately below 1 GiB free disk), and many nodes can still hit registry rate limits. Pin images by digest, because `:latest` can resolve differently per node.
 - Each node that runs sandboxes enforces its own RAM budget of `max(MemTotal - 768 MiB, 512 MiB)`, charges every sandbox its `memory` + 64 MiB, and waits longer before a claim the fuller it is, so fuller nodes claim later (on large hosts running small sandboxes, the bias is small). There is no central scheduler, so placement is not optimal.
 - Only memory is checked before a claim, not CPU or disk. A sandbox that does not fit stays `pending`, and `cela apply`, `cela run`, and `cela list` show the reason. Updating a running sandbox to a `memory` size that no node can fit stops the running box and leaves the sandbox `pending`.
-- `--memory-budget-mib` on `cela server` overrides only this check, not the host cgroup cap. Re-running `cela init` or `cela join` overwrites hand-edited systemd units, including this flag.
+- `--memory-budget-mib` on `cela server` overrides only this check, not the host cgroup cap. Re-running `cela init` or `cela join` overwrites hand-edited systemd units; put persistent overrides in `/etc/cela/cela.env` (`EnvironmentFile=-/etc/cela/cela.env`).
 - Tested on ARM64 CentOS Stream 10 VMs; x86-64 and the local Lima setup (`demo/try-local.sh`) have not been tested yet.
 - `demo/researcher.yaml` unlinks `/state/.committed` before writing `.commit` to avoid stale guest virtio-fs dentry caching.
 - Similar projects exist: CubeSandbox, OpenShell, Agent Substrate, microsandbox, Matchlock, agentkernel, and Kubernetes Agent Sandbox.

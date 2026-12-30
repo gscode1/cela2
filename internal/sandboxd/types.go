@@ -18,6 +18,10 @@ type ExecRequest struct {
 	Args []string `json:"args"`
 }
 
+type SignalRequest struct {
+	Signal int `json:"signal"`
+}
+
 type StartResponse struct {
 	BoxID string `json:"box_id"`
 }
@@ -56,6 +60,11 @@ func (c *Client) Start(ctx context.Context, req runtime.StartRequest) (string, e
 
 func (c *Client) Stop(ctx context.Context, name string) error {
 	return c.doJSON(ctx, http.MethodPost, "http://sandboxd/v1/stop/"+name, nil, nil)
+}
+
+func (c *Client) Signal(ctx context.Context, name string, sig int) error {
+	err := c.doJSON(ctx, http.MethodPost, "http://sandboxd/v1/signal/"+name, SignalRequest{Signal: sig}, nil)
+	return err
 }
 
 func (c *Client) Exec(ctx context.Context, name string, req ExecRequest) (runtime.ExecResult, error) {

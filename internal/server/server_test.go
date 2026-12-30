@@ -40,6 +40,7 @@ type fakeSandboxd struct {
 	purges   int
 
 	onStop     func(name string) // called at the start of every stop request
+	onSignal   func(name string, sig int)
 	failStart  atomic.Bool
 	failStop   atomic.Bool
 	failStatus atomic.Bool
@@ -95,6 +96,28 @@ func startFakeSandboxd(t *testing.T, sockPath string) *fakeSandboxd {
 		delete(f.boxes, name)
 		f.stopHits[name]++
 		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /v1/signal/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		var req sandboxd.SignalRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		_, ok := f.boxes[name]
+		onSignal := f.onSignal
+		f.mu.Unlock()
+		if !ok {
+			http.Error(w, "sandbox not found", http.StatusNotFound)
+			return
+		}
+		if onSignal != nil {
+			onSignal(name, req.Signal)
+		} else {
+			f.setExited(name, 143)
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /v1/logs/{name}", func(w http.ResponseWriter, r *http.Request) {
@@ -376,6 +399,7 @@ func newTestNode(t *testing.T, cfg Config, bundle *pki.Bundle, st *store.Store, 
 	s := &Server{
 		cfg:            cfg,
 		memBudgetMiB:   memBudgetMiB,
+		defaultGrace:   200 * time.Millisecond,
 		applyWait:      15 * time.Second,
 		pki:            bundle,
 		clusterID:      clusterID(bundle),
@@ -584,9 +608,9 @@ func TestSpecChangeRestartsGrantOnlyDoesNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.srv.reconcileOnce(ctx)
-	if h.fake.stops("svc") != 1 || h.srv.isLocallyOwned("svc") {
-		t.Fatalf("spec change did not stop sandbox (stops=%d owned=%v)", h.fake.stops("svc"), h.srv.isLocallyOwned("svc"))
-	}
+	waitFor(t, "spec change to stop sandbox", func() bool {
+		return h.fake.stops("svc") == 1 && !h.srv.isLocallyOwned("svc")
+	})
 }
 
 func TestEventFloodAggregation(t *testing.T) {

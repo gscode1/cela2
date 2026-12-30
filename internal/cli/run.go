@@ -17,7 +17,7 @@ import (
 	"github.com/gscode1/cela2/internal/model"
 )
 
-const runUsage = "usage: cela run <name> --image <ref> [--cpu 1] [--memory 512Mi] [--state 10Mi] [--port 8080] [--max-restarts 0] [--env K=V]... [--grant host[:port][=secret][,private]]... [-f] [-- cmd [args...]]"
+const runUsage = "usage: cela run <name> --image <ref> [--cpu 1] [--memory 512Mi] [--disk 5Gi] [--state 10Mi] [--grace 10s] [--port 8080] [--max-restarts 0] [--env K=V]... [--grant host[:port][=secret][,private]]... [-f] [-- cmd [args...]]"
 
 // Variables, so that tests need not wait this long.
 var (
@@ -153,7 +153,9 @@ func parseRunArgs(args []string) (model.SandboxManifest, bool, error) {
 	fs.StringVar(&m.Image, "image", "", "container image (required)")
 	fs.Float64Var(&m.CPU, "cpu", 1, "CPU cores")
 	fs.StringVar(&m.Memory, "memory", "512Mi", "memory limit")
+	fs.StringVar(&m.Disk, "disk", "", "optional COW root disk size (e.g. 5Gi)")
 	fs.StringVar(&m.State, "state", "10Mi", "state size limit")
+	fs.StringVar(&m.Grace, "grace", "", "SIGTERM grace period on planned stop (e.g. 30s)")
 	fs.IntVar(&m.Port, "port", 0, "declared inbound HTTP port inside sandbox (app must bind 0.0.0.0)")
 	fs.IntVar(&m.MaxRestarts, "max-restarts", 0, "stop restarting after this many crashes (0 = unlimited)")
 	fs.Func("env", "environment variable `K=V` (repeatable)", func(raw string) error {

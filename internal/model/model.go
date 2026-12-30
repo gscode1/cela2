@@ -25,14 +25,22 @@ var (
 const (
 	EventSandboxStarted     = "sandbox.started"
 	EventSandboxExited      = "sandbox.exited"
+	EventSandboxStopped     = "sandbox.stopped"
 	EventSandboxDeleted     = "sandbox.deleted"
 	EventSandboxSelfFenced  = "sandbox.self_fenced"
 	EventSandboxStartFailed = "sandbox.start_failed"
+	EventSandboxExec        = "sandbox.exec"
 	EventStateSaved         = "state.saved"
 	EventStateRestored      = "state.restored"
 	EventStateSaveFailed    = "state.save_failed"
 	EventGrantAdded         = "grant.added"
 	EventGrantRemoved       = "grant.removed"
+	EventSecretUpdated      = "secret.updated"
+	EventSecretDeleted      = "secret.deleted"
+	EventS3Updated          = "s3.updated"
+	EventTokenCreated       = "token.created"
+	EventTokenRevoked       = "token.revoked"
+	EventNodeDrained        = "node.drained"
 	EventEgressAllowed      = "egress.allowed"
 	EventEgressBlocked      = "egress.blocked"
 	EventEgressRevoked      = "egress.revoked"
@@ -72,6 +80,8 @@ type Sandbox struct {
 	Env             map[string]string `json:"env,omitempty"`
 	Cmd             []string          `json:"cmd,omitempty"`
 	Port            int               `json:"port,omitempty"`
+	GraceSeconds    int               `json:"grace_seconds,omitempty"`
+	DiskGB          int               `json:"disk_gb,omitempty"`
 	Error           string            `json:"error,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
 	UpdatedAt       time.Time         `json:"updated_at"`
@@ -126,11 +136,36 @@ type NodeRecord struct {
 	APIURL    string    `json:"api_url"`
 	Role      string    `json:"role,omitempty"` // "control", "control-only", or "worker"
 	Version   string    `json:"version,omitempty"`
+	Status    string    `json:"status,omitempty"` // "ready", "draining", or "down"
+	Draining  bool      `json:"draining,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 
 	MemBudgetMiB   int `json:"mem_budget_mib,omitempty"`   // 0: control-only or older version
 	MemReservedMiB int `json:"mem_reserved_mib,omitempty"` // filled in by GET /v1/nodes from claims, not stored
 	Sandboxes      int `json:"sandboxes,omitempty"`        // filled in by GET /v1/nodes from claims, not stored
+}
+
+// BackupEntry holds one raw etcd key/value pair (secrets remain sealed ciphertext).
+type BackupEntry struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// BackupSnapshot is a logical backup of cluster records without node keys or ephemeral claims.
+type BackupSnapshot struct {
+	Version     string        `json:"version"`
+	CreatedAt   time.Time     `json:"created_at"`
+	ClusterID   string        `json:"cluster_id,omitempty"`
+	MaxRevision int64         `json:"max_revision,omitempty"`
+	Entries     []BackupEntry `json:"entries"`
+}
+
+// MemberInfo describes one etcd cluster member.
+type MemberInfo struct {
+	ID         uint64   `json:"id"`
+	Name       string   `json:"name"`
+	PeerURLs   []string `json:"peer_urls,omitempty"`
+	ClientURLs []string `json:"client_urls,omitempty"`
 }
 
 type S3Config struct {
@@ -181,6 +216,8 @@ type SandboxManifest struct {
 	Env         map[string]string `yaml:"env" json:"env,omitempty"`
 	Cmd         []string          `yaml:"cmd" json:"cmd,omitempty"`
 	Port        int               `yaml:"port" json:"port,omitempty"`
+	Grace       string            `yaml:"grace" json:"grace,omitempty"`
+	Disk        string            `yaml:"disk" json:"disk,omitempty"`
 	MaxRestarts int               `yaml:"max_restarts" json:"max_restarts,omitempty"`
 	Grants      []GrantSpec       `yaml:"grants" json:"grants,omitempty"`
 }
@@ -384,6 +421,29 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 	if m.MaxRestarts < 0 {
 		return Sandbox{}, nil, fmt.Errorf("max_restarts %d must be non-negative", m.MaxRestarts)
 	}
+	var graceSeconds int
+	if gs := strings.TrimSpace(m.Grace); gs != "" {
+		d, err := time.ParseDuration(gs)
+		if err != nil {
+			return Sandbox{}, nil, fmt.Errorf("grace: %w", err)
+		}
+		if d < time.Second || d > 5*time.Minute || d%time.Second != 0 {
+			return Sandbox{}, nil, fmt.Errorf("grace %q must be a whole number of seconds between 1s and 5m", m.Grace)
+		}
+		graceSeconds = int(d / time.Second)
+	}
+	var diskGB int
+	if ds := strings.TrimSpace(m.Disk); ds != "" {
+		size, err := ParseSize(ds)
+		if err != nil {
+			return Sandbox{}, nil, fmt.Errorf("disk: %w", err)
+		}
+		const gi = int64(1 << 30)
+		if size < gi || size > 512*gi || size%gi != 0 {
+			return Sandbox{}, nil, fmt.Errorf("disk %q must be a whole number of GiB between 1Gi and 512Gi", m.Disk)
+		}
+		diskGB = int(size / gi)
+	}
 	sb := Sandbox{
 		Name:            m.Sandbox,
 		Image:           strings.TrimSpace(m.Image),
@@ -393,6 +453,8 @@ func ManifestToModel(m SandboxManifest, now time.Time) (Sandbox, []Grant, error)
 		DesiredState:    DesiredRunning,
 		Status:          StatusPending,
 		MaxRestarts:     m.MaxRestarts,
+		GraceSeconds:    graceSeconds,
+		DiskGB:          diskGB,
 		Env:             m.Env,
 		Cmd:             m.Cmd,
 		Port:            m.Port,

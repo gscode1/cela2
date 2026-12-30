@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/gscode1/cela2/internal/clock"
@@ -26,6 +27,7 @@ type ownedSandbox struct {
 	startedAt  time.Time
 	starting   bool
 	fencing    bool
+	stopping   bool // gracefulStopAndRelease is running in its own goroutine
 	finishing  bool // finishExited is running in its own goroutine
 	stateStop  chan struct{}
 	stateDone  chan struct{}
@@ -81,14 +83,34 @@ func (s *Server) isLocallyOwned(name string) bool {
 	return ok
 }
 
-func (s *Server) ownedClaim(name string) (model.Claim, bool) {
+func (s *Server) ownedSnapshot(name string) (*ownedSandbox, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o, ok := s.owned[name]
 	if !ok || o.fencing {
-		return model.Claim{}, false
+		return nil, false
 	}
-	return o.claim, true
+	cp := *o
+	return &cp, true
+}
+
+func (s *Server) tryMarkStopping(name string, rev int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.owned[name]
+	if !ok || o.claim.Revision != rev || o.fencing || o.stopping || o.finishing {
+		return false
+	}
+	o.stopping = true
+	return true
+}
+
+func (s *Server) clearStopping(name string, rev int64) {
+	s.mu.Lock()
+	if o, ok := s.owned[name]; ok && o.claim.Revision == rev {
+		o.stopping = false
+	}
+	s.mu.Unlock()
 }
 
 // isOwnedOrClaiming takes one lock because a claim in progress turns into ownership,
@@ -597,4 +619,107 @@ func (s *Server) releaseFinished(ctx context.Context, name string, claim model.C
 		delete(s.owned, name)
 	}
 	s.mu.Unlock()
+}
+
+// gracefulStopAndRelease sends SIGTERM, waits up to the sandbox's grace period, saves
+// /state if the guest exited 0 cleanly, then removes the box and releases its claim.
+func (s *Server) gracefulStopAndRelease(ctx context.Context, o *ownedSandbox, sb model.Sandbox) {
+	if s.sandboxd == nil || o.starting {
+		s.stopAndRelease(ctx, o.name, o.claim)
+		return
+	}
+	grace := time.Duration(sb.GraceSeconds) * time.Second
+	if grace <= 0 {
+		grace = s.defaultGrace
+	}
+	sigCtx, sigCancel := context.WithTimeout(ctx, 2*time.Second)
+	sigErr := s.sandboxd.Signal(sigCtx, o.name, 15)
+	sigCancel()
+
+	cleanExit := false
+	if sigErr == nil && grace > 0 {
+		deadline := time.Now().Add(grace)
+		for time.Now().Before(deadline) {
+			if ctx.Err() != nil || o.runCtx.Err() != nil {
+				break
+			}
+			stCtx, stCancel := context.WithTimeout(ctx, 2*time.Second)
+			statuses, err := s.sandboxd.Status(stCtx)
+			stCancel()
+			if err == nil {
+				found := false
+				for _, st := range statuses {
+					if st.Name != o.name {
+						continue
+					}
+					found = true
+					if st.Exited {
+						cleanExit = st.ExitCode != nil && *st.ExitCode == 0
+						goto doneWait
+					}
+				}
+				if !found {
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				goto doneWait
+			case <-o.runCtx.Done():
+				goto doneWait
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+doneWait:
+	if cleanExit && s.isOwnedValid(o.name) {
+		s.stopStateWatcherGraceful(o.name, o.claim.Revision)
+		bctx, bcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		save, berr := s.stateBackendAvailable(bctx)
+		bcancel()
+		if berr == nil && save {
+			saveCtx, scancel := context.WithTimeout(o.runCtx, 30*time.Second)
+			key, serr := s.saveSandboxState(saveCtx, o.name, o.claim, sb.StateLimitBytes, "")
+			scancel()
+			if serr == nil {
+				s.pruneSandboxStateArchives(o.name, key, maxStateSnapshots)
+			}
+		}
+	}
+	relCtx := ctx
+	if relCtx.Err() != nil {
+		var cancel context.CancelFunc
+		relCtx, cancel = context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+	}
+	s.stopAndRelease(relCtx, o.name, o.claim)
+}
+
+// drainLocal stops claiming new sandboxes and gracefully stops and releases all locally
+// owned sandboxes in parallel up to timeout.
+func (s *Server) drainLocal(ctx context.Context, timeout time.Duration) {
+	s.draining.Store(true)
+	s.wakeReconcile()
+	owned := s.snapshotOwned()
+	if len(owned) == 0 {
+		return
+	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	byName := make(map[string]model.Sandbox, len(owned))
+	lctx, lcancel := context.WithTimeout(dctx, 3*time.Second)
+	if list, err := s.store.ListSandboxes(lctx); err == nil {
+		for _, sb := range list {
+			byName[sb.Name] = sb
+		}
+	}
+	lcancel()
+	var wg sync.WaitGroup
+	for _, o := range owned {
+		sb := byName[o.name]
+		wg.Go(func() {
+			s.gracefulStopAndRelease(dctx, o, sb)
+		})
+	}
+	wg.Wait()
 }

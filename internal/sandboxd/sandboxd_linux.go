@@ -30,6 +30,7 @@ type Config struct {
 	ProxySocket   string // e.g. /run/cela/proxy.sock
 	BridgeAddr    string // e.g. 127.0.0.1:3128 (inside PrivateNetwork=yes)
 	HomeDir       string // e.g. /var/lib/cela/boxlite
+	LogDir        string // e.g. /var/lib/cela/logs
 	KernelPath    string // e.g. /var/lib/cela/krunfw-Image-arm64 (arm64 only)
 	SkipNetCheck  bool
 }
@@ -43,8 +44,13 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := os.MkdirAll(filepath.Dir(cfg.ControlSocket), 0o755); err != nil {
 		return err
 	}
+	logDir := cfg.LogDir
+	if logDir == "" {
+		logDir = filepath.Join(filepath.Dir(cfg.HomeDir), "logs")
+	}
 	rt, err := runtime.NewBoxLite(runtime.BoxLiteConfig{
 		HomeDir:    cfg.HomeDir,
+		LogDir:     logDir,
 		KernelPath: cfg.KernelPath,
 	})
 	if err != nil {
@@ -91,6 +97,22 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("POST /v1/signal/{name}", func(w http.ResponseWriter, r *http.Request) {
+		var req SignalRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := rt.Signal(r.Context(), r.PathValue("name"), req.Signal); err != nil {
+			if errors.Is(err, runtime.ErrBoxNotFound) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /v1/exec/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var req ExecRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -106,7 +128,7 @@ func Run(ctx context.Context, cfg Config) error {
 	})
 	mux.HandleFunc("GET /v1/logs/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
-		if _, ok := rt.Status(name); !ok {
+		if _, ok := rt.Status(name); !ok && !runtime.HasPersistedLogs(logDir, name) {
 			http.Error(w, fmt.Sprintf("sandbox %q not found", name), http.StatusNotFound)
 			return
 		}

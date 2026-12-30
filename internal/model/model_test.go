@@ -158,3 +158,22 @@ func TestManifestMaxRestarts(t *testing.T) {
 		t.Fatal("expected error for negative max_restarts")
 	}
 }
+
+func TestManifestGraceAndDisk(t *testing.T) {
+	sb, _, err := ManifestToModel(SandboxManifest{
+		Sandbox: "web", Image: "alpine:3.21", Grace: "30s", Disk: "5Gi",
+	}, time.Now().UTC())
+	if err != nil || sb.GraceSeconds != 30 || sb.DiskGB != 5 {
+		t.Fatalf("got grace=%d disk=%d err=%v", sb.GraceSeconds, sb.DiskGB, err)
+	}
+	for _, grace := range []string{"0s", "500ms", "1500ms", "6m", "bad"} {
+		if _, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine", Grace: grace}, time.Now().UTC()); err == nil {
+			t.Errorf("grace %q accepted", grace)
+		}
+	}
+	for _, disk := range []string{"512Mi", "1536Mi", "513Gi", "bad"} {
+		if _, _, err := ManifestToModel(SandboxManifest{Sandbox: "web", Image: "alpine", Disk: disk}, time.Now().UTC()); err == nil {
+			t.Errorf("disk %q accepted", disk)
+		}
+	}
+}

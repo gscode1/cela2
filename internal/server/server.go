@@ -42,6 +42,7 @@ type Config struct {
 	AdvertiseURL     string // e.g. https://192.168.7.69:8443
 	PeerURL          string // e.g. https://192.168.7.69:2380
 	InitialCluster   string // e.g. cela-1=https://...,cela-2=https://...,cela-3=https://...
+	ClusterState     string // "new" (default) or "existing"
 	PeerTLS          bool
 	EtcdClientURL    string   // also serve etcd to workers over mTLS, e.g. https://192.168.7.69:2379
 	EtcdEndpoints    []string // worker mode: use the etcd of these control nodes instead of running one
@@ -54,6 +55,7 @@ type Config struct {
 	ProxyBridgePort  int    // e.g. 3128
 	RenewInterval    time.Duration
 	SelfFenceTimeout time.Duration
+	DefaultGrace     time.Duration // SIGTERM wait before ForceRemove; default 10s
 	ClaimTTLSeconds  int64
 	HostSANs         []string
 	TestUpstreams    map[string]string
@@ -189,6 +191,11 @@ type Server struct {
 	tokenMissReload time.Time                     // last reload caused by an unknown token
 
 	purged           bool // no orphan purge is due; used only by the reconcile goroutine
+	defaultGrace     time.Duration
+	revOffset        atomic.Int64
+	draining         atomic.Bool
+	eventsDropped    atomic.Uint64
+	certHolder       *pki.CertHolder
 	minFreeDiskBytes uint64
 	diskFreeFn       func(string) (uint64, error)
 	diskLow          atomic.Bool
@@ -239,6 +246,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if cfg.ClaimTTLSeconds == 0 {
 		cfg.ClaimTTLSeconds = 25
+	}
+	if cfg.DefaultGrace == 0 {
+		cfg.DefaultGrace = 10 * time.Second
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
@@ -291,6 +301,10 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	certHolder, err := pki.NewCertHolder(bundle, sans)
+	if err != nil {
+		return err
+	}
 
 	caPool := x509.NewCertPool()
 	caPool.AppendCertsFromPEM(bundle.CACertPEM)
@@ -334,6 +348,7 @@ func Run(ctx context.Context, cfg Config) error {
 		DataDir:          cfg.DataDir,
 		ClientSocketPath: filepath.Join(etcdSockDir, "etcd.sock"),
 		InitialCluster:   cfg.InitialCluster,
+		ClusterState:     cfg.ClusterState,
 		SecretsKeyFile:   cfg.SecretsKeyFile,
 		ClientURL:        cfg.EtcdClientURL,
 		Endpoints:        cfg.EtcdEndpoints,
@@ -361,15 +376,21 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer st.Close()
 
+	nodeTransport := newNodeTransport(caPool, bundle.ServerCert)
+	nodeTransport.TLSClientConfig.Certificates = nil
+	nodeTransport.TLSClientConfig.GetClientCertificate = certHolder.GetClientCertificate
+
 	s := &Server{
 		cfg:              cfg,
 		pki:              bundle,
+		certHolder:       certHolder,
 		store:            st,
 		sandboxd:         sbClient,
-		nodeHTTPClient:   &http.Client{Transport: newNodeTransport(caPool, bundle.ServerCert)},
+		nodeHTTPClient:   &http.Client{Transport: nodeTransport},
 		certDir:          certDir,
 		clusterID:        clusterID(bundle),
 		memBudgetMiB:     memBudgetMiB,
+		defaultGrace:     cfg.DefaultGrace,
 		applyWait:        15 * time.Second,
 		eventCh:          make(chan model.Event, 512),
 		reconcileCh:      make(chan struct{}, 1),
@@ -403,6 +424,22 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 
+	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
+	cid, err := st.EnsureClusterID(initCtx, clusterID(bundle))
+	if err == nil {
+		s.clusterID = cid
+	}
+	if revOff, rerr := st.GetRevOffset(initCtx); rerr == nil {
+		s.revOffset.Store(revOff)
+	}
+	if draining, derr := st.IsNodeDraining(initCtx, cfg.Name); derr == nil {
+		s.draining.Store(draining)
+	}
+	initCancel()
+	if err != nil {
+		return fmt.Errorf("ensure cluster ID: %w", err)
+	}
+
 	if err := s.reloadPolicy(ctx); err != nil {
 		return err
 	}
@@ -414,6 +451,7 @@ func Run(ctx context.Context, cfg Config) error {
 	go s.runEventAggregator(ctx)
 	go s.watchPolicy(ctx)
 	go s.runNodeHeartbeat(ctx)
+	go s.runCertRenewal(ctx)
 
 	errCh := make(chan error, 2)
 	proxySock := filepath.Join(cfg.RunDir, "proxy.sock")
@@ -457,10 +495,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("listen API %s: %w", cfg.ListenAddr, err)
 	}
 	tlsLn := tls.NewListener(apiLn, &tls.Config{
-		Certificates: []tls.Certificate{bundle.ServerCert},
-		ClientCAs:    caPool,
-		ClientAuth:   tls.VerifyClientCertIfGiven,
-		MinVersion:   tls.VersionTLS12,
+		GetCertificate: certHolder.GetCertificate,
+		ClientCAs:      caPool,
+		ClientAuth:     tls.VerifyClientCertIfGiven,
+		MinVersion:     tls.VersionTLS12,
 	})
 	apiSrv := &http.Server{Handler: s.routes(), ReadHeaderTimeout: 15 * time.Second}
 	go func() {
@@ -494,11 +532,34 @@ func Run(ctx context.Context, cfg Config) error {
 	case <-ctx.Done():
 	}
 
+	if !cfg.ControlOnly {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		s.drainLocal(drainCtx, 30*time.Second)
+		drainCancel()
+	}
+
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = apiSrv.Shutdown(sctx)
 	_ = proxySrv.Shutdown(sctx)
 	return nil
+}
+
+func (s *Server) runCertRenewal(ctx context.Context) {
+	t := time.NewTicker(24 * time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if renewed, err := s.certHolder.RenewIfNeeded(); err != nil {
+				fmt.Fprintf(os.Stderr, "%s cert renewal failed: %v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+			} else if renewed {
+				fmt.Fprintf(os.Stderr, "%s renewed node TLS certificate\n", time.Now().UTC().Format(time.RFC3339Nano))
+			}
+		}
+	}
 }
 
 // newNodeTransport builds the mTLS transport for inter-node calls. It stays on
@@ -581,9 +642,13 @@ func cleanEventField(s string, maxBytes int) string {
 }
 
 func (s *Server) pushEvent(ev model.Event) {
+	if raw, err := json.Marshal(ev); err == nil {
+		fmt.Fprintf(os.Stderr, "%s event %s\n", time.Now().UTC().Format(time.RFC3339Nano), raw)
+	}
 	select {
 	case s.eventCh <- ev:
 	default:
+		s.eventsDropped.Add(1)
 	}
 }
 
@@ -808,6 +873,7 @@ func keepWatching(ctx context.Context, watch func(context.Context)) {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /metrics", s.auth(s.handleMetrics))
 	mux.HandleFunc("POST /v1/sandboxes", s.auth(s.handleApplySandbox))
 	mux.HandleFunc("GET /v1/sandboxes", s.auth(s.handleListSandboxes))
 	mux.HandleFunc("POST /v1/sandboxes/{name}/stop", s.auth(s.handleStopSandbox))
@@ -827,6 +893,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/s3", s.auth(s.handleGetS3))
 	mux.HandleFunc("GET /v1/events", s.auth(s.handleEvents))
 	mux.HandleFunc("GET /v1/nodes", s.auth(s.handleListNodes))
+	mux.HandleFunc("POST /v1/nodes/{name}/drain", s.auth(s.handleDrainNode))
+	mux.HandleFunc("POST /v1/nodes/{name}/uncordon", s.auth(s.handleUncordonNode))
+	mux.HandleFunc("GET /v1/backup", s.auth(s.handleBackup))
+	mux.HandleFunc("POST /v1/restore", s.auth(s.handleRestore))
+	mux.HandleFunc("GET /v1/cluster/members", s.auth(s.handleListMembers))
+	mux.HandleFunc("POST /v1/cluster/members/replace", s.auth(s.handleReplaceMember))
 	return mux
 }
 
@@ -1093,9 +1165,10 @@ func (s *Server) handleStopSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.wakeReconcile()
-	if claim, ok := s.ownedClaim(name); ok {
-		s.stopAndRelease(r.Context(), name, claim)
+	if o, ok := s.ownedSnapshot(name); ok {
+		s.gracefulStopAndRelease(r.Context(), o, sb)
 	}
+	s.enqueueEvent(model.Event{Type: model.EventSandboxStopped, Sandbox: name})
 	writeJSON(w, http.StatusOK, sb)
 }
 
@@ -1159,6 +1232,7 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 	// If it is in use again, reconcileOnce or the next start cleans up.
 	if !s.isOwnedOrClaiming(name) {
 		_ = os.RemoveAll(s.stateDir(name))
+		runtime.RemovePersistedLogs(filepath.Join(s.cfg.DataDir, "logs"), name)
 	}
 	s.deleteSandboxStateArchives(name, deleteRev)
 	s.wakeReconcile()
@@ -1241,6 +1315,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.enqueueEvent(model.Event{Type: model.EventSandboxExec, Sandbox: name, Detail: req.Cmd})
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1404,6 +1479,7 @@ func (s *Server) handleSetSecret(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
+	s.enqueueEvent(model.Event{Type: model.EventSecretUpdated, Host: saved.Host, Detail: "secret=" + saved.Name + " header=" + saved.Header})
 	writeJSON(w, http.StatusOK, saved.Meta())
 }
 
@@ -1443,6 +1519,7 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.reloadPolicy(r.Context())
+	s.enqueueEvent(model.Event{Type: model.EventSecretDeleted, Detail: "secret=" + name})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1520,6 +1597,7 @@ func (s *Server) handleSetS3(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
+	s.enqueueEvent(model.Event{Type: model.EventS3Updated, Detail: saved.Endpoint + " bucket=" + saved.Bucket})
 	writeJSON(w, http.StatusOK, saved.Meta())
 }
 
@@ -1616,7 +1694,200 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, overlayNodeUsage(nodes, claims, sandboxes))
+	out := overlayNodeUsage(nodes, claims, sandboxes)
+	draining, _ := s.store.ListDrainingNodes(ctx)
+	live := make(map[string]bool, len(out))
+	for i := range out {
+		live[out[i].Name] = true
+		out[i].Draining = draining[out[i].Name]
+		if out[i].Draining {
+			out[i].Status = "draining"
+		} else {
+			out[i].Status = "ready"
+		}
+	}
+	if members, merr := s.store.ListMembers(ctx); merr == nil {
+		for _, m := range members {
+			if m.Name != "" && !live[m.Name] {
+				out = append(out, model.NodeRecord{
+					Name:     m.Name,
+					Role:     "control",
+					Status:   "down",
+					Draining: draining[m.Name],
+				})
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
+	healthy := 0
+	if s.store.HealthCheck(ctx) == nil {
+		healthy = 1
+	}
+	dbSize, _ := s.store.DBSize(ctx)
+	cancel()
+
+	var freeBytes uint64
+	if s.diskFreeFn != nil {
+		freeBytes, _ = s.diskFreeFn(s.cfg.DataDir)
+	}
+	diskLow := 0
+	if s.diskLow.Load() {
+		diskLow = 1
+	}
+	draining := 0
+	if s.draining.Load() {
+		draining = 1
+	}
+	var certExpiry float64
+	if s.certHolder != nil {
+		certExpiry = time.Until(s.certHolder.NotAfter()).Seconds()
+	}
+	owned := len(s.snapshotOwned())
+	reserved := s.reservedMiB()
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "cela_etcd_healthy %d\n", healthy)
+	fmt.Fprintf(w, "cela_etcd_db_size_bytes %d\n", dbSize)
+	fmt.Fprintf(w, "cela_disk_free_bytes %d\n", freeBytes)
+	fmt.Fprintf(w, "cela_disk_low %d\n", diskLow)
+	fmt.Fprintf(w, "cela_node_cert_expiry_seconds %.0f\n", certExpiry)
+	fmt.Fprintf(w, "cela_node_draining %d\n", draining)
+	fmt.Fprintf(w, "cela_sandboxes_owned %d\n", owned)
+	fmt.Fprintf(w, "cela_memory_budget_mib %d\n", s.memBudgetMiB)
+	fmt.Fprintf(w, "cela_memory_reserved_mib %d\n", reserved)
+	fmt.Fprintf(w, "cela_events_dropped_total %d\n", s.eventsDropped.Load())
+}
+
+func (s *Server) handleDrainNode(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := model.ValidateName(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	timeout := 45 * time.Second
+	if ts := r.URL.Query().Get("timeout"); ts != "" {
+		d, err := time.ParseDuration(ts)
+		if err != nil || d <= 0 || d > 10*time.Minute {
+			http.Error(w, fmt.Sprintf("invalid timeout %q", ts), http.StatusBadRequest)
+			return
+		}
+		timeout = d
+	}
+	ctx, cancel := storeCtx(r.Context())
+	err := s.store.SetNodeDraining(ctx, name, true)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	s.enqueueEvent(model.Event{Type: model.EventNodeDrained, Detail: "node=" + name})
+	if name == s.cfg.Name {
+		s.drainLocal(r.Context(), timeout)
+		writeJSON(w, http.StatusOK, map[string]string{"node": name, "status": "drained"})
+		return
+	}
+	if r.Header.Get("X-Cela-Forwarded") == "" {
+		s.forwardToNode(w, r, name)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"node": name, "status": "draining"})
+}
+
+func (s *Server) handleUncordonNode(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := model.ValidateName(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := storeCtx(r.Context())
+	err := s.store.SetNodeDraining(ctx, name, false)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	if name == s.cfg.Name {
+		s.draining.Store(false)
+		s.wakeReconcile()
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"node": name, "status": "ready"})
+}
+
+func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	snap, err := s.store.ExportBackup(ctx)
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	var snap model.BackupSnapshot
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&snap); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	err := s.store.ImportBackup(ctx, snap)
+	cancel()
+	if err != nil {
+		writeStoreError(w, err, http.StatusBadRequest)
+		return
+	}
+	rctx, rcancel := storeCtx(r.Context())
+	if cid, cerr := s.store.EnsureClusterID(rctx, s.clusterID); cerr == nil {
+		s.clusterID = cid
+	}
+	if revOff, rerr := s.store.GetRevOffset(rctx); rerr == nil {
+		s.revOffset.Store(revOff)
+	}
+	rcancel()
+	_ = s.reloadPolicy(r.Context())
+	_ = s.reloadInboundTokens(r.Context())
+	s.wakeReconcile()
+	writeJSON(w, http.StatusOK, map[string]any{"restored": len(snap.Entries), "cluster_id": s.clusterID, "rev_offset": s.revOffset.Load()})
+}
+
+func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := storeCtx(r.Context())
+	defer cancel()
+	members, err := s.store.ListMembers(ctx)
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, members)
+}
+
+func (s *Server) handleReplaceMember(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OldName    string `json:"old_name"`
+		NewName    string `json:"new_name"`
+		NewPeerURL string `json:"new_peer_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.OldName == "" || req.NewName == "" || req.NewPeerURL == "" {
+		http.Error(w, "old_name, new_name, and new_peer_url are required", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	initialCluster, err := s.store.ReplaceMember(ctx, req.OldName, req.NewName, req.NewPeerURL)
+	if err != nil {
+		writeStoreError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"initial_cluster": initialCluster})
 }
 
 // storeCtx bounds one store access of an API handler. Without a quorum, etcd calls would

@@ -1064,18 +1064,54 @@ func TestInstallNode(t *testing.T) {
 			if got := strings.Contains(log, "enable cela.service cela-sandbox.service"); got != tt.spec.sandbox {
 				t.Errorf("sandbox unit enabled = %v, want %v", got, tt.spec.sandbox)
 			}
-			for _, want := range []string{"/run/cela/etcd", "RuntimeDirectory=cela", "CPUWeight=500", "IOWeight=500", "WatchdogSec=30"} {
+			for _, want := range []string{"/run/cela/etcd", "/var/lib/cela/logs", "EnvironmentFile=-/etc/cela/cela.env", "TimeoutStopSec=45", "RuntimeDirectory=cela", "CPUWeight=500", "IOWeight=500", "WatchdogSec=30"} {
 				if !strings.Contains(log, want) {
 					t.Errorf("install log missing %q", want)
 				}
 			}
 			if tt.spec.sandbox {
-				for _, want := range []string{"ProtectSystem=strict", "ProtectHome=yes", "InaccessiblePaths=-/var/lib/cela/pki", "-/run/cela/etcd", "NoNewPrivileges=yes"} {
+				for _, want := range []string{"Wants=cela.service", "--log-dir /var/lib/cela/logs", "ProtectSystem=strict", "ProtectHome=yes", "InaccessiblePaths=-/var/lib/cela/pki", "-/run/cela/etcd", "NoNewPrivileges=yes"} {
 					if !strings.Contains(log, want) {
 						t.Errorf("sandbox unit missing %q", want)
 					}
 				}
 			}
 		})
+	}
+}
+
+func TestCheckRoleChangeAndStageOnly(t *testing.T) {
+	n := initNode{target: "root@10.0.0.1", host: "10.0.0.1", name: "cela-1", binPath: "/tmp/cela"}
+	readCtlOnly := func(initNode, string) (string, bool, error) {
+		return "ExecStart=/usr/local/bin/cela server --control-only\n", true, nil
+	}
+	wantErr(t, checkRoleChange([]initNode{n}, false, false, readCtlOnly), "--allow-role-change")
+	if err := checkRoleChange([]initNode{n}, true, false, readCtlOnly); err != nil {
+		t.Errorf("same role refused: %v", err)
+	}
+	if err := checkRoleChange([]initNode{n}, false, true, readCtlOnly); err != nil {
+		t.Errorf("allowed role change refused: %v", err)
+	}
+
+	keys, err := generateClusterKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := fakeSSH(t)
+	if err := installNodeStaged(&n, keys, nodeInstallSpec{execStart: "/usr/local/bin/cela server", sandbox: true, stageOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n.stagedBin == "" {
+		t.Fatal("expected stagedBin populated when stageOnly=true")
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "mv -f "+n.stagedBin+" /usr/local/bin/cela") {
+		t.Error("stageOnly moved binary over /usr/local/bin/cela prematurely")
+	}
+	if got := controlExecStartWithState(n, "cela-1=https://10.0.0.1:2380", false, "existing"); !strings.Contains(got, "--cluster-state existing") {
+		t.Errorf("missing --cluster-state existing: %s", got)
 	}
 }

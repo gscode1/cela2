@@ -188,23 +188,25 @@ func TestBadArgsSendNoRequest(t *testing.T) {
 func TestNodes(t *testing.T) {
 	seen := time.Now().Add(-150 * time.Second).UTC().Format(time.RFC3339)
 	c, requests := startAPI(t, http.StatusOK, `[
-		{"name":"cela-1","api_url":"https://10.0.0.1:8443","role":"control","version":"v0.1.0-alpha.4","updated_at":"`+seen+`","mem_budget_mib":7168,"mem_reserved_mib":1664,"sandboxes":2},
-		{"name":"cela-2","api_url":"https://10.0.0.2:8443","role":"control-only","updated_at":"`+seen+`"},
+		{"name":"cela-1","api_url":"https://10.0.0.1:8443","role":"control","status":"ready","version":"v0.1.0-alpha.4","updated_at":"`+seen+`","mem_budget_mib":7168,"mem_reserved_mib":1664,"sandboxes":2},
+		{"name":"cela-2","api_url":"https://10.0.0.2:8443","role":"control-only","status":"draining","updated_at":"`+seen+`"},
 		{"name":"idle","api_url":"https://10.0.0.3:8443","role":"worker","updated_at":"`+seen+`","mem_budget_mib":512},
 		{"name":"old","api_url":"https://10.0.0.4:8443","role":"worker","updated_at":"`+seen+`"},
 		{"name":"busy","api_url":"https://10.0.0.6:8443","role":"worker","updated_at":"`+seen+`","sandboxes":2},
+		{"name":"dead","role":"control","status":"down"},
 		{"name":"older","api_url":"https://10.0.0.5:8443","updated_at":"0001-01-01T00:00:00Z"}]`)
 	out, err := captureStdout(t, func() error { return cmdNodes(c, nil) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "NAME    ROLE          VERSION         SANDBOXES  MEMORY         API                    LAST_SEEN\n" +
-		"cela-1  control       v0.1.0-alpha.4  2          1664/7168 MiB  https://10.0.0.1:8443  2m ago\n" +
-		"cela-2  control-only  -               -          -              https://10.0.0.2:8443  2m ago\n" +
-		"idle    worker        -               0          0/512 MiB      https://10.0.0.3:8443  2m ago\n" +
-		"old     worker        -               -          -              https://10.0.0.4:8443  2m ago\n" +
-		"busy    worker        -               2          -              https://10.0.0.6:8443  2m ago\n" +
-		"older   -             -               -          -              https://10.0.0.5:8443  -\n"
+	want := "NAME    ROLE          STATUS    VERSION         SANDBOXES  MEMORY         API                    LAST_SEEN\n" +
+		"cela-1  control       ready     v0.1.0-alpha.4  2          1664/7168 MiB  https://10.0.0.1:8443  2m ago\n" +
+		"cela-2  control-only  draining  -               -          -              https://10.0.0.2:8443  2m ago\n" +
+		"idle    worker        -         -               0          0/512 MiB      https://10.0.0.3:8443  2m ago\n" +
+		"old     worker        -         -               -          -              https://10.0.0.4:8443  2m ago\n" +
+		"busy    worker        -         -               2          -              https://10.0.0.6:8443  2m ago\n" +
+		"dead    control       down      -               -          -                                     -\n" +
+		"older   -             -         -               -          -              https://10.0.0.5:8443  -\n"
 	if out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
 	}
@@ -243,18 +245,20 @@ func TestListPrintsErrorsToStderr(t *testing.T) {
 			name: "with errors",
 			body: `[{"name":"big","status":"pending","image":"alpine","error":"needs 9000 MiB"},
 				{"name":"web","status":"running","node":"cela-1","box_id":"b1","port":8080,"image":"nginx"},
+				{"name":"flaky","status":"pending","crash_count":2,"exit_code":137,"image":"busybox"},
 				{"name":"bad","status":"error","node":"cela-1","image":"nope","error":"pull failed"}]`,
-			wantStdout: "NAME  STATUS   NODE    BOX  PORT  IMAGE\n" +
-				"big   pending               -     alpine\n" +
-				"web   running  cela-1  b1   8080  nginx\n" +
-				"bad   error    cela-1       -     nope\n",
-			wantStderr: "big: needs 9000 MiB\nbad: pull failed\n",
+			wantStdout: "NAME   STATUS   NODE    BOX  PORT  RESTARTS  IMAGE\n" +
+				"big    pending               -     0         alpine\n" +
+				"web    running  cela-1  b1   8080  0         nginx\n" +
+				"flaky  pending               -     2         busybox\n" +
+				"bad    error    cela-1       -     0         nope\n",
+			wantStderr: "big: needs 9000 MiB\nflaky: 2 restart(s), last exit code 137\nbad: pull failed\n",
 		},
 		{
 			name: "without errors",
 			body: `[{"name":"web","status":"running","node":"cela-1","box_id":"b1","port":8080,"image":"nginx"}]`,
-			wantStdout: "NAME  STATUS   NODE    BOX  PORT  IMAGE\n" +
-				"web   running  cela-1  b1   8080  nginx\n",
+			wantStdout: "NAME  STATUS   NODE    BOX  PORT  RESTARTS  IMAGE\n" +
+				"web   running  cela-1  b1   8080  0         nginx\n",
 		},
 	}
 	for _, tt := range tests {
@@ -415,5 +419,34 @@ func TestStopAndVersionCommands(t *testing.T) {
 	}
 	if got := strings.Join(*requests, ", "); got != "POST /v1/sandboxes/box/stop" {
 		t.Errorf("requests = %q", got)
+	}
+}
+
+func TestDrainUncordonBackupAndEndpointsFromUnit(t *testing.T) {
+	c, requests := startAPI(t, http.StatusOK, `{"version":"v1","entries":[{"key":"/sandboxes/a","value":"{}"}]}`)
+	if err := cmdDrain(c, []string{"cela-1", "--timeout", "10s"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdUncordon(c, []string{"cela-1"}); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "backup.json")
+	if err := cmdBackup(c, []string{"--out", outPath}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(outPath); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("backup stat = %v, %v; want mode 0600", st, err)
+	}
+	want := "POST /v1/nodes/cela-1/drain, POST /v1/nodes/cela-1/uncordon, GET /v1/backup"
+	if got := strings.Join(*requests, ", "); got != want {
+		t.Errorf("requests = %q, want %q", got, want)
+	}
+
+	eps := endpointsFromUnit("--initial-cluster a=https://10.0.0.1:2380,b=https://[fd00::2]:2380")
+	if strings.Join(eps, ",") != "https://10.0.0.1:8443,https://[fd00::2]:8443" {
+		t.Errorf("endpointsFromUnit 3-node = %v", eps)
+	}
+	if eps := endpointsFromUnit("--advertise-url https://10.0.0.9:8443"); strings.Join(eps, ",") != "https://10.0.0.9:8443" {
+		t.Errorf("endpointsFromUnit 1-node = %v", eps)
 	}
 }

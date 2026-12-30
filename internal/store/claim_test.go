@@ -322,14 +322,14 @@ func TestApplyGenerationDeleteLeaseAndCrashBackoff(t *testing.T) {
 	// RecordCrashIfClaimed increments CrashCount, keeps the exit code and sets exponential RestartAfter.
 	now := time.Now().UTC()
 	exitCode := 3
-	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, &exitCode, now); err != nil || !ok {
+	if ok, err := st.RecordCrashIfClaimed(ctx, "app", "node-1", c1.Revision, applied3.Generation, &exitCode, now); err != nil || !ok {
 		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
 	}
 	afterCrash, _ := st.GetSandbox(ctx, "app")
-	if afterCrash.CrashCount != 1 || !afterCrash.RestartAfter.After(now) || afterCrash.ExitCode == nil || *afterCrash.ExitCode != 3 {
+	if afterCrash.CrashCount != 1 || !afterCrash.RestartAfter.After(now) || afterCrash.ExitCode == nil || *afterCrash.ExitCode != 3 || afterCrash.Node != "node-1" {
 		t.Fatalf("unexpected crash state: %+v", afterCrash)
 	}
-	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, nil, now); err != nil || !ok {
+	if ok, err := st.RecordCrashIfClaimed(ctx, "app", "node-1", c1.Revision, applied3.Generation, nil, now); err != nil || !ok {
 		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
 	}
 	if sb, _ := st.GetSandbox(ctx, "app"); sb.CrashCount != 2 || sb.ExitCode != nil {
@@ -344,7 +344,7 @@ func TestApplyGenerationDeleteLeaseAndCrashBackoff(t *testing.T) {
 	}
 
 	// The exit code of a crash does not describe a new generation.
-	if ok, err := st.RecordCrashIfClaimed(ctx, "app", c1.Revision, applied3.Generation, &exitCode, now); err != nil || !ok {
+	if ok, err := st.RecordCrashIfClaimed(ctx, "app", "node-1", c1.Revision, applied3.Generation, &exitCode, now); err != nil || !ok {
 		t.Fatalf("RecordCrashIfClaimed: ok=%v err=%v", ok, err)
 	}
 	if sb, err := st.ApplySandbox(ctx, sbGrantOnly, g2); err != nil || sb.Generation != 3 || sb.ExitCode != nil {
@@ -385,14 +385,14 @@ func TestRecordCrashMaxRestarts(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	code := 1
-	if ok, err := st.RecordCrashIfClaimed(ctx, "limited", c.Revision, applied.Generation, &code, now); err != nil || !ok {
+	if ok, err := st.RecordCrashIfClaimed(ctx, "limited", "node-1", c.Revision, applied.Generation, &code, now); err != nil || !ok {
 		t.Fatalf("crash 1: ok=%v err=%v", ok, err)
 	}
 	got, _ := st.GetSandbox(ctx, "limited")
 	if got.DesiredState != model.DesiredRunning || got.CrashCount != 1 || !got.RestartAfter.After(now) {
 		t.Fatalf("after crash 1: %+v", got)
 	}
-	if ok, err := st.RecordCrashIfClaimed(ctx, "limited", c.Revision, applied.Generation, &code, now); err != nil || !ok {
+	if ok, err := st.RecordCrashIfClaimed(ctx, "limited", "node-1", c.Revision, applied.Generation, &code, now); err != nil || !ok {
 		t.Fatalf("crash 2: ok=%v err=%v", ok, err)
 	}
 	got, _ = st.GetSandbox(ctx, "limited")

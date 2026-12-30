@@ -80,7 +80,7 @@ func TestParseRunArgs(t *testing.T) {
 
 	t.Run("all flags", func(t *testing.T) {
 		m, follow, err := parseRunArgs([]string{
-			"box", "--image", "alpine", "--cpu", "0.5", "--memory", "1Gi", "--state", "20Mi", "--port", "8080", "--max-restarts", "3",
+			"box", "--image", "alpine", "--cpu", "0.5", "--memory", "1Gi", "--disk", "5Gi", "--state", "20Mi", "--grace", "30s", "--port", "8080", "--max-restarts", "3",
 			"--env", "A=1", "--env", "B=x=y", "--env", "EMPTY=",
 			"--grant", "example.com", "--grant", "192.168.1.50:11434,private",
 			"-f", "--", "sh", "-c", "echo hi", "-f",
@@ -96,7 +96,9 @@ func TestParseRunArgs(t *testing.T) {
 			Image:       "alpine",
 			CPU:         0.5,
 			Memory:      "1Gi",
+			Disk:        "5Gi",
 			State:       "20Mi",
+			Grace:       "30s",
 			Port:        8080,
 			MaxRestarts: 3,
 			Env:         map[string]string{"A": "1", "B": "x=y", "EMPTY": ""},
